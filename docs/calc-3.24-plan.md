@@ -359,3 +359,48 @@ OEVTabBarController` and runs to the timeout with no crash after the `rc_of_clas
 traps in `Goods.swift` within milliseconds of `dispatch: main queue drain ready`. Even with that solved, the keypad and
 readout are SwiftUI (`UIHostingController` views), which this project does not implement. Two independent blockers, in
 order: (1) StoreKit-shaped data the app force-unwraps in `Goods.swift`; (2) SwiftUI/SceneKit.
+
+## 2026-11-22 (fourth pass): the fatalError names itself, and the bridge is the last blocker
+
+The trap decoded to a source location and a message. Disassembling the call site (`image+0x727418`, which is `brk #1`
+at `image+0x72745c`) gives the whole argument setup:
+
+```
+100727430: adrp x0, 0x1008e7000 ; add x0, x0, #0x210      -> "Fatal error"
+100727448: mov  w1, #0xb                                  -> message length
+10072744c: mov  w2, #0x2
+100727450: mov  w6, #0x16                                 -> line 22
+100727454: mov  w7, #0x2
+100727458: bl   _assertionFailure   ; then brk #1
+```
+
+and the strings it points at are `SimpleCore/Goods.swift` and `Missing value for REVENUECAT_APP...` (the full literal
+continues into `REVENUECAT_APPGROUP`, which **is** present in the app's `Info.plist`). So:
+
+> `Goods.swift:22` guards the RevenueCat app-group key out of the app's `Info.plist` dictionary and calls
+> `fatalError` when the lookup fails.
+
+The lookup fails because the dictionary it got was empty: `Dictionary<String, Any>` is `guaranteedNative`, so the app
+bridges `-[NSBundle infoDictionary]` through `Dictionary.unconditionallyBridgeFromObjectiveC(_:result:)`, and our shim
+for it answers with `__RawDictionaryStorage.empty`.
+
+**ABI facts established for that shim:** the result comes back in **x0**; the pointer in x1 is *not* a writable result
+buffer (writing through it faults inside a mapped read-only page), so a shim that writes through `result:` and returns
+nothing crashes before the app ever reads the dictionary. The `line`/`flags` of a Swift 6.2 `_assertionFailure` are in
+x6/w7 (args: message StaticString, String, file StaticString, line, flags), which the shim now reads.
+
+**Also established:** `LOADER_DICT_BRIDGE=cocoa` hands over the cocoa bridge word (`pointer | 1 << 62`, what
+`_BridgeStorage(objC:)` builds) instead of the empty singleton. The app then faults inside its own inlined subscript
+(`image+0x39334`), which confirms there is no cocoa path left in that code: the bridge must produce genuine native
+storage, entries and hashes included. The env knob is kept for the next attempt.
+
+**What a real bridge needs** (the next piece of work, in order): a `__RawDictionaryStorage` whose `_count`,
+`_capacity`, `_scale`, `_seed`, `_rawKeys` and `_rawValue` match the runtime's `_HashTable` layout, String keys written
+in the app's String layout, and bucket positions from Swift's SipHash-1-3 with that storage's own seed -- or, the safer
+route, calling the side-loaded runtime's generic `Dictionary` subscript (`$sSDyq_Sgxcis`) with the metadata and
+conformance witnesses that the app already passes to the bridging thunk. Until that exists, every `Info.plist` /
+`UserDefaults` / JSON dictionary the app bridges is empty, and `Goods.swift:22` ends the launch.
+
+**State:** `./build_cli.sh` green; the app still reaches the run loop, attaches the storyboard root view controller, and
+traps at `Goods.swift:22` (now reported as `Signal 5` at the `brk`, with its file and line) before the first composed
+frame. No pixels, no touch.

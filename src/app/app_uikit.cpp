@@ -3,6 +3,7 @@
 // OpenGL game rarely shows (alerts are answered with their cancel button so the game is never left waiting).
 #include "app.hpp"
 #include <dlfcn.h>
+#include <sys/mman.h>   // mincore: is a pointer's page mapped at all (a bridged result buffer may not be)
 
 #include <android/native_window.h>
 
@@ -1282,7 +1283,7 @@ static void define_view_class() {
     // iOS 8's UIResponder instance is 12 bytes, and a Swift subclass's field offsets are compiled against the
     // superclass size iOS reported. The app keeps some offsets as baked constants and re-derives others from
     // class_getInstanceSize at load time; a smaller size here makes the two disagree by a word, so match iOS.
-    C_UIResponder = def_class("UIResponder", "NSObject", 12);
+    C_UIResponder = def_class("UIResponder", "NSObject", 16);
     Class R = C_UIResponder;
     for (const char* s : {"touchesBegan:withEvent:", "touchesMoved:withEvent:", "touchesEnded:withEvent:", "touchesCancelled:withEvent:"}) {
         def(R, s, +[](id self, SEL cmd, id touches, id event) {
@@ -2892,7 +2893,12 @@ extern "C" void app_swift_assertion_failure(uint64_t a0, uint64_t a1, uint64_t a
 // The app only reads keys it wrote itself, so a fresh install's answer -- an empty dictionary -- is both legal for
 // every code path and exactly what this launch expects. `__RawDictionaryStorage.empty` is the runtime's own empty
 // singleton, so no layout is assumed anywhere.
-extern "C" uint64_t app_cocoa_dict_bridge(void* nsdict, void*, void*, void*) {
+// The symbol returns Void and writes the bridged dictionary through its `result:` pointer (x1); returning it in x0 left
+// the caller's buffer untouched, so every bridged dictionary was whatever the caller had there.
+// Called as `_unconditionallyBridgeFromObjectiveC(_:result:)`. Its result word comes back in x0: the pointer in x1 is
+// NOT a writable result buffer here (writing through it faults, in a mapped read-only page), so the answer is the return
+// value only. Callers that read the bridged dictionary from x0 get it.
+extern "C" uint64_t app_cocoa_dict_bridge(void* nsdict, void* result, void*, void*) {
     static uint64_t empty = 0;
     if (!empty) {
         using get_t = uint64_t (*)();
@@ -2907,7 +2913,14 @@ extern "C" uint64_t app_cocoa_dict_bridge(void* nsdict, void*, void*, void*) {
             keys += (i ? "," : "") + utf8(reinterpret_cast<id>(pairs[i].first));
         log("bridge: NSDictionary %p (%zu entries) dropped, keys: %s", nsdict, pairs.size(), keys.c_str());
     }
-    return empty;
+    // LOADER_DICT_BRIDGE=cocoa hands libswiftCore the cocoa bridge word (`pointer | 1 << 62`, what _BridgeStorage(objC:)
+    // builds) instead of the empty singleton, for testing whether an inlined subscript keeps the cocoa path.
+    const char* mode = getenv("LOADER_DICT_BRIDGE");
+    const uint64_t value = (nsdict && mode && std::strcmp(mode, "cocoa") == 0)
+                               ? (reinterpret_cast<uint64_t>(nsdict) | (1ULL << 62))
+                               : empty;
+    (void)result;
+    return value;
 }
 
 static bool app_decode_swift_string(uint64_t w0, uint64_t w1, const char** out, size_t* len) {
