@@ -527,3 +527,37 @@ bucket 0, everything above them empty, hashes still forced to 0 -- and copies th
 caller at `image+0x3bb000` supplying the bad metadata in `x20`. So the next question is which type metadata accessor that
 caller used -- the loader answers unknown `/Ma/` symbols with one shared eight-byte value-layout metadata, which is not a
 usable `Dictionary` generic argument. Still no pixels, no touch.
+
+## 2026-11-22 (ninth pass): the storage class gets real metadata, and the runtime allocator aborts next
+
+Sequel to `[x20 + 0x90]`. `_$ss18_DictionaryStorageCMa` is now answered by the app module: a 0xB0-byte class metadata
+block (`[-0x10]` destructor slot, `[-0x08]` value witness table taken from `$ss22__RawDictionaryStorageCMa`, kind `0x1F`,
+generic arguments at `+0x90`/`+0x98`). The accessor returns `(metadata, state = Complete)`, and its Key/Value slots take
+the real arguments when they validate as metadata, else String metadata.
+
+Two things the diagnostics settled:
+
+- The `/Ma/` wildcard block is an eight-byte *struct* metadata (kind `0x201`, `{dtor, vwt, meta[8]}`, about 0x50 bytes),
+  so `+0x90` read neighbouring data — the `0x4000000000000000` in the fault. That is exactly the reported mechanism.
+- `$sypN` (Any) does not hand back a metadata record here: its first word is a pointer (`0x...10c0`) and `[-8]` is
+  `0x100000030007`, so validation now requires a plausible kind *and* a value witness table behind the record, and the
+  value slot falls back to a two-word metadata when Any's is unusable.
+
+Because no synthesized metadata can be trusted for `allocate`'s size/alignment math, `resize` no longer calls it at all.
+The new table is built here from the storage's *own* isa: generic arguments at `isa+0x90`/`isa+0x98`, size at `vwt+0x48`
+and the alignment mask at `vwt+0x50` -- the words `allocate` reads -- falling back to 16/32 bytes for String/Any, which is
+what this app's bridged dictionaries hold. Entries keep the bucket-0 order the forced zero hash depends on, and the
+capacity/scale/seed bytes carry over.
+
+Result on device: the SIGSEGV at `libswiftCore+0x23d6fc/0x23d710` is **gone** (first run that reaches the resize and
+answers it: `resized dictionary to 8 buckets x 16/32 bytes (0 entries)`). What surfaces next is SIGABRT, and its stack is
+not ours:
+
+```
+swift_allocObject -> swift_slowAlloc -> swift_reportError -> abort
+guest image+0x3f589c
+```
+
+That is the stdlib's allocation trap, i.e. a `swift_allocObject(metadata, size, align)` whose size/alignment came out
+unusable -- the same synthesized-metadata problem one level down: any `/Ma/` symbol answered with the eight-byte struct
+metadata hands back a VWT that cannot describe the type being allocated. Still no pixels, no touch.

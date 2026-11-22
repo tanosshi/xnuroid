@@ -3167,22 +3167,255 @@ extern "C" void* app_dict_resize_ours(void* original, long capacity, long) {
 
 extern "C" void* app_dict_resize_ours(void* original, long capacity, long moving);
 
-extern "C" __attribute__((naked)) void app_dict_storage_resize() {
+// ---- class metadata for `_DictionaryStorage<Key, Value>` -------------------------------------------------------------
+// `allocate` reads the instantiated class metadata's generic-argument vector at `+0x90` (Key metadata) and `+0x98`
+// (Value metadata) and then `metadata[-8]` (its value witness table). The loader's `/Ma/` fallback answers an unknown
+// metadata accessor with one shared eight-byte *struct* metadata (kind 0x201, about 0x50 bytes), so `+0x90` stepped
+// outside that block and returned whatever the neighbouring data held -- for this process, `0x4000000000000000`.
+// Answer the storage class's own accessor with a real class metadata block instead, and repair the same two slots if a
+// bad one ever reaches the resize entry.
+static bool app_mapping_ok(uintptr_t a, size_t n);   // defined next to the range table below
+
+extern "C" uint64_t g_dict_cur_storage;
+
+namespace app_dictstorage {
+
+extern "C" void* app_swift_struct_metadata();
+
+bool readable(uint64_t p, size_t n) { return p >= 0x10000 && app_mapping_ok(static_cast<uintptr_t>(p), n); }
+
+// A metadata symbol points at the record itself, but an existential's can point at a two-word {metadata, state}
+// wrapper (that is what `$sypN` hands back here: its first word is the actual record). Accept either shape, and require
+// a value witness table behind the record, because `allocate` reads size and alignment straight out of it.
+uint64_t type_meta(const char* sym);   // fwd
+
+uint64_t viable_meta(uint64_t m) {
+    if (!readable(m, 0x10)) return 0;
+    const uint64_t kind = *reinterpret_cast<uint64_t*>(m);
+    const bool kind_ok = kind == 0x1F || kind == 0x200 || kind == 0x201 || kind == 0x202 || kind == 0x303;
+    if (!kind_ok || !readable(m - 8, 8)) return 0;
+    const uint64_t vwt = *reinterpret_cast<uint64_t*>(m - 8);
+    if (vwt < 0x10000 || vwt > 0x0000FFFFFFFFFFFFull) return 0;
+    return m;
+}
+
+uint64_t type_meta_impl(const char* sym) {
+    const uint64_t m = reinterpret_cast<uint64_t>(app::swift_runtime_symbol(sym));
+    if (!m) return 0;
+    if (uint64_t ok = viable_meta(m)) return ok;
+    if (readable(m, 8)) {
+        const uint64_t indirect = *reinterpret_cast<uint64_t*>(m);
+        if (uint64_t ok = viable_meta(indirect)) return ok;
+    }
+    return 0;
+}
+
+uint64_t string_meta() {
+    static uint64_t m = 0;
+    if (!m) m = type_meta_impl("$sSSN");
+    return m;
+}
+
+uint64_t any_meta() {
+    static uint64_t m = 0;
+    if (!m) {
+        m = type_meta_impl("$sypN");
+        // Any is two words on this ABI; without its real metadata `allocate` would size the value slots for String and
+        // a copy of the table would overflow. Optional<String> is the closest two-word metadata the runtime definitely
+        // has, since the same layout is what the app's own values use here.
+        if (!m) m = type_meta_impl("$sSqSSN");
+        if (!m) m = string_meta();
+    }
+    return m;
+}
+
+// A value witness table taken from a class the runtime owns, so the metadata block below has a complete one.
+uint64_t class_vwt() {
+    static uint64_t vwt = 0;
+    if (!vwt) {
+        using ma_t = uint64_t (*)();
+        auto ma = reinterpret_cast<ma_t>(app::swift_runtime_symbol("$ss22__RawDictionaryStorageCMa"));
+        if (ma) {
+            const uint64_t m = ma();
+            if (readable(m, 8) && *(reinterpret_cast<uint64_t*>(m - 8))) vwt = *(reinterpret_cast<uint64_t*>(m - 8));
+        }
+    }
+    return vwt;
+}
+
+bool plausible_type(uint64_t p) { return viable_meta(p) != 0; }
+
+// Key/Value pairs are almost always (String, Any): one block per pair, the two slots patched in.
+uint64_t block_for(uint64_t key, uint64_t val) {
+    static uint64_t cached_key = 0, cached_val = 0, cached_block = 0;
+    if (cached_block && cached_key == key && cached_val == val) return cached_block;
+    uint8_t* raw = static_cast<uint8_t*>(calloc(1, 0xB0 + 0x10));
+    if (!raw) return 0;
+    uint64_t* base = reinterpret_cast<uint64_t*>(raw + 0x10);
+    base[-2] = 0;                 // destructor slot: never called for a metatype
+    base[-1] = class_vwt();       // value witness table
+    base[0] = 0x1F;               // MetadataKind::Class
+    *reinterpret_cast<uint64_t*>(raw + 0x10 + 0x90) = key;
+    *reinterpret_cast<uint64_t*>(raw + 0x10 + 0x98) = val;
+    cached_key = key;
+    cached_val = val;
+    cached_block = reinterpret_cast<uint64_t>(base);
+    const uint64_t key_kind = readable(key, 8) ? *reinterpret_cast<uint64_t*>(key) : 0;
+    const uint64_t val_kind = readable(val, 8) ? *reinterpret_cast<uint64_t*>(val) : 0;
+    const uint64_t key_vwt = readable(key, 8) ? *reinterpret_cast<uint64_t*>(key - 8) : 0;
+    const uint64_t val_vwt = readable(val, 8) ? *reinterpret_cast<uint64_t*>(val - 8) : 0;
+    log("bridge: _DictionaryStorage metadata %p | key %#llx kind %#llx vwt %#llx | value %#llx kind %#llx vwt %#llx",
+        static_cast<void*>(base), static_cast<unsigned long long>(key), static_cast<unsigned long long>(key_kind),
+        static_cast<unsigned long long>(key_vwt), static_cast<unsigned long long>(val),
+        static_cast<unsigned long long>(val_kind), static_cast<unsigned long long>(val_vwt));
+    return cached_block;
+}
+
+// Returns metadata the stdlib can read `+0x90`/`+0x98` and `[-8]` from.
+uint64_t sanitize_class_meta(uint64_t m) {
+    const uint64_t fake_struct = reinterpret_cast<uint64_t>(app_swift_struct_metadata());
+    if (m && m != fake_struct && readable(m, 8) && *reinterpret_cast<uint64_t*>(m) == 0x1F && readable(m + 0x90, 0x10)) {
+        uint64_t k = *reinterpret_cast<uint64_t*>(m + 0x90);
+        uint64_t v = *reinterpret_cast<uint64_t*>(m + 0x98);
+        if (!plausible_type(k)) *reinterpret_cast<uint64_t*>(m + 0x90) = k = string_meta();
+        if (!plausible_type(v)) *reinterpret_cast<uint64_t*>(m + 0x98) = v = any_meta();
+        return m;
+    }
+    const uint64_t k = plausible_type(m) ? m : string_meta();
+    return block_for(k, any_meta());
+}
+
+uint64_t type_meta(const char* sym) { return type_meta_impl(sym); }
+
+}  // namespace app_dictstorage
+
+// The storage class's own metadata accessor: the generic arguments arrive as the two metadata arguments, so the block
+// carries the real Key/Value metadata the caller asked for whenever it is usable.
+struct MetaPair {
+    void* meta;
+    uint64_t state;   // 0 = Complete; a metadata accessor answers its state in x1
+};
+
+extern "C" MetaPair app_dictstorage_ma(void* key, void* value) {
+    const uint64_t k = app_dictstorage::plausible_type(reinterpret_cast<uint64_t>(key))
+                           ? reinterpret_cast<uint64_t>(key) : app_dictstorage::string_meta();
+    const uint64_t v = app_dictstorage::plausible_type(reinterpret_cast<uint64_t>(value))
+                           ? reinterpret_cast<uint64_t>(value) : app_dictstorage::any_meta();
+    return MetaPair{reinterpret_cast<void*>(app_dictstorage::block_for(k, v)), 0};
+}
+
+extern "C" __attribute__((naked)) void* app_dict_resize_forward_naked(void*, void*, void*, void*, void*);
+
+extern "C" void* app_dict_resize_forward(void* original, void* capacity, void* moving, void* key_meta, void* val_meta) {
+    return app_dict_resize_forward_naked(original, capacity, moving, key_meta, val_meta);
+}
+
+extern "C" void* app_dict_resize_generic(void* original, long capacity);
+
+extern "C" void* app_dict_resize_entry(void* original, void* capacity, void* moving, void* key_meta, void* val_meta) {
+    (void)key_meta;
+    (void)val_meta;
+    (void)moving;
+    const long cap = static_cast<long>(reinterpret_cast<intptr_t>(capacity));
+    if (original && reinterpret_cast<uint64_t>(original) == g_dict_cur_storage)
+        return app_dict_resize_ours(original, cap, 0);
+    if (auto* p = reinterpret_cast<void*>(app_dict_resize_generic(original, cap))) return p;
+    // Nothing sensible could be derived from the original storage: hand the call to the runtime after all.
+    const uint64_t fixed = app_dictstorage::sanitize_class_meta(reinterpret_cast<uint64_t>(key_meta));
+    return app_dict_resize_forward(original, capacity, moving, reinterpret_cast<void*>(fixed), val_meta);
+}
+
+// Growing *any* dictionary without the runtime's `allocate`. That entry point sizes the new table from the generic
+// Key/Value metadata it is given, and this process cannot supply real metadata for every instantiation (the overlay
+// type metadata accessors are synthesized). But the storage being grown already knows both sizes: its isa is the
+// instantiated `_DictionaryStorage<Key, Value>` class metadata, whose generic-argument vector is at +0x90/+0x98, and
+// each argument's value witness table gives size at +0x48 and the alignment mask at +0x50 -- the exact words `allocate`
+// reads. Build the wider table here from those, keeping the entry order that the forced zero hash depends on.
+extern "C" void* app_dict_resize_generic(void* original, long capacity) {
+    using namespace app_dictstorage;
+    if (!original || capacity <= 0 || capacity > (1 << 20)) return nullptr;
+    const uint64_t orig = reinterpret_cast<uint64_t>(original);
+    if (!readable(orig, 0x40)) return nullptr;
+    const uint64_t isa = *reinterpret_cast<uint64_t*>(orig);
+    if (!readable(isa, 0x100)) return nullptr;
+    const uint64_t key_meta = *reinterpret_cast<uint64_t*>(isa + 0x90);
+    const uint64_t val_meta = *reinterpret_cast<uint64_t*>(isa + 0x98);
+    auto size_of = [](uint64_t meta) -> uint64_t {
+        if (!viable_meta(meta)) return 0;
+        const uint64_t vwt = *reinterpret_cast<uint64_t*>(meta - 8);
+        if (!readable(vwt, 0x58)) return 0;
+        const uint64_t size = *reinterpret_cast<uint64_t*>(vwt + 0x48);
+        const uint64_t mask = *reinterpret_cast<uint8_t*>(vwt + 0x50);
+        const uint64_t align = mask + 1;
+        if (!size || size > 512 || !align || align > 64) return 0;
+        return (size + align - 1) & ~(align - 1);
+    };
+    // String/Any is what this app's bridged dictionaries hold, so it is the shape to fall back on.
+    uint64_t key_size = size_of(key_meta), val_size = size_of(val_meta);
+    if (!key_size || !val_size) {
+        key_size = 16;
+        val_size = 32;
+    }
+    const size_t n = *reinterpret_cast<uint64_t*>(orig + 0x10);
+    size_t buckets = 8;
+    while (static_cast<long>(buckets / 4 * 3) < capacity) buckets <<= 1;
+    unsigned scale = 0;
+    while ((1ull << scale) < buckets) ++scale;
+    const size_t words = buckets / 64;
+    uint8_t* obj = static_cast<uint8_t*>(calloc(1, 0x40 + words * 8));
+    uint8_t* keys = static_cast<uint8_t*>(calloc(buckets, key_size));
+    uint8_t* vals = static_cast<uint8_t*>(calloc(buckets, val_size));
+    if (!obj || !keys || !vals) return nullptr;
+    if (readable(orig + 0x30, 0x10)) {
+        const uint64_t old_keys = *reinterpret_cast<uint64_t*>(orig + 0x30);
+        const uint64_t old_vals = *reinterpret_cast<uint64_t*>(orig + 0x38);
+        const size_t keep = n < buckets ? n : buckets;
+        if (old_keys && readable(old_keys, keep * key_size)) std::memcpy(keys, reinterpret_cast<void*>(old_keys), keep * key_size);
+        if (old_vals && readable(old_vals, keep * val_size)) std::memcpy(vals, reinterpret_cast<void*>(old_vals), keep * val_size);
+    }
+    *reinterpret_cast<uint64_t*>(obj + 0x00) = isa;
+    *reinterpret_cast<uint64_t*>(obj + 0x08) = 2;
+    *reinterpret_cast<uint64_t*>(obj + 0x10) = n;
+    *reinterpret_cast<uint64_t*>(obj + 0x18) = buckets / 4 * 3;
+    std::memcpy(obj + 0x20, reinterpret_cast<void*>(orig + 0x20), 16);   // scale, age, seed, reserved
+    obj[0x20] = static_cast<uint8_t>(scale);
+    *reinterpret_cast<uint64_t*>(obj + 0x30) = reinterpret_cast<uint64_t>(keys);
+    *reinterpret_cast<uint64_t*>(obj + 0x38) = reinterpret_cast<uint64_t>(vals);
+    uint64_t* bits = reinterpret_cast<uint64_t*>(obj + 0x40);
+    for (size_t w = 0; w < words; ++w) bits[w] = ~0ull;
+    for (size_t i = n; i < buckets; ++i) bits[i >> 6] &= ~(1ull << (i & 63));
+    g_dict_cur_storage = reinterpret_cast<uint64_t>(obj);
+    g_dict_keys = reinterpret_cast<uint64_t>(keys);
+    g_dict_vals = reinterpret_cast<uint64_t>(vals);
+    g_dict_count = n;
+    g_dict_capacity = buckets / 4 * 3;
+    log("bridge: resized dictionary to %zu buckets x %llu/%llu bytes (%zu entries)", buckets,
+        static_cast<unsigned long long>(key_size), static_cast<unsigned long long>(val_size), n);
+    return obj;
+}
+
+// x20/x21 carry the generic context in swiftcall, so the entry passes them on as ordinary arguments and the forwarder
+// puts them back before branching to the runtime implementation.
+extern "C" __attribute__((naked)) void* app_dict_resize_forward_naked(void*, void*, void*, void*, void*) {
     __asm__ volatile(
-        "adrp x9, g_dict_cur_storage\n\t"
-        "add  x9, x9, :lo12:g_dict_cur_storage\n\t"
-        "ldr  x9, [x9]\n\t"
-        "cmp  x0, x9\n\t"
-        "b.ne 1f\n\t"
-        "b app_dict_resize_ours\n\t"   // ours: grow (or keep) it in C; x0/x1/x2 are as the caller left them
-        "1:\n\t"
+        "mov x20, x3\n\t"
+        "mov x21, x4\n\t"
         "adrp x9, g_dict_real_resize\n\t"
         "add  x9, x9, :lo12:g_dict_real_resize\n\t"
         "ldr  x9, [x9]\n\t"
-        "cbz  x9, 2f\n\t"
+        "cbz  x9, 1f\n\t"
         "br   x9\n\t"
-        "2:\n\t"
+        "1:\n\t"
         "ret\n\t");
+}
+
+
+
+extern "C" __attribute__((naked)) void app_dict_storage_resize() {
+    __asm__ volatile(
+        "mov x3, x20\n\t"        // hand the generic context to the C entry
+        "mov x4, x21\n\t"
+        "b app_dict_resize_entry\n\t");
 }
 
 extern "C" uint64_t app_cocoa_dict_bridge(void* nsdict, void* result, void*, void*) {
@@ -3271,6 +3504,8 @@ static bool mapped(uintptr_t a, size_t len) {
     return false;
 }
 }  // namespace app_strmap
+
+static bool app_mapping_ok(uintptr_t a, size_t n) { return app_strmap::mapped(a, n); }
 
 static bool app_string_guts_bytes(uint64_t w0, uint64_t w1, std::string& out) {
     out.clear();
@@ -3412,6 +3647,7 @@ void register_uikit_symbols(std::unordered_map<std::string, void*>& m) {
     g_dict_real_resize = reinterpret_cast<uint64_t>(
         app::swift_runtime_symbol("$ss18_DictionaryStorageC6resize8original8capacity4moveAByxq_Gs05__RawaB0C_SiSbtFZ"));
     log("bridge: resize passthrough = %#llx", static_cast<unsigned long long>(g_dict_real_resize));
+    m["_$ss18_DictionaryStorageCMa"] = reinterpret_cast<void*>(&app_dictstorage_ma);
     m["_$ss6HasherV9_finalizeSiyF"] = reinterpret_cast<void*>(&app_hasher_finalize);
     m["_$ss6HasherV8finalizeSiyF"] = reinterpret_cast<void*>(&app_hasher_finalize);
     m["_$sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF"] = reinterpret_cast<void*>(&app_nsstring_from_swift_string);
