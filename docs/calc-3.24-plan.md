@@ -404,3 +404,43 @@ conformance witnesses that the app already passes to the bridging thunk. Until t
 **State:** `./build_cli.sh` green; the app still reaches the run loop, attaches the storyboard root view controller, and
 traps at `Goods.swift:22` (now reported as `Signal 5` at the `brk`, with its file and line) before the first composed
 frame. No pixels, no touch.
+
+## 2026-11-22 (fifth pass): the dictionary bridge exists and is searched -- the key encoding is the last gap
+
+`Dictionary.unconditionallyBridgeFromObjectiveC` now builds a real `_RawDictionaryStorage` instead of the empty
+singleton. Layout taken from the app's own inlined `_NativeDictionary.find` at `image+0x39308`:
+
+```
+scale   = storage[0x20]                        bucket index = hash & ~(~0 << scale)
+buckets = storage + 0x40 (inline bitmap)        occupied = _buckets[bucket/64] >> (bucket%64) & 1
+keys    = *(storage + 0x30)  16-byte String slots, stride 16
+values  = *(storage + 0x38)  32-byte Any,  stride 32
+count   = *(storage + 0x10)
+```
+
+Built: `_count = N`, `_capacity = buckets-1`, `_scale = log2(buckets)`, `_seed = 0`, an inline bitmap with slots `0..N-1`
+occupied and `N..` empty, String keys in the app's ABI, `Any` values typed with String's metadata (`$sSSN`), and the
+isa from `$ss22__RawDictionaryStorageCMa` with the refcount pinned so one release never deallocates it.
+
+Two hooks make the table usable without ever computing a hash:
+
+- `Hasher._finalize` (`$ss6HasherV9_finalizeSiyF`, `$ss6HasherV8finalizeSiyF`) returns **0**, so every lookup starts at
+  bucket 0 and walks 0, 1, 2, ... — exactly the order the entries were written in, and a miss stops at the first empty
+  bucket, bucket `N`.
+- `_DictionaryStorage.resize(original:capacity:moving:)` answers our storages with themselves (a copy of an immutable
+  table is the table); everything else goes to the runtime's implementation.
+
+Verified on device: `bridge: native Dictionary 44 entries, 64 buckets, scale 6` and, with `LOADER_TRACE_DICT=1`,
+`dict probe: "UIRequiredDeviceCapabilities" ... vs "r REVENUECAT_APPGRO"` — the search really does start at bucket 0 and
+compare our stored keys, so the mechanism works.
+
+**The remaining gap is the query key's own encoding.** The app looks up a 19-character key whose words are
+`(0xD000000000000013, 0x800000…4e0)`, and the bytes at that pointer are `r REVENUECAT_APPGROUP` — i.e. the pointer lands
+two bytes into `Missing value for REVENUECAT_APPGROUP` (the same literal pool), so our stored
+`REVENUECAT_APPGROUP` never compares equal and `Goods.swift:22` still takes its `fatalError`. Both operands use the same
+`0xD0` count-and-flags nibble, and another key (`ICLOUD_KEY_PREFIX`) decodes exactly, so the rule that turns that word
+pair into a UTF-8 range is not the plain "count in word 0, pointer in word 1" this loader assumes. That is the next thing
+to pin down -- with the probe in place, one run shows the bytes around the pointer.
+
+**State:** build green; app reaches the run loop, attaches the storyboard root view controller, bridges its Info.plist
+into a real native dictionary, and still traps at `Goods.swift:22`. No pixels, no touch.

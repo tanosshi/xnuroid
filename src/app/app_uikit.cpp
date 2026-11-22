@@ -2898,6 +2898,133 @@ extern "C" void app_swift_assertion_failure(uint64_t a0, uint64_t a1, uint64_t a
 // Called as `_unconditionallyBridgeFromObjectiveC(_:result:)`. Its result word comes back in x0: the pointer in x1 is
 // NOT a writable result buffer here (writing through it faults, in a mapped read-only page), so the answer is the return
 // value only. Callers that read the bridged dictionary from x0 get it.
+// ---- a real NSDictionary -> Swift Dictionary bridge -------------------------------------------------------------
+// `_NativeDictionary.find` as the app inlines it (image+0x39308) indexes a bucket with `hash & ~(~0 << _scale)`
+// (_scale is the byte at storage+0x20), tests `_buckets[bucket/64] >> (bucket%64) & 1` (bitmap inline at +0x40), compares
+// the 16-byte String at `_rawKeys + bucket*16` (+0x30), reads the 32-byte `Any` at `_rawValues + bucket*32` (+0x38), and
+// walks bucket+1 until it meets an unoccupied bucket; `_count` is at +0x10.
+//
+// Hashes are forced to 0 (`Hasher._finalize`, which the app imports, is shimmed to return 0), so every lookup starts at
+// bucket 0 and walks 0, 1, 2, ...: entries go in slots 0..N-1 in order, and the first unoccupied bucket (N) ends the walk
+// for a key that is not there. No hashing, no padding, and `_count` stays consistent with the occupied buckets.
+namespace app_dict {
+
+std::vector<uint64_t> g_storage;   // fabricated storages live for the session
+
+uint64_t storage_metadata() {
+    static uint64_t meta = 0;
+    if (!meta) {
+        using fn_t = uint64_t (*)();
+        auto f = reinterpret_cast<fn_t>(app::swift_runtime_symbol("$ss22__RawDictionaryStorageCMa"));
+        if (f) meta = f();
+    }
+    return meta;
+}
+
+uint64_t string_metadata() {
+    static uint64_t meta = 0;
+    if (!meta) meta = reinterpret_cast<uint64_t>(app::swift_runtime_symbol("$sSSN"));
+    return meta;
+}
+
+// A String in the app's ABI: up to 15 bytes inline (tag 0xE0 | count in the top byte of the second word), otherwise an
+// immortal reference -- `_countAndFlags = 0xD000... | count`, `_object = 0x8000... | bytes`, the same pair the app's own
+// literals use (image+0x7273ac). The bytes are strdup'ed once and never freed.
+void make_string(uint64_t out[2], const std::string& s) {
+    out[0] = out[1] = 0;
+    if (s.size() <= 15) {
+        char buf[16] = {0};
+        std::memcpy(buf, s.data(), std::min<size_t>(s.size(), 15));
+        std::memcpy(out, buf, 8);
+        std::memcpy(reinterpret_cast<char*>(out) + 8, buf + 8, 7);
+        out[1] |= (0xE0ull | s.size()) << 56;
+        return;
+    }
+    char* p = strdup(s.c_str());
+    out[0] = 0xD000000000000000ull | s.size();
+    out[1] = 0x8000000000000000ull | reinterpret_cast<uint64_t>(p);
+}
+
+// The 32-byte `Any` holding a String: 16 bytes of String, 8 zero, then String's type metadata, so the app's
+// `dict[key] as? String` matches metadata-for-metadata and needs no bridging step.
+void make_string_any(uint8_t* out, const std::string& s) {
+    uint64_t words[2];
+    make_string(words, s);
+    std::memset(out, 0, 32);
+    std::memcpy(out, words, 16);
+    *reinterpret_cast<uint64_t*>(out + 24) = string_metadata();
+}
+
+std::string value_text(id v) {
+    if (!v) return std::string();
+    std::string s = utf8(v);
+    if (!s.empty()) return s;
+    char buf[40];
+    if (is_kind(v, "NSNumber")) {
+        std::snprintf(buf, sizeof buf, "%lld", static_cast<long long>(num_ival(v)));
+        return buf;
+    }
+    return std::string();
+}
+
+uint64_t build(id nsdict) {
+    const auto pairs = dict_entries(nsdict);
+    const size_t n = pairs.size();
+    const uint64_t meta = storage_metadata();
+    if (n == 0 || !meta || !string_metadata()) return 0;
+    size_t buckets = 8;
+    while (buckets < n + 1) buckets <<= 1;
+    unsigned scale = 0;
+    while ((1ull << scale) < buckets) ++scale;
+    const size_t words = buckets / 64;
+    uint8_t* obj = static_cast<uint8_t*>(calloc(1, 0x40 + words * 8));
+    uint8_t* keys = static_cast<uint8_t*>(calloc(buckets, 16));
+    uint8_t* vals = static_cast<uint8_t*>(calloc(buckets, 32));
+    if (!obj || !keys || !vals) return 0;
+    *reinterpret_cast<uint64_t*>(obj + 0x00) = meta;          // isa
+    *reinterpret_cast<uint64_t*>(obj + 0x08) = 2;             // refcount pinned: one release never deallocates it
+    *reinterpret_cast<uint64_t*>(obj + 0x10) = n;             // _count
+    *reinterpret_cast<uint64_t*>(obj + 0x18) = buckets - 1;   // _capacity
+    obj[0x20] = static_cast<uint8_t>(scale);                  // _scale
+    *reinterpret_cast<uint64_t*>(obj + 0x28) = 0;             // _seed
+    *reinterpret_cast<uint64_t*>(obj + 0x30) = reinterpret_cast<uint64_t>(keys);
+    *reinterpret_cast<uint64_t*>(obj + 0x38) = reinterpret_cast<uint64_t>(vals);
+    uint64_t* bits = reinterpret_cast<uint64_t*>(obj + 0x40);
+    for (size_t w = 0; w < words; ++w) bits[w] = ~0ull;
+    for (size_t i = n; i < buckets; ++i) bits[i >> 6] &= ~(1ull << (i & 63));   // everything from N on is empty
+    auto fill = [&](size_t bucket, size_t src) {
+        make_string(reinterpret_cast<uint64_t*>(keys + bucket * 16), utf8(pairs[src].first));
+        make_string_any(vals + bucket * 32, value_text(pairs[src].second));
+    };
+    for (size_t i = 0; i < n; ++i) fill(i, i);
+    g_storage.push_back(reinterpret_cast<uint64_t>(obj));
+    log("bridge: native Dictionary %zu entries, %zu buckets, scale %u, keys %p values %p", n, buckets, scale,
+        static_cast<void*>(keys), static_cast<void*>(vals));
+    return reinterpret_cast<uint64_t>(obj);
+}
+
+bool is_ours(void* p) {
+    const uint64_t v = reinterpret_cast<uint64_t>(p);
+    for (uint64_t s : g_storage) if (s == v) return true;
+    return false;
+}
+
+}  // namespace app_dict
+
+// A copy of a bridged dictionary goes through `_DictionaryStorage.resize(original:capacity:moving:)`. Our table is
+// already final and never mutates, so answering with the same storage is a valid copy; every other resize (the app's own
+// dictionaries, which do grow) goes to the runtime's implementation.
+// `Hasher._finalize()` is what turns a key into the hash the inlined dictionary code masks into a bucket index. Answering
+// 0 makes every key land on bucket 0 and probe upwards, which is exactly the order a bridged table is laid out in.
+extern "C" long app_hasher_finalize(void*) { return 0; }
+
+extern "C" void* app_dict_storage_resize(void* original, void* capacity, void* moving, bool flag) {
+    static auto real = reinterpret_cast<void* (*)(void*, void*, void*, bool)>(
+        app::swift_runtime_symbol("$ss18_DictionaryStorageC6resize8original8capacity4moveAByxq_Gs05__RawaB0C_SiSbtFZ"));
+    if (app_dict::is_ours(original)) return original;
+    return real ? real(original, capacity, moving, flag) : original;
+}
+
 extern "C" uint64_t app_cocoa_dict_bridge(void* nsdict, void* result, void*, void*) {
     static uint64_t empty = 0;
     if (!empty) {
@@ -2916,11 +3043,13 @@ extern "C" uint64_t app_cocoa_dict_bridge(void* nsdict, void* result, void*, voi
     // LOADER_DICT_BRIDGE=cocoa hands libswiftCore the cocoa bridge word (`pointer | 1 << 62`, what _BridgeStorage(objC:)
     // builds) instead of the empty singleton, for testing whether an inlined subscript keeps the cocoa path.
     const char* mode = getenv("LOADER_DICT_BRIDGE");
-    const uint64_t value = (nsdict && mode && std::strcmp(mode, "cocoa") == 0)
-                               ? (reinterpret_cast<uint64_t>(nsdict) | (1ULL << 62))
-                               : empty;
+    if (nsdict && mode && std::strcmp(mode, "cocoa") == 0)
+        return reinterpret_cast<uint64_t>(nsdict) | (1ULL << 62);
+    if (nsdict && (!mode || std::strcmp(mode, "empty") != 0)) {
+        if (const uint64_t built = app_dict::build(reinterpret_cast<id>(nsdict))) return built;
+    }
     (void)result;
-    return value;
+    return empty;
 }
 
 static bool app_decode_swift_string(uint64_t w0, uint64_t w1, const char** out, size_t* len) {
@@ -2996,9 +3125,12 @@ static bool app_string_guts_bytes(uint64_t w0, uint64_t w1, std::string& out) {
     }
     const uint64_t count = w0 & 0x0000FFFFFFFFFFFFULL;
     const uintptr_t storage = static_cast<uintptr_t>(w1 & 0x0000FFFFFFFFFFFFULL);
+    // Immortal string (a literal, or a key this bridge built): the bytes are at the pointer itself, marked in bits 63/60
+    // of the two words. A heap-backed native string keeps them 0x20 bytes into its storage object.
+    const bool immortal = (w1 >> 63) != 0 && ((w0 >> 56) & 0xDF) == 0xD0;
     if (count <= (1u << 20) && storage >= 0x10000 &&
-        app_strmap::mapped(storage + 0x20, static_cast<size_t>(count) + 1)) {
-        out.assign(reinterpret_cast<const char*>(storage + 0x20), static_cast<size_t>(count));
+        app_strmap::mapped(storage + (immortal ? 0 : 0x20), static_cast<size_t>(count) + 1)) {
+        out.assign(reinterpret_cast<const char*>(storage + (immortal ? 0 : 0x20)), static_cast<size_t>(count));
         return true;
     }
     if (getenv("LOADER_TRACE_STRCOMP"))
@@ -3012,6 +3144,24 @@ extern "C" bool app_string_compare_smol(uint64_t a0, uint64_t a1, uint64_t b0, u
     std::string a, b;
     if (!app_string_guts_bytes(a0, a1, a) || !app_string_guts_bytes(b0, b1, b)) return false;
     const int c = a.compare(b);
+    if (getenv("LOADER_TRACE_DICT") &&
+        (a.find("REVENUECAT") != std::string::npos || b.find("REVENUECAT") != std::string::npos)) {
+        log("dict probe: \"%s\" [%#llx %#llx] vs \"%s\" [%#llx %#llx] -> %d", a.c_str(),
+            static_cast<unsigned long long>(a0), static_cast<unsigned long long>(a1), b.c_str(),
+            static_cast<unsigned long long>(b0), static_cast<unsigned long long>(b1), c);
+        // Show the bytes either side of each immortal pointer: a literal that shares a pool with a longer string shows up
+        // here as an offset into it.
+        for (uint64_t w : {b0, b1, a0, a1}) {
+            const uintptr_t p = static_cast<uintptr_t>(w & 0x0000FFFFFFFFFFFFULL);
+            if (p < 0x10010) continue;
+            char buf[96] = {0};
+            for (size_t i = 0; i < 80; ++i) {
+                const char ch = reinterpret_cast<const char*>(p - 16)[i];
+                buf[i] = (ch >= 0x20 && ch < 0x7F) ? ch : '.';
+            }
+            log("  near %p (-16): %s", reinterpret_cast<void*>(p), buf);
+        }
+    }
     switch (expecting) {
         case 2: return c == 0;      // .same
         case 1: return c > 0;       // .reverse
@@ -3094,6 +3244,10 @@ void register_uikit_symbols(std::unordered_map<std::string, void*>& m) {
         m[n] = reinterpret_cast<void*>(&app_swift_assertion_failure);
     m["_$ss27_stringCompareWithSmolCheck__9expectingSbs11_StringGutsV_ADs01_G16ComparisonResultOtF"] =
         reinterpret_cast<void*>(&app_string_compare_smol);
+    m["_$ss18_DictionaryStorageC6resize8original8capacity4moveAByxq_Gs05__RawaB0C_SiSbtFZ"] =
+        reinterpret_cast<void*>(&app_dict_storage_resize);
+    m["_$ss6HasherV9_finalizeSiyF"] = reinterpret_cast<void*>(&app_hasher_finalize);
+    m["_$ss6HasherV8finalizeSiyF"] = reinterpret_cast<void*>(&app_hasher_finalize);
     m["_$sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF"] = reinterpret_cast<void*>(&app_nsstring_from_swift_string);
     m["_$sSa10FoundationE19_bridgeToObjectiveCSo7NSArrayCyF"] = reinterpret_cast<void*>(&app_nsarray_from_swift_array);
     m["_$sSS10FoundationE26_forceBridgeFromObjectiveC_6resultySo8NSStringC_SSSgztFZ"] = reinterpret_cast<void*>(&app_force_string_from_nsstring);
