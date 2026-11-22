@@ -2,6 +2,7 @@
 // UIWindow, UIViewController), touches, CALayer/CAEAGLLayer, CADisplayLink, and inert stand-ins for the controls an
 // OpenGL game rarely shows (alerts are answered with their cancel button so the game is never left waiting).
 #include "app.hpp"
+#include <dlfcn.h>
 
 #include <android/native_window.h>
 
@@ -724,7 +725,8 @@ static void window_make_key(id w) {
 
 static void set_root(id w, id vc) {
     WindowExt* e = wx(w);
-    if (!e || e->root == vc) return;
+    if (!e) { log("setRootViewController: window %p carries no window extent", static_cast<void*>(w)); return; }
+    if (e->root == vc) return;
     id old = e->root;
     if (old) {
         id ov = cx(old)->view;
@@ -733,10 +735,14 @@ static void set_root(id w, id vc) {
     e->root = retain(vc);
     if (vc) {
         id v = send(vc, "view");
+        log("setRootViewController: %s view=%p window=%p subviews-before=%zu", class_name(class_of(vc)),
+            static_cast<void*>(v), static_cast<void*>(w), e->subviews.size());
         if (v) {
             const Screen& s = screen();
             view_set_frame(v, {{0, 0}, {s.w_pt, s.h_pt}});
             add_subview(w, v);
+            log("setRootViewController: window subviews now %zu (view superview=%p)", e->subviews.size(),
+                static_cast<void*>(vx(v) ? vx(v)->superview : nullptr));
         }
         if (e->key) view_will_appear(vc, true);
     }
@@ -792,14 +798,87 @@ extern "C" void* app_swift_get_objc_class_from_metadata(void* metadata) { return
 // value never needs to be a real Swift String; returning the canonical empty String keeps the call site alive.
 struct SwiftStringValue { uint64_t count_and_flags, object; };
 static std::string g_swift_delegate_name;
+// Swift String <-> NSString bridging. libswiftFoundation (the Darwin overlay that normally implements these) does not
+// exist here, so the two directions are built on top of the side-loaded Swift runtime: String.utf8CString gives the
+// bytes for the NSString side, String._uncheckedFromUTF8 builds a real String for the other.
+static SwiftStringValue swift_string_from_utf8(const std::string& u) {
+    static SwiftStringValue (*make)(const char*, size_t) = nullptr;
+    if (!make) make = reinterpret_cast<SwiftStringValue (*)(const char*, size_t)>(
+        app::swift_runtime_symbol("$sSS18_uncheckedFromUTF8ySSSRys5UInt8VGFZ"));
+    return make ? make(u.data(), u.size()) : SwiftStringValue{0, 0};
+}
 extern "C" SwiftStringValue app_swift_string_from_nsstring(id s) {
-    if (s) {
-        // The one bridge on the launch path carries the app delegate's class name; keep it, because the overlay
-        // shim below cannot receive the Swift String itself.
-        g_swift_delegate_name = utf8(s);
-        log("Swift String bridge: %s", g_swift_delegate_name.c_str());
+    const std::string u = s ? utf8(s) : std::string();
+    if (s && getenv("LOADER_TRACE_SWIFT_STR")) {
+        g_swift_delegate_name = u;
+        log("Swift String bridge: %s", u.c_str());
     }
-    return SwiftStringValue{0, 0};
+    if (s && g_swift_delegate_name.empty() && u.find("AppDelegate") != std::string::npos) g_swift_delegate_name = u;
+    return swift_string_from_utf8(u);
+}
+
+// (String) -> NSString, for _$sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF. The app is built by a newer Swift
+// than the Android runtime we host, so its small-string tag (0xEx in the high byte) is not the one the runtime's own
+// utf8CString understands (bit 53). Decode the app's layout here and only hand the value to the runtime when it is a
+// representation the runtime recognises.
+extern "C" id app_nsstring_from_swift_string(uint64_t w0, uint64_t w1) {
+    std::string out;
+    if ((w1 >> 56) >= 0xE0) {
+        // Inline small string: 15 content bytes, count in the low nibble of the tag byte.
+        char buf[16];
+        memcpy(buf, &w0, 8);
+        memcpy(buf + 8, &w1, 7);
+        size_t n = static_cast<size_t>((w1 >> 56) & 0x0F);
+        if (n > 15) n = 15;
+        const size_t len = strnlen(buf, n);
+        out.assign(buf, len);
+    } else if (w1 & (uint64_t(1) << 53)) {
+        // Runtime-native small string: let libswiftCore materialise the bytes.
+        static void* (*utf8_cstr)(uint64_t, uint64_t) = nullptr;
+        if (!utf8_cstr) utf8_cstr = reinterpret_cast<void* (*)(uint64_t, uint64_t)>(
+            app::swift_runtime_symbol("$sSS11utf8CStrings15ContiguousArrayVys4Int8VGvg"));
+        void* storage = utf8_cstr ? utf8_cstr(w0, w1) : nullptr;
+        if (storage) {
+            // Native array storage: metadata, refcount, count, capacity; elements start at +32.
+            int64_t count = *reinterpret_cast<int64_t*>(static_cast<char*>(storage) + 16);
+            const char* bytes = static_cast<const char*>(storage) + 32;
+            if (count > 0 && count <= (1 << 20)) out.assign(bytes, strnlen(bytes, static_cast<size_t>(count)));
+        }
+    } else {
+        // Native large string: 48-bit count in the first word, storage pointer tagged in the second, bytes at +0x20.
+        const uint64_t count = w0 & 0xFFFFFFFFFFFFull;
+        const uintptr_t p = static_cast<uintptr_t>(w1 & 0xFF0FFFFFFFFFFFFFull) + 0x20;
+        if (count > 0 && count < (1 << 22)) out.assign(reinterpret_cast<const char*>(p), static_cast<size_t>(count));
+    }
+    if (getenv("LOADER_TRACE_SWIFT_STR")) log("swift String -> NSString: '%s'", out.c_str());
+    return str(out);
+}
+
+// (Array<Element>) -> NSArray, for _$sSa10FoundationE19_bridgeToObjectiveCSo7NSArrayCyF. Native Swift Array storage:
+// metadata, refcount, count at +0x10, capacity at +0x18, elements at +0x20. Class-element arrays (constraints,
+// views, strings already boxed by the caller) are one pointer per slot, which is what NSArray holds.
+extern "C" id app_nsarray_from_swift_array(uintptr_t storage) {
+    std::vector<id> items;
+    if (storage) {
+        const int64_t count = *reinterpret_cast<int64_t*>(storage + 0x10);
+        id* elems = reinterpret_cast<id*>(storage + 0x20);
+        if (count > 0 && count < (1 << 20))
+            for (int64_t i = 0; i < count; ++i) items.push_back(elems[i]);
+    }
+    return arr(items);
+}
+
+// NSString -> String? (inout result), for the force/conditional bridge helpers. Optional<String> is the 16-byte
+// String followed by its tag byte; .some is tag 0.
+extern "C" void app_force_string_from_nsstring(id s, void* out) {
+    SwiftStringValue v = swift_string_from_utf8(s ? utf8(s) : std::string());
+    if (!out) return;
+    *static_cast<SwiftStringValue*>(out) = v;
+    static_cast<unsigned char*>(out)[16] = 0;
+}
+extern "C" bool app_cond_string_from_nsstring(id s, void* out) {
+    app_force_string_from_nsstring(s, out);
+    return true;
 }
 
 extern "C" int app_UIApplicationMain(int argc, char** argv, id principal, id delegate_name);
@@ -890,6 +969,22 @@ extern "C" uint64_t app_armv7_host_send(uint64_t receiver, uint64_t selector, co
     return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(r));
 }
 
+// A guest `[super ...]` from the 32-bit loader: `from` is the class the message is written in, so the search starts at
+// its superclass. Only two register arguments are carried, which is what every super call in the launch path uses.
+extern "C" uint64_t app_armv7_host_send_super(uint64_t from_class, uint64_t receiver, uint64_t selector,
+                                              const uint64_t* args, int nargs) {
+    id obj = reinterpret_cast<id>(static_cast<uintptr_t>(receiver));
+    const char* name = reinterpret_cast<const char*>(static_cast<uintptr_t>(selector));
+    Class from = reinterpret_cast<Class>(static_cast<uintptr_t>(from_class));
+    if (!obj || !name || !*name) return 0;
+    auto a0 = reinterpret_cast<void*>(static_cast<uintptr_t>(args ? args[0] : 0));
+    auto a1 = reinterpret_cast<void*>(static_cast<uintptr_t>(args ? args[1] : 0));
+    id r = nargs >= 2 ? send_super<id>(obj, from, name, a0, a1)
+         : nargs == 1 ? send_super<id>(obj, from, name, a0)
+                      : send_super<id>(obj, from, name);
+    return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(r));
+}
+
 // A CGRect argument arrives as four 32-bit floats: two words in r2/r3, two on the stack.
 extern "C" uint64_t app_armv7_host_send_rect(uint64_t receiver, uint64_t selector, uint64_t w0, uint64_t w1,
                                              uint64_t w2, uint64_t w3) {
@@ -909,6 +1004,9 @@ extern "C" uint64_t app_armv7_host_send_rect(uint64_t receiver, uint64_t selecto
 
 extern "C" uint64_t app_armv7_class_object(const char* name) {
     if (!name || !*name) return 0;
+    // Guest code asks for classes as soon as it starts running, before UIApplicationMain gets a chance to build the
+    // host classes, so make sure foundation/UIKit are registered first.
+    if (!class_named("NSObject")) prepare();
     return static_cast<uint64_t>(class_named(name));
 }
 
@@ -916,6 +1014,7 @@ static struct Armv7BridgeInit {
     Armv7BridgeInit() {
         armv7bridge::register_class = &app_armv7_register_class;
         armv7bridge::host_send = &app_armv7_host_send;
+        armv7bridge::host_send_super = &app_armv7_host_send_super;
         armv7bridge::host_send_stret = &app_armv7_host_send_stret;
         armv7bridge::host_send_rect = &app_armv7_host_send_rect;
         armv7bridge::class_object = &app_armv7_class_object;
@@ -1047,11 +1146,17 @@ extern "C" int app_UIApplicationMain(int argc, char** argv, id principal, id del
     }
     id delegate = send(g_app, "delegate");
     id window = nullptr;
-    std::string sb = utf8(dict_get(info_dictionary(), "UIMainStoryboardFile"));
-    std::string nib = utf8(dict_get(info_dictionary(), "NSMainNibFile"));
+    id info = info_dictionary();
+    std::string sb = utf8(dict_get(info, "UIMainStoryboardFile"));
+    std::string nib = utf8(dict_get(info, "NSMainNibFile"));
+    log("launch: Info.plist %llu keys, storyboard \"%s\", nib \"%s\"",
+        static_cast<unsigned long long>(send<unsigned long>(info, "count")), sb.c_str(), nib.c_str());
     const char* use_sb = getenv("LOADER_APP_STORYBOARD");
     if (!sb.empty() && !(use_sb && std::strcmp(use_sb, "0") == 0)) {
-        id vc = nib_instantiate_storyboard_initial(sb);
+        id vc = nullptr;
+        try { vc = nib_instantiate_storyboard_initial(sb); }
+        catch (const std::exception& e) { log("storyboard %s: C++ exception %s", sb.c_str(), e.what()); }
+        catch (...) { log("storyboard %s: unknown C++ exception", sb.c_str()); }
         const Screen& s = screen();
         window = send(send_cls(C_UIWindow, "alloc"), "initWithFrame:", CGRect{{0, 0}, {s.w_pt, s.h_pt}});
         if (vc) send<void>(window, "setRootViewController:", vc);
@@ -1141,8 +1246,43 @@ CGRect coder_rect(id coder, const char* key) {
     return send<CGRect>(coder, "decodeCGRectForKey:", str(key));
 }
 
+// Auto Layout anchor bookkeeping. Anchors and constraints are lightweight records; the GLES compositor places views
+// from their frames, so these only need stable identities and the constraint data callers read back.
+struct ALInfo { id owner = nullptr; int attr = 0; id first = nullptr; id second = nullptr; double constant = 0; int rel = 0; };
+static std::unordered_map<void*, ALInfo>* g_al = new std::unordered_map<void*, ALInfo>();
+static Class g_AL_X, g_AL_Y, g_AL_D, g_AL_C;
+static id al_make_anchor(Class c, id owner, int attr) {
+    id a = alloc(c);
+    ALInfo& i = (*g_al)[a];
+    i.owner = owner;
+    i.attr = attr;
+    return a;
+}
+extern "C" uint64_t app_swift_zero_return() { return 0; }
+// Foundation's JSON (de)serialisation has no Android counterpart, so the encoder answers with an empty `Data`. Swift
+// returns a 16-byte nontrivial struct indirectly, but the guest reaches these through the stdlib's generic thunks,
+// and those pass the result buffer in x0 -- not in x8 like a direct call. Write through the first argument and leave
+// every result register alone; a mismatch here stores zeros at an uninitialised x8 and takes the process down.
+extern "C" void app_swift_empty_data(void* out, void*, void*, void*) {
+    if (!out) return;
+    *static_cast<uint64_t*>(out) = 0;                 // empty Data: inline representation, no storage
+    *(static_cast<uint64_t*>(out) + 1) = 0;
+}
+static id al_make_constraint(id first, id second, double constant, int rel) {
+    id c = alloc(g_AL_C);
+    ALInfo& i = (*g_al)[c];
+    i.first = first;
+    i.second = second;
+    i.constant = constant;
+    i.rel = rel;
+    return c;
+}
+
 static void define_view_class() {
-    C_UIResponder = def_class("UIResponder", "NSObject");
+    // iOS 8's UIResponder instance is 12 bytes, and a Swift subclass's field offsets are compiled against the
+    // superclass size iOS reported. The app keeps some offsets as baked constants and re-derives others from
+    // class_getInstanceSize at load time; a smaller size here makes the two disagree by a word, so match iOS.
+    C_UIResponder = def_class("UIResponder", "NSObject", 12);
     Class R = C_UIResponder;
     for (const char* s : {"touchesBegan:withEvent:", "touchesMoved:withEvent:", "touchesEnded:withEvent:", "touchesCancelled:withEvent:"}) {
         def(R, s, +[](id self, SEL cmd, id touches, id event) {
@@ -1331,6 +1471,70 @@ static void define_view_class() {
     def(V, "layoutMargins", +[](id, SEL) -> CGRect { return {{8, 8}, {8, 8}}; });
     def(V, "addConstraint:", +[](id, SEL, id) {});
     def(V, "addConstraints:", +[](id, SEL, id) {});
+
+    // Auto Layout: anchors, constraints and activation. The layout engine itself is the GLES compositor's frame
+    // placement, so constraints only record their data (and keep the objects alive for inspection).
+    Class LA = def_class("NSLayoutAnchor", "NSObject");
+    g_AL_X = def_class("NSLayoutXAxisAnchor", "NSLayoutAnchor");
+    g_AL_Y = def_class("NSLayoutYAxisAnchor", "NSLayoutAnchor");
+    g_AL_D = def_class("NSLayoutDimension", "NSLayoutAnchor");
+    Class LC = def_class("NSLayoutConstraint", "NSObject");
+    Class LG = def_class("UILayoutGuide", "NSObject");
+    g_AL_C = LC;
+#define ANCHOR(sel, attr, cls) def(V, sel, +[](id self, SEL) -> id { return al_make_anchor(cls, self, attr); });
+    ANCHOR("leadingAnchor", 1, g_AL_X)
+    ANCHOR("trailingAnchor", 2, g_AL_X)
+    ANCHOR("leftAnchor", 3, g_AL_X)
+    ANCHOR("rightAnchor", 4, g_AL_X)
+    ANCHOR("topAnchor", 5, g_AL_Y)
+    ANCHOR("bottomAnchor", 6, g_AL_Y)
+    ANCHOR("widthAnchor", 7, g_AL_D)
+    ANCHOR("heightAnchor", 8, g_AL_D)
+    ANCHOR("centerXAnchor", 9, g_AL_X)
+    ANCHOR("centerYAnchor", 10, g_AL_Y)
+    ANCHOR("firstBaselineAnchor", 11, g_AL_Y)
+    ANCHOR("lastBaselineAnchor", 12, g_AL_Y)
+#undef ANCHOR
+    def(LG, "leadingAnchor", +[](id self, SEL) -> id { return al_make_anchor(g_AL_X, self, 1); });
+    def(LG, "trailingAnchor", +[](id self, SEL) -> id { return al_make_anchor(g_AL_X, self, 2); });
+    def(LG, "topAnchor", +[](id self, SEL) -> id { return al_make_anchor(g_AL_Y, self, 5); });
+    def(LG, "bottomAnchor", +[](id self, SEL) -> id { return al_make_anchor(g_AL_Y, self, 6); });
+    def(LG, "widthAnchor", +[](id self, SEL) -> id { return al_make_anchor(g_AL_D, self, 7); });
+    def(LG, "heightAnchor", +[](id self, SEL) -> id { return al_make_anchor(g_AL_D, self, 8); });
+    defc(LC, "activateConstraints:", +[](id, SEL, id) {});
+    defc(LC, "deactivateConstraints:", +[](id, SEL, id) {});
+    def(LA, "constraintEqualToAnchor:", +[](id self, SEL, id other) -> id { return al_make_constraint(self, other, 0, 0); });
+    def(LA, "constraintGreaterThanOrEqualToAnchor:", +[](id self, SEL, id other) -> id { return al_make_constraint(self, other, 0, 1); });
+    def(LA, "constraintLessThanOrEqualToAnchor:", +[](id self, SEL, id other) -> id { return al_make_constraint(self, other, 0, -1); });
+    def(LA, "constraintEqualToAnchor:constant:", +[](id self, SEL, id other, double k) -> id { return al_make_constraint(self, other, k, 0); });
+    def(LA, "constraintGreaterThanOrEqualToAnchor:constant:", +[](id self, SEL, id other, double k) -> id { return al_make_constraint(self, other, k, 1); });
+    def(LA, "constraintLessThanOrEqualToAnchor:constant:", +[](id self, SEL, id other, double k) -> id { return al_make_constraint(self, other, k, -1); });
+    def(LA, "constraintEqualToAnchor:multiplier:", +[](id self, SEL, id other, double) -> id { return al_make_constraint(self, other, 0, 0); });
+    def(g_AL_D, "constraintEqualToConstant:", +[](id self, SEL, double k) -> id { return al_make_constraint(self, nullptr, k, 0); });
+    def(g_AL_D, "constraintGreaterThanOrEqualToConstant:", +[](id self, SEL, double k) -> id { return al_make_constraint(self, nullptr, k, 1); });
+    def(g_AL_D, "constraintLessThanOrEqualToConstant:", +[](id self, SEL, double k) -> id { return al_make_constraint(self, nullptr, k, -1); });
+    def(LC, "setActive:", +[](id, SEL, bool) {});
+    def(LC, "isActive", +[](id, SEL) -> bool { return true; });
+    def(LC, "firstAnchor", +[](id self, SEL) -> id { return (*g_al)[self].first; });
+    def(LC, "secondAnchor", +[](id self, SEL) -> id { return (*g_al)[self].second; });
+    def(LC, "firstItem", +[](id self, SEL) -> id {
+        id a = (*g_al)[self].first;
+        return a && (*g_al)[a].owner ? (*g_al)[a].owner : a;
+    });
+    def(LC, "secondItem", +[](id self, SEL) -> id {
+        id a = (*g_al)[self].second;
+        return a && (*g_al)[a].owner ? (*g_al)[a].owner : a;
+    });
+    def(LC, "firstAttribute", +[](id self, SEL) -> long { id a = (*g_al)[self].first; return a ? (*g_al)[a].attr : 0; });
+    def(LC, "secondAttribute", +[](id self, SEL) -> long { id a = (*g_al)[self].second; return a ? (*g_al)[a].attr : 0; });
+    def(LC, "relation", +[](id self, SEL) -> long { return (*g_al)[self].rel; });
+    def(LC, "constant", +[](id self, SEL) -> double { return (*g_al)[self].constant; });
+    def(LC, "multiplier", +[](id, SEL) -> double { return 1.0; });
+    def(LC, "setConstant:", +[](id self, SEL, double k) { (*g_al)[self].constant = k; });
+    def(LC, "priority", +[](id, SEL) -> double { return 1000.0; });
+    def(LC, "setPriority:", +[](id, SEL, double) {});
+    def(LC, "identifier", +[](id, SEL) -> id { return nullptr; });
+    def(LC, "setIdentifier:", +[](id, SEL, id) {});
     def(V, "setAccessibilityLabel:", +[](id, SEL, id) {});
     def(V, "setIsAccessibilityElement:", +[](id, SEL, bool) {});
     def(V, "snapshotViewAfterScreenUpdates:", +[](id, SEL, bool) -> id { return nullptr; });
@@ -1485,6 +1689,7 @@ static void define_controls() {
         CGSize s = img ? send<CGSize>(img, "size") : CGSize{0, 0};
         send(self, "initWithFrame:", CGRect{{0, 0}, s});
         set_prop(self, "image", img);
+        if (getenv("LOADER_TRACE_MSG")) log("UIImageView initWithImage: self=%p img=%p -> %p", static_cast<void*>(self), static_cast<void*>(img), static_cast<void*>(self));
         return self;
     });
     PROP_OBJ(IV, "image", "setImage:")
@@ -1900,6 +2105,7 @@ static void define_window_vc_app() {
             }
             e->loading = false;
             e->did_load = true;
+            if (getenv("LOADER_TRACE_VC")) log("view getter %s sending viewDidLoad guest=%d", class_name(class_of(self)), method_imp(self, sel("viewDidLoad")) ? 1 : 0);
             send<void>(self, "viewDidLoad");
         }
         return e->view;
@@ -1916,6 +2122,7 @@ static void define_window_vc_app() {
         release(old);
         // A nib hands the controller its view directly; that is the same "view is loaded" moment -view lazy-loads,
         // and UIKit sends viewDidLoad straight after it.
+        if (getenv("LOADER_TRACE_VC")) log("setView %s loading=%d did_load=%d guest=%d view=%p", class_name(class_of(self)), e->loading ? 1 : 0, e->did_load ? 1 : 0, method_imp(self, sel("viewDidLoad")) ? 1 : 0, static_cast<void*>(v));
         if (v && !e->loading && !e->did_load) { e->did_load = true; send<void>(self, "viewDidLoad"); }
     });
     def(VC, "loadView", +[](id self, SEL) {
@@ -2614,6 +2821,199 @@ static id* new_const_string(const char* s) {
     return slot;
 }
 
+static bool app_swift_false_return(void*, void*, void*, void*) { return false; }
+
+extern "C" void* app_swift_objc_vwt_addr();
+
+// Metadata for the Dispatch overlay's payload-less option enums. The Android overlay does not export these accessors;
+// the app only stores them in a queue's initializer, so a one-byte tiny-enum metadata answers every layout query.
+// Constructors whose real storage lives in Darwin-only overlays are answered with a plain runtime object: the guest
+// retains and releases the result, which a zero answer would turn into a dealloc through metadata address 0.
+static void* app_swift_dummy_object() {
+    Class c = class_named("NSObject");
+    return c ? reinterpret_cast<void*>(alloc(c)) : nullptr;
+}
+
+static void* app_swift_small_enum_metadata() {
+    // Destructor slot at [-16] and value witness table at [-8]: the runtime's dealloc branches through the
+    // destructor, and an empty slot would send it to address 0.
+    static struct { void* dtor; void* vwt; uintptr_t meta[8]; } block = {
+        reinterpret_cast<void*>(&app_swift_zero_return), nullptr, {0x201, 0, 0, 0, 1, 1, 0, 0}};
+    if (!block.vwt) block.vwt = app_swift_objc_vwt_addr();
+    return block.meta;
+}
+
+// `fatalError` reaches the real libswiftCore assertionFailure, which reports and then traps. Reporting is enough:
+// returning lets the caller carry on with a default value instead of aborting the whole app on a missing plist key.
+// Reports which precondition fired, then returns: the caller's next instruction is the trap, so the message is the
+// only diagnostic a swallow that does not help would leave behind.
+extern "C" void app_swift_assertion_failure(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                                           uint32_t a5) {
+    if (getenv("LOADER_TRACE_ASSERT"))
+        log("assertionFailure args: %#llx %#llx %#llx %#llx %#llx %#x", static_cast<unsigned long long>(a0),
+            static_cast<unsigned long long>(a1), static_cast<unsigned long long>(a2),
+            static_cast<unsigned long long>(a3), static_cast<unsigned long long>(a4), a5);
+    const uint64_t msg_p = a0, msg_c = a1, file_p = a2, file_c = a3, line = a4;
+    auto as_text = [](uint64_t p, uint64_t c) -> std::string {
+        if (p < 0x10000) return std::string();
+        const uint64_t n = c & 0x7FFFFFFFFFFFFFFFULL;
+        if (n > 0 && n <= 400) {
+            std::string s(reinterpret_cast<const char*>(p), static_cast<size_t>(n));
+            for (unsigned char ch : s)
+                if (ch < 0x20 || ch > 0x7E) { s.clear(); break; }
+            if (!s.empty()) return s;
+        }
+        // StaticString with the indirect flag, or a plain C string: read what is printable at the pointer.
+        std::string s;
+        for (size_t i = 0; i < 200; ++i) {
+            const char ch = reinterpret_cast<const char*>(p)[i];
+            if (!ch) break;
+            if (static_cast<unsigned char>(ch) < 0x20 || static_cast<unsigned char>(ch) > 0x7E) { s.clear(); break; }
+            s.push_back(ch);
+        }
+        return s;
+    };
+    // A Swift `fatalError("...")` reaches here as (StaticString "Fatal error", the message, file, line): the message
+    // arrives either as a small string in its own word pair or indirectly, behind a pointer with bit 63 set.
+    std::string reason = as_text(a4 & 0x7FFFFFFFFFFFFFFFULL, a5);
+    std::string direct = as_text(file_p, file_c);
+    if (direct.size() > reason.size()) reason = direct;
+    log("Swift assertionFailure swallowed: \"%s\"%s%s at %s:%llu (continuing)", as_text(msg_p, msg_c).c_str(),
+        reason.empty() ? "" : ": ", reason.c_str(), as_text(file_p, file_c).c_str(),
+        static_cast<unsigned long long>(line));
+}
+
+// Dictionary<->NSDictionary bridging has no lazy answer here. `Dictionary<String, Any>` is `guaranteedNative`
+// (neither key nor value is a class), so the compiler removes the cocoa branch from every inlined subscript and the
+// Darwin overlay would copy the whole dictionary into native storage with real String keys and real hashes. Native
+// storage we fabricate cannot satisfy that (its keys must hash and compare inside libswiftCore), and a cocoa word
+// (`pointer | 1 << 62`) makes the inlined find() read the tag as a bucket pointer.
+//
+// The app only reads keys it wrote itself, so a fresh install's answer -- an empty dictionary -- is both legal for
+// every code path and exactly what this launch expects. `__RawDictionaryStorage.empty` is the runtime's own empty
+// singleton, so no layout is assumed anywhere.
+extern "C" uint64_t app_cocoa_dict_bridge(void* nsdict, void*, void*, void*) {
+    static uint64_t empty = 0;
+    if (!empty) {
+        using get_t = uint64_t (*)();
+        auto get = reinterpret_cast<get_t>(swift_runtime_symbol("$ss22__RawDictionaryStorageC5emptys07__EmptyB9SingletonCvgZ"));
+        empty = get ? get() : (1ULL << 55);   // taggedPayload(0), the stdlib's other empty representation
+        log("bridge: empty Dictionary = %#llx", static_cast<unsigned long long>(empty));
+    }
+    if (nsdict) {
+        const auto pairs = dict_entries(reinterpret_cast<id>(nsdict));
+        std::string keys;
+        for (size_t i = 0; i < pairs.size() && i < 10; ++i)
+            keys += (i ? "," : "") + utf8(reinterpret_cast<id>(pairs[i].first));
+        log("bridge: NSDictionary %p (%zu entries) dropped, keys: %s", nsdict, pairs.size(), keys.c_str());
+    }
+    return empty;
+}
+
+static bool app_decode_swift_string(uint64_t w0, uint64_t w1, const char** out, size_t* len) {
+    static thread_local char inline_buf[16];
+    const unsigned hi1 = static_cast<unsigned>(w1 >> 56);
+    if (hi1 >= 0xE0 && hi1 <= 0xEF) {                     // Darwin inline small string
+        const size_t n = std::min<size_t>(hi1 & 0x0F, 15);
+        std::memcpy(inline_buf, &w0, 8);
+        std::memcpy(inline_buf + 8, &w1, 7);
+        inline_buf[n] = 0;
+        *out = inline_buf;
+        *len = n;
+        return true;
+    }
+    const unsigned hi0 = static_cast<unsigned>(w0 >> 56);
+    if (hi0 >= 0xE0 && hi0 <= 0xEF) {                      // same, words the other way round
+        const size_t n = std::min<size_t>(hi0 & 0x0F, 15);
+        std::memcpy(inline_buf, &w1, 8);
+        std::memcpy(inline_buf + 8, &w0, 7);
+        inline_buf[n] = 0;
+        *out = inline_buf;
+        *len = n;
+        return true;
+    }
+    // Heap-backed string: object in the first word, byte count in the second, UTF-8 start at +0x18.
+    if (w0 > 0x10000 && w0 < 0x8000000000ULL && hi0 < 0x80) {
+        const char* bytes = *reinterpret_cast<const char* const*>(reinterpret_cast<const char*>(w0) + 0x18);
+        if (bytes) { *out = bytes; *len = static_cast<size_t>(w1 & 0x0000FFFFFFFFFFFFULL); return true; }
+    }
+    return false;
+}
+
+// `_stringCompareWithSmolCheck(_:_:expecting:)` is what every inlined `==` / `<` / `>` on String compiles to, so it is
+// the one place a comparison can be intercepted at all. Both sides are decoded to UTF-8 here:
+//   * inline small string -- 15 bytes packed in the two words, tag 0xE0 | count in the high byte (both ABIs agree);
+//   * native large string -- 48-bit count in the first word, storage pointer in the second, bytes at storage + 0x20.
+// Anything the pointer check rejects is a word pair we cannot interpret; comparing it as empty keeps the app running
+// instead of handing libswiftCore a length it will try to allocate.
+namespace app_strmap {
+static std::vector<std::pair<uintptr_t, uintptr_t>>* g_ranges = nullptr;
+static void build() {
+    delete g_ranges;
+    g_ranges = new std::vector<std::pair<uintptr_t, uintptr_t>>();
+    FILE* f = fopen("/proc/self/maps", "r");
+    if (!f) return;
+    char line[512];
+    while (fgets(line, sizeof line, f)) {
+        unsigned long lo = 0, hi = 0;
+        if (sscanf(line, "%lx-%lx", &lo, &hi) == 2 && hi > lo) g_ranges->push_back({lo, hi});
+    }
+    fclose(f);
+}
+static bool mapped(uintptr_t a, size_t len) {
+    if (!g_ranges) build();
+    const uintptr_t end = a + len;
+    if (end < a) return false;
+    for (const auto& r : *g_ranges)
+        if (a >= r.first && (end <= r.second || len > (1 << 20)) && a < r.second) return true;
+    return false;
+}
+}  // namespace app_strmap
+
+static bool app_string_guts_bytes(uint64_t w0, uint64_t w1, std::string& out) {
+    out.clear();
+    const unsigned hi = static_cast<unsigned>(w1 >> 56);
+    if (hi >= 0xE0 && hi <= 0xEF) {
+        char buf[16];
+        std::memcpy(buf, &w0, 8);
+        std::memcpy(buf + 8, &w1, 7);
+        const size_t n = std::min<size_t>(hi & 0x0F, 15);
+        out.assign(buf, strnlen(buf, n));
+        return true;
+    }
+    const uint64_t count = w0 & 0x0000FFFFFFFFFFFFULL;
+    const uintptr_t storage = static_cast<uintptr_t>(w1 & 0x0000FFFFFFFFFFFFULL);
+    if (count <= (1u << 20) && storage >= 0x10000 &&
+        app_strmap::mapped(storage + 0x20, static_cast<size_t>(count) + 1)) {
+        out.assign(reinterpret_cast<const char*>(storage + 0x20), static_cast<size_t>(count));
+        return true;
+    }
+    if (getenv("LOADER_TRACE_STRCOMP"))
+        log("string compare: undecodable guts %#llx %#llx (count %llu storage %p)",
+            static_cast<unsigned long long>(w0), static_cast<unsigned long long>(w1),
+            static_cast<unsigned long long>(count), reinterpret_cast<void*>(storage));
+    return true;   // empty
+}
+
+extern "C" bool app_string_compare_smol(uint64_t a0, uint64_t a1, uint64_t b0, uint64_t b1, unsigned expecting) {
+    std::string a, b;
+    if (!app_string_guts_bytes(a0, a1, a) || !app_string_guts_bytes(b0, b1, b)) return false;
+    const int c = a.compare(b);
+    switch (expecting) {
+        case 2: return c == 0;      // .same
+        case 1: return c > 0;       // .reverse
+        default: return c < 0;      // .forward
+    }
+}
+
+extern "C" bool app_string_equals(uint64_t a0, uint64_t a1, uint64_t b0, uint64_t b1) {
+    const char *pa = nullptr, *pb = nullptr;
+    size_t la = 0, lb = 0;
+    if (!app_decode_swift_string(a0, a1, &pa, &la) || !app_decode_swift_string(b0, b1, &pb, &lb))
+        return false;
+    return la == lb && (la == 0 || std::memcmp(pa, pb, la) == 0);
+}
+
 void register_uikit_symbols(std::unordered_map<std::string, void*>& m) {
     m["_UIApplicationMain"] = reinterpret_cast<void*>(&app_UIApplicationMain);
     // Swift entries: the UIKit overlay's UIApplicationMain and the stdlib CommandLine getters its main() reads first.
@@ -2622,6 +3022,69 @@ void register_uikit_symbols(std::unordered_map<std::string, void*>& m) {
     m["_$ss11CommandLineO10unsafeArgvSpySpys4Int8VGSgGvgZ"] = reinterpret_cast<void*>(&app_swift_commandline_unsafe_argv);
     m["_swift_getObjCClassFromMetadata"] = reinterpret_cast<void*>(&app_swift_get_objc_class_from_metadata);
     m["_$sSS10FoundationE36_unconditionallyBridgeFromObjectiveCySSSo8NSStringCSgFZ"] = reinterpret_cast<void*>(&app_swift_string_from_nsstring);
+    // os/os_signpost logging: the overlay only writes to Apple's unified log, which has no Android counterpart. Answer
+    // the level/type getters and loggers with zero so instrumented launch paths run straight through.
+    for (const char* n : {"_$sSo13os_log_type_ta0A0E4infoABvgZ", "_$sSo13os_log_type_ta0A0E5debugABvgZ",
+                          "_$sSo13os_log_type_ta0A0E5errorABvgZ", "_$sSo13os_log_type_ta0A0E5faultABvgZ",
+                          "_$sSo13os_log_type_ta0A0E7defaultABvgZ", "_$sSo18os_signpost_type_ta0A0E3endABvgZ",
+                          "_$sSo18os_signpost_type_ta0A0E5beginABvgZ", "_$sSo9OS_os_logC0B0E7defaultABvgZ",
+                          "_$sSo9OS_os_logC0B0E9subsystem8categoryABSS_SStcfC", "_$s2os6LoggerV9logObjectSo03OS_a1_C0Cvg",
+                          // the os overlay's log entry points themselves: without them every instrumented line aborts
+                          "_$s2os0A4_log_3dso0B0__ySo0a1_B7_type_ta_SVSo03OS_a1_B0Cs12StaticStringVs7CVarArg_pdtF",
+                          "_$s2os0A10_signpost_3dso0B0__ySo0a1_B7_type_ta_SVSo03OS_a1_B0Cs12StaticStringVs7CVarArg_pdtF",
+                          "_$s2os6LoggerV6loggeryySS_SStcfC",
+                          "_$s2os6LoggerV9subsystem8categoryACSS_SStcfC"})
+        m[n] = reinterpret_cast<void*>(&app_swift_zero_return);
+    // StringProtocol.contains lives in Darwin's Foundation overlay. Every call the app makes with it is a DEBUG-build
+    // probe (`bundleIdentifier.contains("development")`), so answering "no such substring" is exactly right for the
+    // shipping bundle this loader runs.
+    m["_$sSy10FoundationE8containsySbqd__SyRd__lF"] = reinterpret_cast<void*>(&app_swift_false_return);
+    // Foundation.Date is a single Double (seconds since the 2001 reference date) in libswiftFoundation, which Android
+    // does not have. A zero value is that reference date; the app only logs and schedules with it here.
+    for (const char* n : {"_$s10Foundation4DateVACycfC",
+                          "_$s10Foundation4DateV7currentACvgZ",
+                          "_$s10Foundation4DateV20timeIntervalSinceNowSdvg",
+                          "_$s10Foundation4DateV19timeIntervalSince1970Sdvg",
+                          "_$s10Foundation4DateV23timeIntervalSinceReferenceSdvg",
+                          // Remaining Darwin-only Foundation value types the launch path touches.
+                          "_$s10Foundation4UUIDVACycfC",
+                          "_$s10Foundation4UUIDV10uuidStringACSgSS_tcfC",
+                          "_$s10Foundation4UUIDV10uuidStringSSvg",
+                          "_$s10Foundation4DataVACycfC",
+                          "_$s10Foundation3URLVACycfC",
+                          "_$s10Foundation11JSONEncoderCACycfc",
+                          "_$s10Foundation11JSONDecoderCACycfc"})
+        m[n] = reinterpret_cast<void*>(&app_swift_zero_return);
+    for (const char* n : {"_$s10Foundation11JSONEncoderCACycfc", "_$s10Foundation11JSONDecoderCACycfc",
+                          "_$s10Foundation4DataV19_bridgeToObjectiveCSo6NSDataCyF",
+                          "_$s10Foundation4DataV15_bridgeToObjectiveCSo6NSDataCyF"})
+        m[n] = reinterpret_cast<void*>(&app_swift_dummy_object);
+    // JSON serialisation lives in libswiftFoundation. An empty `Data` keeps the app's persistence code alive and is a
+    // value every `Data` operation understands.
+    for (const char* n : {"_$s10Foundation11JSONEncoderC6encodeyAA4DataVxKSERzlFTj",
+                          "_$s10Foundation4DataV36_unconditionallyBridgeFromObjectiveCyACSo6NSDataCSgFZ"})
+        m[n] = reinterpret_cast<void*>(&app_swift_empty_data);
+    for (const char* n : {"_$sSo17OS_dispatch_queueC8DispatchE20AutoreleaseFrequencyOMa",
+                          "_$sSo17OS_dispatch_queueC8DispatchE20AutoreleaseFrequencyOMn",
+                          "_$sSo17OS_dispatch_queueC8DispatchE10AttributesVMa",
+                          "_$sSo17OS_dispatch_queueC8DispatchE10AttributesVMn",
+                          "_$sSo17OS_dispatch_queueC8DispatchE16SchedulerOptionsVMa",
+                          "_$sSo17OS_dispatch_queueC8DispatchE16SchedulerOptionsVMn",
+                          "_$sSo17OS_dispatch_queueC8DispatchE17SchedulerTimeTypeVMa",
+                          "_$sSo17OS_dispatch_queueC8DispatchE17SchedulerTimeTypeV6StrideVMa"})
+        m[n] = reinterpret_cast<void*>(&app_swift_small_enum_metadata);
+    // Dictionary<->NSDictionary bridging is the Foundation overlay's entry point, which Android has no equivalent of.
+    // Answer it with the lazy cocoa bridge word the stdlib itself would produce and let libswiftCore do the rest.
+    m["_$sSD10FoundationE36_unconditionallyBridgeFromObjectiveCySDyxq_GSo12NSDictionaryCSgFZ"] = reinterpret_cast<void*>(&app_cocoa_dict_bridge);
+    for (const char* n : {"_$ss17_assertionFailure__4file4line5flagss5NeverOs12StaticStringV_SSAHSus6UInt32VtF",
+                          "_$ss17_assertionFailure__5flagss5NeverOs12StaticStringV_SSs6UInt32VtF"})
+        m[n] = reinterpret_cast<void*>(&app_swift_assertion_failure);
+    m["_$ss27_stringCompareWithSmolCheck__9expectingSbs11_StringGutsV_ADs01_G16ComparisonResultOtF"] =
+        reinterpret_cast<void*>(&app_string_compare_smol);
+    m["_$sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF"] = reinterpret_cast<void*>(&app_nsstring_from_swift_string);
+    m["_$sSa10FoundationE19_bridgeToObjectiveCSo7NSArrayCyF"] = reinterpret_cast<void*>(&app_nsarray_from_swift_array);
+    m["_$sSS10FoundationE26_forceBridgeFromObjectiveC_6resultySo8NSStringC_SSSgztFZ"] = reinterpret_cast<void*>(&app_force_string_from_nsstring);
+    m["_$sSS10FoundationE34_conditionallyBridgeFromObjectiveC_6resultSbSo8NSStringC_SSSgztFZ"] = reinterpret_cast<void*>(&app_cond_string_from_nsstring);
     m["_CACurrentMediaTime"] = reinterpret_cast<void*>(&app_CACurrentMediaTime);
     // notification names and other NSString constants exported by UIKit/QuartzCore
     for (const char* n : {"UIApplicationDidBecomeActiveNotification", "UIApplicationDidChangeStatusBarOrientationNotification",

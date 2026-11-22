@@ -2275,6 +2275,21 @@ static void shim_objc_msgSend(CallFrame& frame, void*) {
     frame.ret_x0 = frame.x[0];
 }
 
+// App mode fallback for every import nothing could answer. It is a real executable stub that answers zero, so a call
+// through any unresolved GOT slot lands in code and returns, and no import is ever bound to a PROT_NONE poison page
+// that a guest could branch into. The symbol is logged once so the log names what still needs behaviour.
+static void shim_app_nil(CallFrame& frame, void* ctx) {
+    const char* sym = trampoline_symbol(ctx);
+    static std::mutex mu;
+    static std::unordered_set<std::string> seen;
+    {
+        std::lock_guard<std::mutex> l(mu);
+        if (seen.insert(sym ? sym : "?").second) fprintf(stderr, "[APP] [STUB] %s\n", sym ? sym : "?");
+    }
+    frame.ret_x0 = 0;
+    frame.ret_x1 = 0;
+}
+
 static void shim_unresolved(CallFrame& frame, void* ctx) {
     dump_mmap_captures();
     dump_shim_ring(2);
@@ -3395,6 +3410,14 @@ static void* resolve_symbol(const std::string& name) {
         g_resolved_cache[name] = obj;
         return obj;
     }
+    // App mode never binds a poison page: a DATA import that turns out to be a function would branch into PROT_NONE
+    // memory. Every remaining name gets an executable zero-answer stub instead, which is safe for both a call and a
+    // load. The stub logs the symbol once so the log still names what needs real behaviour.
+    if (g_app_mode) {
+        void* stub = allocate_trampoline(shim_app_nil, strdup(name.c_str()));
+        g_resolved_cache[name] = stub;
+        return stub;
+    }
     if (!is_fn) {
         // DATA import: PROT_NONE poison slot, so the first touch names the symbol.
         if (void* slot = poison_slot_for(name)) {
@@ -3562,6 +3585,21 @@ static void segv_handler(int sig, siginfo_t* info, void* ctx) {
     log_term("sig_handler_exit", lr, 1, "loader_segv");
 
     wr_str(2, "[CRASH] pc -> "); describe_addr(2, pc); wr_str(2, "\n");
+
+    {
+        // The guest's __TEXT exists decrypted only in this process, so print the instruction words around pc; they
+        // decode offline with `llvm-mc -disassemble -triple=aarch64`, no gdb or root needed.
+        char line[256];
+        const uintptr_t at_pc = pc & ~static_cast<uintptr_t>(3);
+        for (int row = -12; row <= 2; ++row) {
+            const uintptr_t at = at_pc + static_cast<uintptr_t>(row) * 16;
+            if (at < 0x10000) continue;
+            const uint32_t* w = reinterpret_cast<const uint32_t*>(at);
+            snprintf(line, sizeof line, "[CRASH] %s %p: %08x %08x %08x %08x\n",
+                     row == 0 ? ">" : " ", reinterpret_cast<void*>(at), w[0], w[1], w[2], w[3]);
+            wr_str(2, line);
+        }
+    }
     wr_str(2, "[CRASH] lr -> "); describe_addr(2, lr); wr_str(2, "\n");
     {
         // Registers equal to the fault address (kernel strips the top tag byte).
@@ -3732,6 +3770,7 @@ extern "C" int loader_main(int argc, char** argv) {
     sigaction(SIGBUS, &sa, nullptr);
     sigaction(SIGABRT, &sa, nullptr);  // std::terminate / abort() -> full dump
     sigaction(SIGILL, &sa, nullptr);
+    sigaction(SIGTRAP, &sa, nullptr);   // a Swift trap (brk #1) would otherwise kill the process with no report
     // SIGUSR2 to any thread prints its stack to stderr (e.g. `run-as <package> kill -USR2 <tid>` on a hung app)
     {
         struct sigaction sa{};

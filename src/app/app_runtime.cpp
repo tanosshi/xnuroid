@@ -13,6 +13,7 @@
 #include <set>
 #include <shared_mutex>
 #include <unordered_set>
+#include <vector>
 
 extern "C" void app_objc_msgSend();
 extern "C" void app_objc_msgSendSuper2();
@@ -143,10 +144,31 @@ void set_guest_identity(Class host, uint32_t guest) {
 
 static inline uintptr_t rd(uintptr_t a);   // defined with the class-image readers below; class_named's tracing uses it
 
-static RClass* rc_of_class(Class c) {
+
+static RClass* rc_of_class_exact(Class c) {
     // Reject null, misaligned and low (tagged-pointer / small-integer) values before dereferencing: a class
     // pointer is always 8-byte aligned and well above the first page.
     if (c < 0x1000 || (c & 7)) return nullptr;
+    // Every class this runtime knows is registered under the address its objects carry, so answer from the table first:
+    // that is the whole cost of a lookup for a 64-bit guest whose classes live far above the 32-bit range.
+    {
+        std::lock_guard<std::recursive_mutex> l(g_rt);
+        auto it = by_addr().find(reinterpret_cast<uintptr_t>(c));
+        if (it != by_addr().end()) return it->second;
+    }
+    // A metadata accessor that could not complete answers with a placeholder, and 32-bit guest classes arrive as
+    // truncated words: neither is a mapped host object. Reading class_t.cache through one is an unmapped load, so
+    // reject anything the kernel does not have a page for and let the caller report "?" instead.
+    {
+        unsigned char present = 0;
+        const uintptr_t page = reinterpret_cast<uintptr_t>(c) & ~static_cast<uintptr_t>(4095);
+        if (mincore(reinterpret_cast<void*>(page), 4096, &present) != 0) {
+            if (getenv("LOADER_TRACE_CLASS"))
+                log("class %p: no mapped page (mincore errno %d)",
+                    reinterpret_cast<void*>(static_cast<uintptr_t>(c)), errno);
+            return nullptr;
+        }
+    }
     // A guest class_t lives in the interpreter's image, so its bytes must not be read as one of our class structs.
     const uintptr_t a = reinterpret_cast<uintptr_t>(c);
     if (a >= g_alias_lo.load(std::memory_order_relaxed) && a <= g_alias_hi.load(std::memory_order_relaxed)) {
@@ -160,6 +182,21 @@ static RClass* rc_of_class(Class c) {
     std::lock_guard<std::recursive_mutex> l(g_rt);
     auto it = by_addr().find(c);
     return it == by_addr().end() ? nullptr : it->second;
+}
+
+// 32-bit Swift stores an object's refcount in the word right after its metadata, and that is the upper half of a host
+// object's 64-bit isa. Retaining such an object from guest code therefore overwrites bits 32..63 of the isa, so every
+// class address below 4 GB is also accepted with a clobbered high word.
+static RClass* rc_of_class(Class c) {
+    // The exact address comes first. An arm64 guest's classes live far above 4 GB (the image is mapped by the host), so
+    // truncating first sent every app class to an unmapped low word: names came back "?" and storyboard classes
+    // degraded to their base class.
+    if (RClass* exact = rc_of_class_exact(c)) return exact;
+    const uintptr_t v = reinterpret_cast<uintptr_t>(c);
+    // 32-bit Swift stores an object's refcount in the word right after its metadata, and that is the upper half of a
+    // host object's 64-bit isa; retrying the low word recovers a class whose high half a 32-bit guest overwrote.
+    if (v > 0xFFFFFFFFull) return rc_of_class_exact(static_cast<Class>(v & 0xFFFFFFFFull));
+    return nullptr;
 }
 
 Class class_named(const char* name) {
@@ -228,13 +265,139 @@ static void* low_alloc(size_t n) {
     return r;
 }
 
+// 24-byte header: magic, refcount, ext, then one word sitting at object[-8]. For class objects that last word is the
+// Swift value-witness table, and the ext word at object[-16] is the Swift class-metadata destructor slot, because
+// libswiftCore reads metadata[-8] (VWT) and metadata[-0x10] (destructor) directly.
+struct Header { uint32_t magic; std::atomic<int32_t> rc; Ext* ext; void* swift_vwt; };
+static_assert(sizeof(Header) == 24, "header");
+constexpr uint32_t kObjMagic = 0xa110c8ed;
+constexpr uint32_t kClsMagic = 0x0b1ec7ed;
+constexpr uint32_t kBlkMagic = 0xb10cc0de;   // in front of a heap block: counted in the block's own flags, not here
+constexpr int32_t kImmortal = 1 << 30;
+constexpr int32_t kDeallocating = 1 << 29;
+
+// Swift's runtime reads a type's value-witness table from metadata[-1] and destroys class-reference array elements
+// through VWT slot 1. Objective-C classes have no such table in this (Linux) Swift runtime, so every class object
+// gets one shared table backed by this runtime's retain/release. Flags: alignment mask 7, IsNonPOD (bit 16) so
+// swift_arrayDestroy actually calls destroy, HasExtraInhabitants (bit 18) for Optional<AnyObject>.
+struct SwiftValueWitnessTable {
+    void* initializeBufferWithCopyOfBuffer;
+    void* destroy;
+    void* initializeWithCopy;
+    void* assignWithCopy;
+    void* initializeWithTake;
+    void* assignWithTake;
+    void* getEnumTagSinglePayload;
+    void* storeEnumTagSinglePayload;
+    size_t size, stride, flags;
+    void* getEnumTag;
+    void* destructiveProjectEnumData;
+    void* destructiveInjectEnumTag;
+};
+static void objc_vwt_init_with_copy(SwiftValueWitnessTable*, id* dest, id* src) { *dest = *src ? retain(*src) : nullptr; }
+static void objc_vwt_destroy(SwiftValueWitnessTable*, id* value) {
+    if (getenv("LOADER_TRACE_OBJC_RC")) log("vwt destroy %p", static_cast<void*>(*value));
+    if (*value) release(*value);
+    *value = nullptr;
+}
+static void objc_vwt_assign_with_copy(SwiftValueWitnessTable*, id* dest, id* src) {
+    if (*dest == *src) return;
+    id old = *dest;
+    *dest = *src ? retain(*src) : nullptr;
+    if (old) release(old);
+}
+static void objc_vwt_init_with_take(SwiftValueWitnessTable*, id* dest, id* src) { *dest = *src; }
+static void objc_vwt_assign_with_take(SwiftValueWitnessTable*, id* dest, id* src) {
+    if (*dest == *src) return;
+    if (*dest) release(*dest);
+    *dest = *src;
+}
+static void* objc_vwt_init_buffer_with_copy(SwiftValueWitnessTable*, id* dest, id* src, void*) {
+    *dest = *src ? retain(*src) : nullptr;
+    return dest;
+}
+// Value-witness slots for a single-payload Optional: the stdlib calls them as (value, which, extraInhabitants, metadata),
+// so the value pointer is the first argument, not a table pointer.
+static uint32_t objc_vwt_get_enum_tag(void* value, uint32_t extra, void* metadata) {
+    (void)extra;
+    (void)metadata;
+    if (!value) return 1;
+    return *static_cast<uint64_t*>(value) == 0x7ff8000000000000ULL ? 1 : 0;
+}
+static void objc_vwt_store_enum_tag(void* value, uint32_t which, uint32_t extra, void* metadata) {
+    (void)extra;
+    (void)metadata;
+    if (!value) return;
+    if (which != 0) *static_cast<uint64_t*>(value) = 0x7ff8000000000000ULL;   // NaN payload = .none
+}
+static uint32_t objc_vwt_get_enum_tag_multi(SwiftValueWitnessTable*, const id*, uint32_t) { return 0; }
+static void objc_vwt_project(SwiftValueWitnessTable*, id*) {}
+static void objc_vwt_inject(SwiftValueWitnessTable*, uint32_t, id*) {}
+extern "C" void app_swift_objc_destroy_trap(void* obj);   // defined after has_header()
+
+static SwiftValueWitnessTable g_objc_vwt = {
+    reinterpret_cast<void*>(&objc_vwt_init_buffer_with_copy),
+    reinterpret_cast<void*>(&objc_vwt_destroy),
+    reinterpret_cast<void*>(&objc_vwt_init_with_copy),
+    reinterpret_cast<void*>(&objc_vwt_assign_with_copy),
+    reinterpret_cast<void*>(&objc_vwt_init_with_take),
+    reinterpret_cast<void*>(&objc_vwt_assign_with_take),
+    reinterpret_cast<void*>(&objc_vwt_get_enum_tag),
+    reinterpret_cast<void*>(&objc_vwt_store_enum_tag),
+    8, 8, 0x50007,
+    reinterpret_cast<void*>(&objc_vwt_get_enum_tag_multi),
+    reinterpret_cast<void*>(&objc_vwt_project),
+    reinterpret_cast<void*>(&objc_vwt_inject),
+};
+
+extern "C" void* app_swift_objc_vwt_addr() { return &g_objc_vwt; }
+// Value metadata for a plain 8-byte Foundation value (Date, URL, IndexPath...). The Android image has no
+// libswiftFoundation, so these accessors are absent; the layout answers keep the guest's generic machinery running.
+extern "C" void* app_swift_struct_metadata() {
+    // [-16] = destructor slot, [-8] = value witness table, [0..] = metadata. Eight-byte POD with extra inhabitants
+    // so Optional<Date> and friends pack their tag into the value itself.
+    static struct { void* dtor; void* vwt; uintptr_t meta[8]; } block = {
+        reinterpret_cast<void*>(&app_swift_objc_destroy_trap),
+        &g_objc_vwt,
+        {0x201, 0, 0, 0, 8, 8, 0, 0}};
+    return block.meta;
+}
+
+// A `...Ma` symbol is a metadata accessor function, never data: (metadata, state) = accessor(request). Hand the
+// import an executable thunk that returns the synthesized metadata with state Complete instead of the metadata value
+// itself, which the guest would blr into 0x201.
+extern "C" void* app_swift_metadata_accessor(void* metadata) {
+    static std::mutex mu;
+    static std::unordered_map<void*, void*> cache;
+    std::lock_guard<std::mutex> l(mu);
+    auto it = cache.find(metadata);
+    if (it != cache.end()) return it->second;
+    const long page = sysconf(_SC_PAGESIZE);
+    if (page <= 0) return nullptr;
+    void* p = mmap(nullptr, static_cast<size_t>(page), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) return nullptr;
+    uint32_t code[4] = {0x58000080u /* ldr x0, #16 */, 0xD2800001u /* mov x1, #0 */, 0xD65F03C0u /* ret */, 0xD503201Fu};
+    std::memcpy(p, code, sizeof code);
+    std::memcpy(static_cast<char*>(p) + 16, &metadata, sizeof metadata);
+    mprotect(p, static_cast<size_t>(page), PROT_READ | PROT_EXEC);
+    __builtin___clear_cache(static_cast<char*>(p), static_cast<char*>(p) + 32);
+    cache[metadata] = p;
+    return p;
+}
+
 static class_t* new_class_struct(const char* name, uint32_t size) {
-    // classes get a header too (immortal), so has_header()/retain treat them uniformly
-    auto* mem = static_cast<uint8_t*>(low_alloc(16 + sizeof(class_t) + sizeof(class_ro_t)));
+    // classes get a header too (immortal), so has_header()/retain treat them uniformly. Given the 24-byte header, the
+    // ext word lands at class[-0x10] (Swift's class-metadata destructor slot) and the header's last word at class[-8]
+    // (Swift's value-witness table slot). An 8-byte pad keeps class metadata +0x28 zero so swift_arrayDestroy takes
+    // its generic destroy path instead of the compound-value-witness path.
+    auto* mem = static_cast<uint8_t*>(low_alloc(sizeof(Header) + sizeof(class_t) + 8 + sizeof(class_ro_t)));
     *reinterpret_cast<uint32_t*>(mem) = 0x0b1ec7ed;
     reinterpret_cast<std::atomic<int32_t>*>(mem + 4)->store(1 << 30);
-    auto* ct = reinterpret_cast<class_t*>(mem + 16);
-    auto* ro = reinterpret_cast<class_ro_t*>(mem + 16 + sizeof(class_t));
+    *reinterpret_cast<void**>(mem + 8) = reinterpret_cast<void*>(&app_swift_objc_destroy_trap);
+    auto* ct = reinterpret_cast<class_t*>(mem + sizeof(Header));
+    *reinterpret_cast<void**>(mem + 16) = reinterpret_cast<void*>(&g_objc_vwt);
+    *reinterpret_cast<uintptr_t*>(mem + sizeof(Header) + sizeof(class_t)) = 0;
+    auto* ro = reinterpret_cast<class_ro_t*>(mem + sizeof(Header) + sizeof(class_t) + 8);
     ro->name = strdup(name);
     ro->instanceStart = 8;
     ro->instanceSize = size;
@@ -315,13 +478,7 @@ void defc(Class c, const char* s, IMP imp) {
 // ---------------------------------------------------------------------------------------------------------------
 // objects
 // ---------------------------------------------------------------------------------------------------------------
-struct Header { uint32_t magic; std::atomic<int32_t> rc; Ext* ext; };
-static_assert(sizeof(Header) == 16, "header");
-constexpr uint32_t kObjMagic = 0xa110c8ed;
-constexpr uint32_t kClsMagic = 0x0b1ec7ed;
-constexpr uint32_t kBlkMagic = 0xb10cc0de;   // in front of a heap block: counted in the block's own flags, not here
-constexpr int32_t kImmortal = 1 << 30;
-constexpr int32_t kDeallocating = 1 << 29;
+
 
 // iOS ignores the top byte of a pointer (TBI), and guest code uses it: our objects come back with flags there. The
 // memory behind an object is always addressed through its canonical pointer, and anything outside the user address
@@ -336,6 +493,15 @@ bool has_header(id o) {
     uint32_t m = hdr(o)->magic;
     return m == kObjMagic || m == kClsMagic;
 }
+// Swift class metadata's destructor slot (class[-0x10]). Reached from _swift_release_dealloc once a refcount hits
+// zero: release this runtime's instances, ignore classes (immortal), and never fall through to arbitrary memory.
+extern "C" void app_swift_objc_destroy_trap(void* obj) {
+    id o = reinterpret_cast<id>(obj);
+    const uintptr_t v = reinterpret_cast<uintptr_t>(o);
+    if (!o || v < 0x40000000 || v >= 0x70000000 || !has_header(o)) return;
+    if (hdr(o)->magic == kObjMagic) release(o);
+}
+
 bool is_class_object(id o) {
     if (!o) return false;
     // One of our own instances is not a class, and must not be looked at as one: rc_of_class follows the word at
@@ -445,6 +611,12 @@ void release(id o) {
 
 // Retains o unless it is already being deallocated (its count reached zero): what a weak reference load needs. A
 // plain retain of a dying object returns it, and another thread then uses it after it is freed.
+// Objects the loader hands to Swift as class refs but which are not built on the runtime header (GCD queues are plain
+// C++ records): retain/release must leave them alone instead of reading a refcount out of a mutex.
+static std::unordered_set<uintptr_t>& opaque_set() { static std::unordered_set<uintptr_t> s; return s; }
+extern "C" void app_mark_opaque(void* p) { if (p) opaque_set().insert(reinterpret_cast<uintptr_t>(p)); }
+static bool is_opaque(const void* p) { return p && opaque_set().count(reinterpret_cast<uintptr_t>(p)) != 0; }
+
 bool try_retain(id o) {
     if (!has_header(o)) return o != nullptr;
     auto& rc = hdr(o)->rc;
@@ -727,12 +899,20 @@ static inline RClass* receiver_class(id obj) {
 
 IMP lookup(id obj, SEL s) {
     if (!obj) return nil_imp();
+    if (getenv("LOADER_TRACE_VC") && s && std::strcmp(s, "viewDidLoad") == 0)
+        log("lookup(inner) viewDidLoad for %s isa=%#lx", class_name(obj->isa), static_cast<unsigned long>(reinterpret_cast<uintptr_t>(obj->isa)));
     RClass* r = receiver_class(obj);
     if (!r) return nil_imp();
     RClass* init_cls = r->is_meta ? r->instance : r;
     if (init_cls && init_cls->init_state.load(std::memory_order_acquire) != 2) ensure_initialized(init_cls);
-    if (IMP imp = cache_find(r, s)) return imp;
-    return slow_lookup(r, s, obj, true);
+    const bool trace_vdl = getenv("LOADER_TRACE_VC") && s && std::strcmp(s, "viewDidLoad") == 0;
+    if (IMP imp = cache_find(r, s)) {
+        if (trace_vdl) log("  viewDidLoad IMP (cache) %p guest=%d", reinterpret_cast<void*>(imp), in_image(reinterpret_cast<void*>(imp)) ? 1 : 0);
+        return imp;
+    }
+    IMP imp = slow_lookup(r, s, obj, true);
+    if (trace_vdl) log("  viewDidLoad IMP (slow) %p guest=%d", reinterpret_cast<void*>(imp), in_image(reinterpret_cast<void*>(imp)) ? 1 : 0);
+    return imp;
 }
 
 IMP lookup_noforward(id obj, SEL s) {
@@ -769,11 +949,25 @@ IMP lookup_super(Class from, SEL s) {
 using namespace app;
 
 extern "C" IMP app_lookup_c(id obj, SEL s) {
-    if (trace_enabled("msg")) {
+    if (reinterpret_cast<uintptr_t>(obj) < 0x1000) {   // 0/1 sentinels must never be dereferenced as objects
+        log("msgSend receiver %p sel %s -> nil", reinterpret_cast<void*>(obj), s ? s : "?");
+        void** fp = reinterpret_cast<void**>(__builtin_frame_address(0));
+        for (int i = 0; fp && i < 8; ++i) {
+            void* ret = fp[1];
+            if (ret) log("  caller[%d] %p", i, ret);
+            fp = reinterpret_cast<void**>(fp[0]);
+        }
+        return nil_imp();
+    }
+    if (getenv("LOADER_TRACE_MSG")) {
         RClass* r = rc_of_class(obj->isa);
         log("msg %c[%s %s]", r && r->is_meta ? '+' : '-', r ? r->name.c_str() : "?", s);
     }
-    return lookup(obj, s);
+    IMP imp = lookup(obj, s);
+    if (getenv("LOADER_TRACE_VC") && s && std::strcmp(s, "viewDidLoad") == 0)
+        log("lookup viewDidLoad -> %p (guest=%d) for %s", reinterpret_cast<void*>(imp), in_image(reinterpret_cast<void*>(imp)) ? 1 : 0,
+            class_name(obj ? obj->isa : 0));
+    return imp;
 }
 
 // objc_super { receiver, current_class }: search starts at current_class's superclass
@@ -807,6 +1001,15 @@ static inline int32_t rdi32(uintptr_t a) { return *reinterpret_cast<int32_t*>(a)
 
 static const char* safe_class_name(uintptr_t p);
 
+// A __objc_selrefs slot that is not a pointer into the image can still be one of the selectors interned by sel()
+// (a heap copy made when the name was not in the image); recover its spelling by reverse lookup.
+static const char* selector_for_pointer(uintptr_t p) {
+    std::lock_guard<std::mutex> l(g_sel_mu);
+    if (!g_sels) return nullptr;
+    for (const auto& kv : *g_sels) if (reinterpret_cast<uintptr_t>(kv.second) == p) return kv.first.c_str();
+    return nullptr;
+}
+
 static void read_method_list_locked(uintptr_t list, RClass* into) {
     if (!list || (list & 7) || !in_image(reinterpret_cast<const void*>(list))) return;
     uint32_t ent = rd32(list), cnt = rd32(list + 4);
@@ -831,14 +1034,23 @@ static void read_method_list_locked(uintptr_t list, RClass* into) {
         if (!name && namep && (namep & 7) == 0 && in_image(reinterpret_cast<const void*>(namep))) {
             uintptr_t slot = rd(namep);
             if (!in_image(reinterpret_cast<const void*>(slot))) {
-                // chained-fixup rebase that the loader did not apply on this pass: bits 0..35 are the target offset
-                const uintptr_t decoded = image_base() + (slot & 0xfffffffffull);
-                if (in_image(reinterpret_cast<const void*>(decoded))) slot = decoded;
+                if (const char* interned = selector_for_pointer(slot)) {
+                    name = selector_name(interned);
+                } else {
+                    // chained-fixup rebase that the loader did not apply on this pass: bits 0..35 are the target offset
+                    const uintptr_t decoded = image_base() + (slot & 0xfffffffffull);
+                    if (in_image(reinterpret_cast<const void*>(decoded))) slot = decoded;
+                }
             }
-            if (in_image(reinterpret_cast<const void*>(slot))) name = selector_name(safe_class_name(slot));
+            if (!name && in_image(reinterpret_cast<const void*>(slot))) name = selector_name(safe_class_name(slot));
         }
         // Only follow entries whose selector really is a string in the image: a Swift class descriptor has no ObjC
         // method list behind ro+32, and the word there points at something that is not one.
+        if (getenv("LOADER_TRACE_MLIST") && into->name.find("ViewController") != std::string::npos)
+            log("mlist %s [%u/%u] list=%p e=%p namep=%p slot=%p name=%s nameoff=%d impoff=%d", into->name.c_str(), i, cnt,
+                reinterpret_cast<void*>(list), reinterpret_cast<void*>(e), reinterpret_cast<void*>(namep),
+                (namep && (namep & 7) == 0 && in_image(reinterpret_cast<const void*>(namep))) ? reinterpret_cast<void*>(rd(namep)) : nullptr,
+                name ? name : "(none)", rdi32(e), rdi32(e + 8));
         if (!name) continue;
         const char* types = rel ? reinterpret_cast<const char*>(e + 4 + rdi32(e + 4))
                                 : reinterpret_cast<const char*>(rd(e + 8));
@@ -902,9 +1114,16 @@ static RClass* register_guest_class_locked(uintptr_t cls) {
             r->name = nm;
             read_method_list_locked(rd(ro + 32), r);
             if (trace_enabled("swift") &&
-                (r->name.find("SceneDelegate") != std::string::npos || r->name.find("AppDelegate") != std::string::npos)) {
+                (r->name.find("SceneDelegate") != std::string::npos || r->name.find("AppDelegate") != std::string::npos ||
+                 (getenv("LOADER_TRACE_MORE_CLASSES") && r->name.find("ViewController") != std::string::npos))) {
                 log("%s methods (%zu):", r->name.c_str(), r->methods.size());
                 for (const auto& m : r->methods) log("  %s -> %p", m.first, reinterpret_cast<void*>(m.second));
+                log("  meta=%p (+0x%zx) data=%p (+0x%zx)", reinterpret_cast<void*>(c), static_cast<size_t>(c - image_base()),
+                    reinterpret_cast<void*>(ro), static_cast<size_t>(ro - image_base()));
+                for (int i = 0; i < 12; ++i)
+                    log("  data[%02x]=%016llx", i * 8, static_cast<unsigned long long>(rd(ro + i * 8)));
+                for (int i = 0; i < 16; ++i)
+                    log("  meta[%02x]=%016llx", i * 8, static_cast<unsigned long long>(rd(c + i * 8)));
             }
             read_protocols(rd(ro + 40), r);
         } else {
@@ -948,10 +1167,17 @@ void boot_guest(const ImageInfo& im) {
     g_zombies = getenv("LOADER_APP_ZOMBIES") != nullptr;
     std::lock_guard<std::recursive_mutex> l(g_rt);
     set_image_range(im.base, im.base + im.size);
-    // uniqued selector references
+    // uniqued selector references: a slot is either already a rebased pointer to the string or still the raw
+    // chained-fixup value (0x1<<56 | target offset). Passing the raw value to sel() would intern whatever bytes
+    // live at address 0x10000000xxxxxxxx, so decode it first and leave anything unresolved alone.
     for (uintptr_t p = im.selrefs; p < im.selrefs + im.selrefs_size; p += 8) {
         auto* slot = reinterpret_cast<uintptr_t*>(p);
-        *slot = reinterpret_cast<uintptr_t>(sel(reinterpret_cast<const char*>(*slot)));
+        uintptr_t str = *slot;
+        if (!in_image(reinterpret_cast<const void*>(str))) {
+            const uintptr_t decoded = image_base() + (str & 0xfffffffffull);
+            if (in_image(reinterpret_cast<const void*>(decoded))) str = decoded;
+        }
+        if (in_image(reinterpret_cast<const void*>(str))) *slot = reinterpret_cast<uintptr_t>(sel(reinterpret_cast<const char*>(str)));
     }
     std::vector<RClass*> guest;
     size_t n_swift = 0;
@@ -959,6 +1185,9 @@ void boot_guest(const ImageInfo& im) {
         uintptr_t c = rd(p) & ~7ull;
         if (!c) continue;
         RClass* r = register_guest_class_locked(c);
+        if (getenv("LOADER_TRACE_CLASS"))
+            log("guest class %p \"%s\" super %p%s", reinterpret_cast<void*>(c), r->name.c_str(),
+                reinterpret_cast<void*>(rd(c + 8)), r->swift ? " (swift)" : "");
         if (r->swift) ++n_swift;
         guest.push_back(r);
         guest.push_back(r->meta);
@@ -1066,10 +1295,10 @@ uintptr_t protocol_named(const char* name) {
     if (!g_protocols) g_protocols = new std::unordered_map<std::string, uintptr_t>();
     auto it = g_protocols->find(name);
     if (it != g_protocols->end()) return it->second;
-    auto* p = static_cast<uintptr_t*>(calloc(1, 16 + 80));
+    auto* p = static_cast<uintptr_t*>(calloc(1, sizeof(Header) + 80));
     reinterpret_cast<uint32_t*>(p)[0] = kClsMagic;
     reinterpret_cast<std::atomic<int32_t>*>(p)[1].store(kImmortal);
-    uintptr_t* obj = p + 2;
+    uintptr_t* obj = p + sizeof(Header) / sizeof(uintptr_t);
     Class pc = class_named("Protocol");
     obj[0] = pc;
     obj[1] = reinterpret_cast<uintptr_t>(strdup(name));
@@ -1612,7 +1841,9 @@ static id rt_retained_return(id o) { return o; }
 
 // objc_opt_self: the class of an object, with the isa mask applied (Swift calls it at every class-metadata entry).
 static id rt_opt_self(id o) {
-    return reinterpret_cast<id>(reinterpret_cast<uintptr_t>(o) & 0x00007ffffffffff8ULL);
+    const uintptr_t v = reinterpret_cast<uintptr_t>(o);
+    if (v < 0x1000 && getenv("LOADER_TRACE_MSG")) log("objc_opt_self(%p)", reinterpret_cast<void*>(v));
+    return reinterpret_cast<id>(v & 0x00007ffffffffff8ULL);
 }
 
 // Swift runtime entry points. An Objective-C app imports these when it links a Swift static library (this one bundles
@@ -1621,11 +1852,177 @@ static id rt_opt_self(id o) {
 static void swift_once(intptr_t* token, void (*function)(void*), void* context) {
     if (!token || !function) return;
     if (__atomic_load_n(token, __ATOMIC_ACQUIRE)) return;
-    static std::mutex mu;   // the guest has a handful of Swift globals: serialize them, then run the initializer once
-    std::lock_guard<std::mutex> l(mu);
+    // A global initializer routinely triggers another global's initializer on the same thread (the os.Log handler
+    // setup does), so the lock must be recursive: a plain mutex self-deadlocks the main thread inside viewDidLoad.
+    static std::recursive_mutex mu;
+    std::lock_guard<std::recursive_mutex> l(mu);
     if (__atomic_load_n(token, __ATOMIC_RELAXED)) return;
+    if (getenv("LOADER_TRACE_VC")) log("swift_once %p -> %p", static_cast<void*>(token), reinterpret_cast<void*>(function));
     function(context);
     __atomic_store_n(token, 1, __ATOMIC_RELEASE);
+    if (getenv("LOADER_TRACE_VC")) log("swift_once %p done", static_cast<void*>(token));
+}
+// String:CVarArg and friends live in Darwin's libswiftFoundation overlay, which Android does not have: the guest's
+// conformance accessor receives a placeholder, and the real swift_getWitnessTable walks it and faults. Confirm the
+// descriptor belongs to a loaded module before handing it over, and answer a zeroed table for the overlay ones the
+// os_log plumbing only passes around.
+static void* swift_get_witness_table_checked(void* conformance, void* type, void* args) {
+    using Fn = void* (*)(void*, void*, void*);
+    static Fn real = nullptr;
+    if (!real) real = reinterpret_cast<Fn>(app::swift_runtime_symbol("swift_getWitnessTable"));
+    Dl_info info;
+    if (conformance && dladdr(conformance, &info) && info.dli_fname && *info.dli_fname && real)
+        return real(conformance, type, args);
+    if (getenv("LOADER_TRACE_MSG"))
+        log("swift_getWitnessTable: foreign conformance %p type %p -> dummy", conformance, type);
+    static uintptr_t dummy[8] = {0};
+    return dummy;
+}
+// A Swift class's metadata accessor asks the runtime to complete its metadata, and completing it runs the guest's
+// singleton initializer. The Android runtime refuses descriptors laid out by the iOS toolchain's singleton record
+// (it dereferences a null entry), so for guest classes answer the class object the ObjC runtime already built for
+// that very name: it is the same isa instances carry, and same-module field offsets are compile-time constants.
+static void* swift_get_singleton_metadata_checked(void* request, void* descriptor) {
+    using Fn = void* (*)(void*, void*);
+    static Fn real = nullptr;
+    if (!real) real = reinterpret_cast<Fn>(app::swift_runtime_symbol("swift_getSingletonMetadata"));
+    if (descriptor && in_image(descriptor)) {
+        auto rel_name = [](const char* at) -> const char* {
+            int32_t off = *reinterpret_cast<const int32_t*>(at);
+            return at + off;
+        };
+        const char* nm = rel_name(static_cast<const char*>(descriptor) + 8);
+        const char* parent = rel_name(static_cast<const char*>(descriptor) + 4);
+        std::string module = rel_name(parent + 8);
+        std::string full = "_TtC" + std::to_string(module.size()) + module + std::to_string(std::strlen(nm)) + nm;
+        if (Class c = class_named(full.c_str())) {
+            if (getenv("LOADER_TRACE_VC")) log("singleton metadata %s -> class %#lx", full.c_str(), static_cast<unsigned long>(c));
+            return reinterpret_cast<void*>(static_cast<uintptr_t>(c));
+        }
+        if (getenv("LOADER_TRACE_VC")) log("singleton metadata %s: no class", full.c_str());
+    }
+    return real ? real(request, descriptor) : nullptr;
+}
+// Runtime type lookup by mangled name: the buffer can carry symbolic references (0x01 direct / 0x02 indirect relative
+// offsets) to descriptors that live in Darwin-only overlays. libswiftCore walks those and branches into unmapped
+// memory, so every reference is validated first and a plain eight-byte value metadata answers when one is unusable.
+struct MetadataResponse { void* metadata; uintptr_t state; };
+// mincore() reports mapped-but-PROT_NONE pages as present, so readability is decided from /proc/self/maps instead.
+static bool addr_mapped(const void* p) {
+    static std::vector<std::pair<uintptr_t, uintptr_t>> ranges;
+    static std::mutex mu;
+    auto lookup = [&](uintptr_t a) {
+        for (auto& r : ranges)
+            if (a >= r.first && a < r.second) return true;
+        return false;
+    };
+    if (!p) return false;
+    const uintptr_t a = reinterpret_cast<uintptr_t>(p);
+    std::lock_guard<std::mutex> l(mu);
+    if (!ranges.empty() && lookup(a)) return true;
+    ranges.clear();
+    if (FILE* f = std::fopen("/proc/self/maps", "r")) {
+        char line[512];
+        while (std::fgets(line, sizeof line, f)) {
+            unsigned long lo = 0, hi = 0;
+            char perms[8] = {0};
+            if (std::sscanf(line, "%lx-%lx %7s", &lo, &hi, perms) == 3 && perms[0] == 'r')
+                ranges.emplace_back(lo, hi);
+        }
+        std::fclose(f);
+    }
+    return lookup(a);
+}
+static bool guest_descriptor_usable(const char* d) {
+    // Only proves the descriptor header is readable: reading deeper (flags/name) means trusting an offset from a
+    // buffer that may not even be a mangled name, and a bad offset faults the loader instead of the runtime.
+    return addr_mapped(d) && addr_mapped(d + 8);
+}
+static MetadataResponse swift_get_type_by_mangled_checked(const char* start, size_t len, const void* ctx, const void* args) {
+    using Fn = MetadataResponse (*)(const char*, size_t, const void*, const void*);
+    static Fn real = nullptr;
+    if (!real) real = reinterpret_cast<Fn>(app::swift_runtime_symbol("swift_getTypeByMangledNameInContext2"));
+    bool unsafe = false;
+    for (size_t i = 0; i + 4 < len; ++i) {
+        const unsigned char c = static_cast<unsigned char>(start[i]);
+        if (c != 0x01 && c != 0x02) continue;
+        int32_t off = 0;
+        std::memcpy(&off, start + i + 1, 4);
+        const char* target = start + i + 1 + off;
+        if (c == 0x02) {
+            if (!addr_mapped(target)) { unsafe = true; break; }
+            void* slot = nullptr;
+            std::memcpy(&slot, target, sizeof slot);
+            target = static_cast<const char*>(slot);
+        }
+        if (!guest_descriptor_usable(target)) { unsafe = true; break; }
+    }
+    // Runtime name lookup is only ever used here for dynamic casts and storyboard class names; resolving through the
+    // guest descriptors reaches Darwin-overlay types the Android runtime cannot walk, and an unreadable reference only
+    // shows up deep inside swift_getTypeByMangledNode. Answer every lookup with the plain value metadata instead.
+    if (getenv("LOADER_TRACE_VC"))
+        log("type by mangled name (len=%zu unsafe=%d) -> value metadata", len, unsafe ? 1 : 0);
+    (void)real;
+    return {app_swift_struct_metadata(), 0};
+}
+
+// Identity/ownership entry points (not exported by the Android runtime). They must never answer NULL for a live
+// pointer: return the object, and keep the retain balance through the ObjC runtime where it applies.
+extern "C" void* app_unknown_retain(void* p) { if (p) retain(reinterpret_cast<id>(p)); return p; }
+extern "C" void* app_unknown_retain_n(void* p, size_t n) {
+    for (size_t i = 0; p && i < n; ++i) retain(reinterpret_cast<id>(p));
+    return p;
+}
+extern "C" void app_unknown_release(void* p) { if (p) release(reinterpret_cast<id>(p)); }
+extern "C" void app_unknown_release_n(void* p, size_t n) {
+    for (size_t i = 0; p && i < n; ++i) release(reinterpret_cast<id>(p));
+}
+extern "C" void* app_unknown_weak_init(void* slot, void* value) {
+    if (!slot) return nullptr;
+    *static_cast<void**>(slot) = value ? retain(reinterpret_cast<id>(value)) : nullptr;
+    return slot;
+}
+extern "C" void* app_unknown_weak_load(void* slot) {
+    if (!slot) return nullptr;
+    void* v = *static_cast<void**>(slot);
+    return v ? retain(reinterpret_cast<id>(v)) : nullptr;
+}
+extern "C" void app_unknown_weak_destroy(void* slot) {
+    if (!slot) return;
+    void* v = *static_cast<void**>(slot);
+    if (v) release(reinterpret_cast<id>(v));
+    *static_cast<void**>(slot) = nullptr;
+}
+
+// Darwin's small strings carry the length in the top byte (0xE0 | count) with the bytes inline in the two words.
+// Android's libswiftCore only understands its own bit-53 form, so it masks the tag away and dereferences address
+// 0x18. Decoding the bytes here makes every short string from the guest readable by the runtime.
+static thread_local uint8_t g_small_string_buf[16];
+static void* g_tramp_string_utf8 = nullptr;
+extern "C" const uint8_t* app_guard_string_shared_utf8(uint64_t w0, uint64_t w1) {
+    // This app's small strings carry the discriminator in the high byte of the SECOND word (0xE0 | count), with the
+    // UTF-8 bytes inline: 8 in the first word, 7 more in the second.
+    const uint8_t tag = static_cast<uint8_t>(w1 >> 56);
+    if (tag >= 0xE0 && tag <= 0xEF) {
+        uint8_t raw[16];
+        std::memcpy(raw, &w0, 8);
+        std::memcpy(raw + 8, &w1, 8);
+        const size_t n = (tag & 0x0F) > 15 ? 15 : static_cast<size_t>(tag & 0x0F);
+        std::memcpy(g_small_string_buf, raw, n);
+        g_small_string_buf[n] = 0;
+        return g_small_string_buf;
+    }
+    if (tag >= 0x80 && tag <= 0xDF) {
+        g_small_string_buf[0] = 0;
+        return g_small_string_buf;
+    }
+    // Heap-backed string: the object pointer is in the first word and carries the UTF-8 start at +0x18.
+    const uintptr_t object = w0 & 0x00FFFFFFFFFFFFFFULL;
+    if (!object) {
+        g_small_string_buf[0] = 0;
+        return g_small_string_buf;
+    }
+    return *reinterpret_cast<const uint8_t**>(reinterpret_cast<char*>(object) + 0x18);
 }
 static void* swift_get_object_type(id o) {
     return reinterpret_cast<void*>(o ? class_of(o) : 0);
@@ -1635,6 +2032,309 @@ static void* swift_objc_class_metadata(void* metadata) { return metadata; }
 }  // extern "C"
 
 namespace app {
+
+// libswiftCore's object model. iOS enforces W^X, so every Swift object the guest builds at runtime goes through
+// these entry points; the arm64 device has no Swift runtime library of its own, so the loader provides them.
+// A native Swift heap object begins with the metadata pointer (the isa ObjC sees) and a refcount word.
+extern "C" {
+static void* swift_rt_alloc_object(void* metadata, size_t size, size_t align_mask) {
+    if (size < 16) size = 16;
+    size_t align = (align_mask & 0xf) + 1;
+    if (align < 8) align = 8;
+    void* p = nullptr;
+    if (posix_memalign(&p, align, size) != 0 || !p) {
+        log("swift_allocObject(%p, %#zx) failed", metadata, size);
+        return nullptr;
+    }
+    std::memset(p, 0, size);
+    auto* w = static_cast<uintptr_t*>(p);
+    w[0] = reinterpret_cast<uintptr_t>(metadata);
+    w[1] = 1;
+    return p;
+}
+static void swift_rt_dealloc_object(void* p, size_t, size_t) { if (p && !in_image(p)) free(p); }
+static void* swift_rt_retain(void* p) { return p; }
+static void* swift_rt_retain_n(void* p, size_t) { return p; }
+static void swift_rt_release(void*) {}
+static void swift_rt_release_n(void*, size_t) {}
+static void swift_rt_noop(...) {}
+static void* swift_rt_begin_access(void* address, void*, uint32_t, void*) { return address; }
+static void swift_rt_end_access(void*) {}
+static void* swift_rt_weak_load(void* addr) { return addr ? *static_cast<void**>(addr) : nullptr; }
+static void swift_rt_weak_assign(void* addr, void* value) { if (addr) *static_cast<void**>(addr) = value; }
+// `_BridgeStorage` marks a bridged Objective-C object with bit 62 (`isObjC`); older Darwin builds also used bit 63.
+// Both are stripped here, because the Android runtime has no bridged representation at all and would read the tagged
+// word as a heap object and CAS a refcount into an unmapped address.
+static constexpr uintptr_t kBridgeBits = (uintptr_t(1) << 62) | (uintptr_t(1) << 63);
+// Darwin Swift bridges an Objective-C object into Swift by setting bit 63 of the object word. The Android runtime has
+// no bridged representation (there is no ObjC there), so it would read such a word as a heap object and CAS a
+// refcount into an unmapped address. Route those words through this runtime's ObjC retain/release instead.
+static void* (*g_swift_real_retain)(void*) = nullptr;
+static void* (*g_swift_real_release)(void*) = nullptr;
+extern "C" void* swift_tag_retain(void* p) {
+    const uintptr_t v = reinterpret_cast<uintptr_t>(p);
+    if (v & kBridgeBits) return reinterpret_cast<void*>(retain(reinterpret_cast<id>(v & ~kBridgeBits)));
+    // An object of this runtime's ObjC world (class or instance) must never reach libswiftCore: it has no header a
+    // Swift release could read. Classes are immortal; instances go through the ObjC refcount.
+    id o = reinterpret_cast<id>(v);
+    if (o && v < 0x40000000 && has_header(o)) return reinterpret_cast<void*>(hdr(o)->magic == kClsMagic ? o : retain(o));
+    return g_swift_real_retain ? g_swift_real_retain(p) : p;
+}
+extern "C" void* swift_tag_release(void* p) {
+    const uintptr_t v = reinterpret_cast<uintptr_t>(p);
+    if (v & kBridgeBits) {
+        release(reinterpret_cast<id>(v & ~kBridgeBits));
+        return nullptr;
+    }
+    id o = reinterpret_cast<id>(v);
+    if (o && v < 0x40000000 && has_header(o)) {
+        if (getenv("LOADER_TRACE_OBJC_RC")) log("swift_release(%p) magic=%#x", p, hdr(o)->magic);
+        if (hdr(o)->magic != kClsMagic) release(o);
+        return nullptr;
+    }
+    // An object whose metadata word is zero (a constructor answered by a zero stub) would send the runtime's dealloc
+    // through metadata[-16] straight to address 0. Leak it rather than fault.
+    if (o) {
+        uintptr_t metadata = 0;
+        if (!addr_mapped(o)) return nullptr;
+        std::memcpy(&metadata, o, sizeof metadata);
+        if (!metadata) return nullptr;
+    }
+    return g_swift_real_release ? g_swift_real_release(p) : nullptr;
+}
+// ---------------------------------------------------------------------------------------------------------------
+// libswiftCore .text hooks: its internal release path (array deinit, ARC fast paths) calls swift_release directly,
+// so import-level shims never see Objective-C objects. Each hooked entry keeps a relocated prologue trampoline that
+// falls back to the original code for genuine Swift heap objects.
+// ---------------------------------------------------------------------------------------------------------------
+static void* g_tramp_swift_retain = nullptr;
+static void* g_tramp_swift_release = nullptr;
+static void* g_tramp_swift_dealloc = nullptr;
+static void* g_tramp_bobj_retain = nullptr;
+static void* g_tramp_bobj_release = nullptr;
+
+static void write_abs_jump(void* at, void* target) {
+    auto* p = static_cast<uint32_t*>(at);
+    p[0] = 0x58000050u;   // ldr x16, #8
+    p[1] = 0xD61F0200u;   // br x16
+    memcpy(p + 2, &target, sizeof target);
+}
+static bool hook_swift_function(void* fn, void* target, void** orig) {
+    if (!fn || !orig) return false;
+    const long page = sysconf(_SC_PAGESIZE);
+    if (page <= 0) return false;
+    const uintptr_t start = reinterpret_cast<uintptr_t>(fn) & ~static_cast<uintptr_t>(page - 1);
+    const uintptr_t end = (reinterpret_cast<uintptr_t>(fn) + 16 + page - 1) & ~static_cast<uintptr_t>(page - 1);
+    void* tramp = mmap(nullptr, static_cast<size_t>(page), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (tramp == MAP_FAILED) return false;
+    memcpy(tramp, fn, 16);
+    write_abs_jump(static_cast<char*>(tramp) + 16, static_cast<char*>(fn) + 16);
+    mprotect(tramp, static_cast<size_t>(page), PROT_READ | PROT_EXEC);
+    __builtin___clear_cache(static_cast<char*>(tramp), static_cast<char*>(tramp) + 32);
+    if (mprotect(reinterpret_cast<void*>(start), static_cast<size_t>(end - start), PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+        log("swift hook: mprotect(RWX) failed for %p (errno=%d)", fn, errno);
+        return false;
+    }
+    write_abs_jump(fn, target);
+    __builtin___clear_cache(static_cast<char*>(fn), static_cast<char*>(fn) + 16);
+    if (mprotect(reinterpret_cast<void*>(start), static_cast<size_t>(end - start), PROT_READ | PROT_EXEC) != 0)
+        log("swift hook: mprotect(RX) restore failed for %p (errno=%d)", fn, errno);
+    *orig = tramp;
+    return true;
+}
+
+static bool is_our_swift_object(void* p, bool* is_class) {
+    const uintptr_t v = reinterpret_cast<uintptr_t>(p);
+    if (v < 0x40000000 || v >= 0x70000000) return false;
+    id o = reinterpret_cast<id>(p);
+    if (!has_header(o)) return false;
+    *is_class = hdr(o)->magic == kClsMagic;
+    return true;
+}
+
+extern "C" void* app_guard_swift_retain(void* p) {
+    const uintptr_t v = reinterpret_cast<uintptr_t>(p);
+    if (!v) return nullptr;
+    if (is_opaque(p)) return p;
+    if (v & kBridgeBits) return reinterpret_cast<void*>(retain(reinterpret_cast<id>(v & ~kBridgeBits)));
+    bool cls = false;
+    if (is_our_swift_object(p, &cls)) return cls ? p : reinterpret_cast<void*>(retain(reinterpret_cast<id>(p)));
+    return g_tramp_swift_retain ? reinterpret_cast<void* (*)(void*)>(g_tramp_swift_retain)(p) : p;
+}
+extern "C" void* app_guard_swift_release(void* p) {
+    const uintptr_t v = reinterpret_cast<uintptr_t>(p);
+    if (!v) return nullptr;
+    if (is_opaque(p)) return nullptr;
+    // A zero-answer stub can hand back a made-up object whose first word is 0. Releasing that reaches the runtime's
+    // dealloc, which branches through metadata[-16] and lands on address 0; leak it instead of faulting.
+    if (!addr_mapped(p)) return nullptr;
+    if (*reinterpret_cast<uintptr_t*>(p) == 0) return nullptr;
+    if (v >> 63) {
+        release(reinterpret_cast<id>(v & ~kBridgeBits));
+        return nullptr;
+    }
+    bool cls = false;
+    if (is_our_swift_object(p, &cls)) {
+        if (!cls) release(reinterpret_cast<id>(p));
+        return nullptr;
+    }
+    return g_tramp_swift_release ? reinterpret_cast<void* (*)(void*)>(g_tramp_swift_release)(p) : nullptr;
+}
+extern "C" void app_guard_swift_dealloc(void* p) {
+    bool cls = false;
+    if (p && is_our_swift_object(p, &cls)) {
+        if (!cls) release(reinterpret_cast<id>(p));
+        return;
+    }
+    if (g_tramp_swift_dealloc) reinterpret_cast<void (*)(void*)>(g_tramp_swift_dealloc)(p);
+}
+
+// String equality is the one place the two String ABIs meet: the guest holds Darwin-layout keys, while bridged
+// dictionary keys are ours. Comparing decoded UTF-8 makes both sides agree inside find(), Set and `switch`.
+extern "C" bool app_string_equals(uint64_t, uint64_t, uint64_t, uint64_t);
+static void* g_tramp_string_eq = nullptr;
+
+static void install_swift_runtime_hooks() {
+    struct { const char* name; void* guard; void** tramp; } hooks[] = {
+        {"swift_retain", reinterpret_cast<void*>(&app_guard_swift_retain), &g_tramp_swift_retain},
+        {"swift_release", reinterpret_cast<void*>(&app_guard_swift_release), &g_tramp_swift_release},
+        {"_swift_release_dealloc", reinterpret_cast<void*>(&app_guard_swift_dealloc), &g_tramp_swift_dealloc},
+        {"swift_bridgeObjectRetain", reinterpret_cast<void*>(&app_guard_swift_retain), &g_tramp_bobj_retain},
+        {"swift_bridgeObjectRelease", reinterpret_cast<void*>(&app_guard_swift_release), &g_tramp_bobj_release},
+        {"$sSS2eeoiySbSS_SStFZ", reinterpret_cast<void*>(&app_string_equals), &g_tramp_string_eq},
+    };
+    for (auto& h : hooks) {
+        void* fn = swift_runtime_symbol(h.name);
+        if (!fn) { log("swift hook: %s not found", h.name); continue; }
+        if (hook_swift_function(fn, h.guard, h.tramp)) log("swift hook: %s at %p", h.name, fn);
+    }
+    // _swift_release_dealloc is not exported by name in this runtime, but its entry is a fixed offset from the module
+    // base of libswiftCore (0x4aeefc in the 6.2 Android build). Hook it so a metadata-less object cannot jump to 0.
+    if (void* retain = swift_runtime_symbol("swift_retain")) {
+        Dl_info base_info;
+        if (dladdr(retain, &base_info) && base_info.dli_fbase) {
+            void* dealloc_fn = static_cast<char*>(base_info.dli_fbase) + 0x4aeefc;
+            // Destroying dummy objects is worthless here; the only observable effect was a branch through
+            // metadata[-16] to address 0. Make the whole dealloc a `ret`: every release becomes a leak, and
+            // nothing can ever jump to 0 from it again.
+            const long page = sysconf(_SC_PAGESIZE);
+            const uintptr_t start = reinterpret_cast<uintptr_t>(dealloc_fn) & ~static_cast<uintptr_t>(page - 1);
+            if (page > 0 && mprotect(reinterpret_cast<void*>(start), static_cast<size_t>(page), PROT_READ | PROT_WRITE | PROT_EXEC) == 0) {
+                *static_cast<uint32_t*>(dealloc_fn) = 0xD65F03C0u;   // ret
+                __builtin___clear_cache(static_cast<char*>(dealloc_fn), static_cast<char*>(dealloc_fn) + 4);
+                mprotect(reinterpret_cast<void*>(start), static_cast<size_t>(page), PROT_READ | PROT_EXEC);
+                log("swift hook: swift_release_dealloc -> ret at %p", dealloc_fn);
+            }
+        }
+    }
+    // The app was built against Darwin's String layout, whose small-string discriminator lives in the high byte of
+    // the second word (0xE0 | count). This runtime instead tests its own flag bits and then treats the words as a
+    // heap object pointer, which turns "USER_GROUP_NAME" into an address and faults inside Hasher.combine(bytes:).
+    // Dictionary hashing only needs to be consistent with itself, and every dictionary the guest touches is one of
+    // our bridged NSDictionary objects resolved by lookup(), so hashing is replaced by a constant: equal hashes are
+    // a legal hash-table state (a single bucket) and nothing can dereference a fake pointer again.
+    auto patch_insn = [](const char* sym, uint32_t a, uint32_t b) {
+        void* fn = swift_runtime_symbol(sym);
+        if (!fn) { log("swift hook: %s not found", sym); return; }
+        const long page = sysconf(_SC_PAGESIZE);
+        const uintptr_t start = reinterpret_cast<uintptr_t>(fn) & ~static_cast<uintptr_t>(page - 1);
+        if (page <= 0 || mprotect(reinterpret_cast<void*>(start), static_cast<size_t>(page), PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+            log("swift hook: %s mprotect failed", sym);
+            return;
+        }
+        *static_cast<uint32_t*>(fn) = a;
+        if (b) *reinterpret_cast<uint32_t*>(static_cast<char*>(fn) + 4) = b;
+        __builtin___clear_cache(static_cast<char*>(fn), static_cast<char*>(fn) + 8);
+        mprotect(reinterpret_cast<void*>(start), static_cast<size_t>(page), PROT_READ | PROT_EXEC);
+        log("swift hook: %s stubbed at %p", sym, fn);
+    };
+    patch_insn("$sSS4hash4intoys6HasherVz_tF", 0xD65F03C0u, 0u);            // String.hash(into:) -> ret
+    patch_insn("$sSS13_rawHashValue4seedS2i_tF", 0xD2800000u, 0xD65F03C0u);  // _rawHashValue(seed:) -> 0
+    // This accessor is a leaf too short for a relocated-prologue trampoline (entry+16 lands mid-instruction), so the
+    // whole function is replaced: the guard decodes Darwin small strings and reads heap-backed ones itself.
+    if (void* fn = swift_runtime_symbol("$ss13_StringObjectV18getSharedUTF8StartSPys5UInt8VGyF")) {
+        // Two entry points exist (the symbol and entry+12, which the runtime branches to directly), so only branch
+        // instructions may be written here. The 16-byte absolute jump goes in a page mapped near the library.
+        void* tramp = nullptr;
+        Dl_info fn_info;
+        if (dladdr(fn, &fn_info) && fn_info.dli_fbase) {
+            for (int i = 1; i <= 64 && !tramp; ++i) {
+                void* hint = static_cast<char*>(fn_info.dli_fbase) - static_cast<size_t>(i) * 0x100000;
+                void* p = mmap(hint, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                if (p == MAP_FAILED) continue;
+                const intptr_t delta = reinterpret_cast<char*>(p) - static_cast<char*>(fn);
+                if (delta > -0x07f00000 && delta < 0x07f00000) tramp = p;
+                else munmap(p, 4096);
+            }
+        }
+        if (tramp) {
+            write_abs_jump(tramp, reinterpret_cast<void*>(&app_guard_string_shared_utf8));
+            __builtin___clear_cache(static_cast<char*>(tramp), static_cast<char*>(tramp) + 16);
+            const long page = sysconf(_SC_PAGESIZE);
+            const uintptr_t start = reinterpret_cast<uintptr_t>(fn) & ~static_cast<uintptr_t>(page - 1);
+            const bool ok = page > 0 &&
+                mprotect(reinterpret_cast<void*>(start), static_cast<size_t>(page), PROT_READ | PROT_WRITE | PROT_EXEC) == 0;
+            auto patch_b = [&](int at) -> bool {
+                const intptr_t d = reinterpret_cast<char*>(tramp) - (static_cast<char*>(fn) + at);
+                if (d % 4 || d > 0x07fffffc || d < -0x07fffffc) return false;
+                *reinterpret_cast<uint32_t*>(static_cast<char*>(fn) + at) =
+                    0x14000000u | (static_cast<uint32_t>((d >> 2) & 0x03ffffff));
+                return true;
+            };
+            if (ok && patch_b(0) && patch_b(12)) {
+                __builtin___clear_cache(static_cast<char*>(fn), static_cast<char*>(fn) + 16);
+                mprotect(reinterpret_cast<void*>(start), static_cast<size_t>(page), PROT_READ | PROT_EXEC);
+                log("swift hook: getSharedUTF8Start -> b tramp %p", tramp);
+            } else {
+                if (ok) mprotect(reinterpret_cast<void*>(start), static_cast<size_t>(page), PROT_READ | PROT_EXEC);
+                log("swift hook: getSharedUTF8Start patch failed");
+            }
+        } else log("swift hook: getSharedUTF8Start no nearby trampoline");
+    } else log("swift hook: getSharedUTF8Start not found");
+    // Our import-level shims must call the trampoline from now on; the entry point itself is the guard.
+    if (g_tramp_swift_retain) g_swift_real_retain = reinterpret_cast<void* (*)(void*)>(g_tramp_swift_retain);
+    if (g_tramp_swift_release) g_swift_real_release = reinterpret_cast<void* (*)(void*)>(g_tramp_swift_release);
+}
+
+// Targets of the register-alias entry points in app_msgsend.s: the alias moved xN into x0 already.
+extern "C" id app_retain_entry(id o) { return retain(o); }
+extern "C" void app_release_entry(id o) { release(o); }
+extern "C" void* app_swift_retain_entry(void* p) { return swift_tag_retain(p); }
+extern "C" void* app_swift_release_entry(void* p) { return swift_tag_release(p); }
+#define ALIAS_REGS(X) X(1) X(2) X(3) X(4) X(5) X(6) X(7) X(8) X(9) X(10) X(11) X(12) X(13) X(14) \
+    X(15) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(24) X(25) X(26) X(27) X(28)
+#define DECL_OBJC_RETAIN(n) extern "C" void* app_objc_retain_x##n(void*);
+#define DECL_OBJC_RELEASE(n) extern "C" void app_objc_release_x##n(void*);
+#define DECL_SWIFT_RETAIN(n) extern "C" void* app_swift_retain_x##n(void*);
+#define DECL_SWIFT_RELEASE(n) extern "C" void* app_swift_release_x##n(void*);
+ALIAS_REGS(DECL_OBJC_RETAIN)
+ALIAS_REGS(DECL_OBJC_RELEASE)
+ALIAS_REGS(DECL_SWIFT_RETAIN)
+ALIAS_REGS(DECL_SWIFT_RELEASE)
+static void* objc_retain_alias_table[29] = {nullptr,
+#define ENTRY_OBJC_RETAIN(n) reinterpret_cast<void*>(&app_objc_retain_x##n),
+    ALIAS_REGS(ENTRY_OBJC_RETAIN)
+#undef ENTRY_OBJC_RETAIN
+};
+static void* objc_release_alias_table[29] = {nullptr,
+#define ENTRY_OBJC_RELEASE(n) reinterpret_cast<void*>(&app_objc_release_x##n),
+    ALIAS_REGS(ENTRY_OBJC_RELEASE)
+#undef ENTRY_OBJC_RELEASE
+};
+static void* swift_retain_alias_table[29] = {nullptr,
+#define ENTRY_SWIFT_RETAIN(n) reinterpret_cast<void*>(&app_swift_retain_x##n),
+    ALIAS_REGS(ENTRY_SWIFT_RETAIN)
+#undef ENTRY_SWIFT_RETAIN
+};
+static void* swift_release_alias_table[29] = {nullptr,
+#define ENTRY_SWIFT_RELEASE(n) reinterpret_cast<void*>(&app_swift_release_x##n),
+    ALIAS_REGS(ENTRY_SWIFT_RELEASE)
+#undef ENTRY_SWIFT_RELEASE
+};
+
+static void* swift_rt_weak_init(void* addr, void* value) { if (addr) *static_cast<void**>(addr) = value; return addr; }
+static void swift_rt_weak_destroy(void* addr) { if (addr) *static_cast<void**>(addr) = nullptr; }
+}
 
 void register_runtime_symbols(std::unordered_map<std::string, void*>& m) {
     auto r = [&](const char* n, auto f) { m[n] = reinterpret_cast<void*>(f); };
@@ -1646,6 +2346,22 @@ void register_runtime_symbols(std::unordered_map<std::string, void*>& m) {
     r("_objc_opt_self", &rt_opt_self);
     // Swift ABI: the app's only Swift code is inside a static library, reached through these four entry points.
     r("_swift_once", &swift_once);
+    // Identity/ownership entry points that the Android runtime does not export. A zero answer turns a live pointer into
+    // NULL, so they must hand the object back (and keep the retain/release balance through the ObjC runtime).
+    r("_swift_unknownObjectRetain", &app_unknown_retain);
+    r("_swift_unknownObjectRetain_n", &app_unknown_retain_n);
+    r("_swift_unknownObjectRelease", &app_unknown_release);
+    r("_swift_unknownObjectRelease_n", &app_unknown_release_n);
+    r("_swift_unknownObjectWeakInit", &app_unknown_weak_init);
+    r("_swift_unknownObjectWeakLoadStrong", &app_unknown_weak_load);
+    r("_swift_unknownObjectWeakDestroy", &app_unknown_weak_destroy);
+    r("_swift_unknownObjectUnownedInit", &app_unknown_weak_init);
+    r("_swift_unknownObjectUnownedLoadStrong", &app_unknown_weak_load);
+    r("_swift_unknownObjectUnownedDestroy", &app_unknown_weak_destroy);
+    r("_swift_getWitnessTable", &swift_get_witness_table_checked);
+    r("_swift_getSingletonMetadata", &swift_get_singleton_metadata_checked);
+    r("_swift_getTypeByMangledNameInContext2", &swift_get_type_by_mangled_checked);
+    r("_swift_getTypeByMangledNameInContext", &swift_get_type_by_mangled_checked);
     r("_swift_getObjectType", &swift_get_object_type);
     r("_swift_getObjCClassMetadata", &swift_objc_class_metadata);
     r("_swift_getInitializedObjCClass", &swift_objc_class_metadata);
@@ -1655,8 +2371,8 @@ void register_runtime_symbols(std::unordered_map<std::string, void*>& m) {
     for (int i = 1; i <= 28; ++i) {
         std::string ret = "_objc_retain_x" + std::to_string(i);
         std::string rel = "_objc_release_x" + std::to_string(i);
-        r(ret.c_str(), &rt_retain);
-        r(rel.c_str(), &rt_release);
+        r(ret.c_str(), objc_retain_alias_table[i]);
+        r(rel.c_str(), objc_release_alias_table[i]);
     }
     r("_objc_autorelease", &rt_autorelease);
     r("_objc_autoreleaseReturnValue", &rt_autorelease);
@@ -1757,6 +2473,27 @@ void register_runtime_symbols(std::unordered_map<std::string, void*>& m) {
     r("_objc_opt_class", &rt_opt_class);
     r("_objc_opt_isKindOfClass", &rt_opt_is_kind);
     r("_objc_opt_respondsToSelector", &rt_opt_responds);
+    // swift_allocObject / retain / release come from the side-loaded Android aarch64 runtime (see app_main.cpp);
+    // only the entry points the Linux runtime does not export are answered here, plus tag-aware wrappers for the
+    // object words Darwin's bridged representation produces.
+    g_swift_real_retain = reinterpret_cast<void* (*)(void*)>(swift_runtime_symbol("swift_retain"));
+    g_swift_real_release = reinterpret_cast<void* (*)(void*)>(swift_runtime_symbol("swift_release"));
+    m["_swift_retain"] = reinterpret_cast<void*>(&swift_tag_retain);
+    m["_swift_release"] = reinterpret_cast<void*>(&swift_tag_release);
+    m["_swift_bridgeObjectRetain"] = reinterpret_cast<void*>(&swift_tag_retain);
+    m["_swift_bridgeObjectRelease"] = reinterpret_cast<void*>(&swift_tag_release);
+    r("_swift_beginAccess", &swift_rt_begin_access);
+    r("_swift_endAccess", &swift_rt_end_access);
+    r("_swift_unknownObjectWeakLoadStrong", &swift_rt_weak_load);
+    r("_swift_unknownObjectWeakAssign", &swift_rt_weak_assign);
+    r("_swift_unknownObjectWeakInit", &swift_rt_weak_init);
+    r("_swift_unknownObjectWeakDestroy", &swift_rt_weak_destroy);
+    for (int i = 1; i <= 28; ++i) {
+        std::string ret = "_swift_retain_x" + std::to_string(i);
+        std::string rel = "_swift_release_x" + std::to_string(i);
+        m[ret] = swift_retain_alias_table[i];
+        m[rel] = swift_release_alias_table[i];
+    }
     r("__Block_copy", &app_Block_copy);
     r("__Block_release", &app_Block_release);
     r("__Block_object_assign", &app_Block_object_assign);
@@ -1769,6 +2506,7 @@ void register_runtime_symbols(std::unordered_map<std::string, void*>& m) {
     static uintptr_t empty_cache[4] = {0}, empty_vtable[4] = {0};
     m["__objc_empty_cache"] = empty_cache;
     m["__objc_empty_vtable"] = empty_vtable;
+    install_swift_runtime_hooks();
 }
 
 // ---------------------------------------------------------------------------------------------------------------

@@ -284,7 +284,7 @@ static CGRect nib_rect_from_bytes(const std::string& b, bool point) {
     return r;
 }
 
-id load_nib(const std::string& name, id owner, const std::string& extra_dir);
+static id load_nib_impl(const std::string& name, id owner, const std::string& extra_dir);
 
 // Instantiates one archive. References are object indices, so class names that are themselves archived NSStrings are
 // resolved recursively. A Swift class that the runtime cannot name falls back to the archive's UIOriginalClassName
@@ -452,7 +452,7 @@ static id nib_archive_instantiate(NArchive& a, id owner, const std::string& path
         size_t slash = path.rfind('/');
         std::string dir = slash == std::string::npos ? std::string() : path.substr(0, slash);
         log("nibarchive: loading view nib %s for %s", vn.c_str(), class_name(class_of(o)));
-        load_nib(vn, o, dir);
+        load_nib_impl(vn, o, dir);
     }
 
     id tops = nullptr;
@@ -497,7 +497,7 @@ std::string find_nib(const std::string& name, const std::string& extra_dir) {
 std::string g_storyboard_dir;
 
 // returns the top-level objects (autoreleased array) or nil
-id load_nib(const std::string& name, id owner, const std::string& extra_dir) {
+static id load_nib_impl(const std::string& name, id owner, const std::string& extra_dir) {
     std::string path = find_nib(name, extra_dir);
     if (path.empty()) { log("nib %s not found", name.c_str()); return nullptr; }
     std::string data;
@@ -540,6 +540,14 @@ id load_nib(const std::string& name, id owner, const std::string& extra_dir) {
     retain(result);
     delete ar;   // instantiated objects stay alive through their owners/outlets
     return autorelease(result);
+}
+
+// Nib loading runs inside UIApplicationMain, where an escaping C++ exception reaches std::terminate and aborts the
+// whole process. A malformed or unexpected archived value must only cost us that nib, not the launch.
+id load_nib(const std::string& name, id owner, const std::string& extra_dir) {
+    try { return load_nib_impl(name, owner, extra_dir); }
+    catch (const std::exception& e) { log("nib %s: C++ exception %s", name.c_str(), e.what()); return nullptr; }
+    catch (...) { log("nib %s: unknown C++ exception", name.c_str()); return nullptr; }
 }
 
 }  // namespace

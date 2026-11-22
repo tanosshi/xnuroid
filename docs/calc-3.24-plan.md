@@ -199,3 +199,163 @@ in the scene delegate can execute, and the window/hosting controller it would cr
   before spending the next block of work.
 - 2026-11-13: T1 met headlessly (25 s, 0 crashes, 2,070,360 px frame). Invalid-free fixed. APK with compositor
   installed, unlaunched. T2..T5 blocked on SwiftUI/Swift runtime. Plan written.
+
+## 2026-11-22: the wall is the missing Darwin Swift runtime, not method dispatch
+
+Binary facts (arm64 `andyworks-calculator`, file offsets, verified with llvm-objdump `--dyld-info`):
+
+- Imports by dylib: **7858 libswiftCore**, 2376 SwiftUI, 178 libswift_Concurrency, 215 StoreKit,
+  156 Combine, 42 libswiftDispatch, 40 CryptoKit, 28 SceneKit, 10 libswiftObservation, 6 libswiftSceneKit.
+  The IPA has no `Frameworks/` directory: every one of those is an OS dylib that lives in iOS's dyld shared
+  cache and does not exist in the Android process.
+- The app is a thin Mach-O: `LC_MAIN` -> `UIApplicationMain(argc, argv, nil, NSStringFromClass(AppDelegate))`.
+  Its own code is fully compiled, as asserted: `AppDelegate` methods at file `0x35f54/0x35fd4/0x36104/0x36184`,
+  `SceneDelegate` ro at `0x9d0f10` with `willConnect` = `0x36e7c` (an empty @MainActor executor-check thunk),
+  `ViewController` method list at `0x795738` with `viewDidLoad` = `0x5d0c`.
+- `viewDidLoad` builds the whole UI asynchronously:
+  `DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { ... }` via the libswiftDispatch overlay thunk
+  `_$sSo17OS_dispatch_queueC8DispatchE10asyncAfter...`.
+- Reached at runtime now: `AppDelegate.application:didFinishLaunchingWithOptions:` ->
+  `_$sSa034_makeUniqueAndReserveCapacityIfNotB0yyFyXl_Ts5` (Swift.Array `_makeUniqueAndReserveCapacityIfNotUnique`,
+  specialized for AnyObject) at image+0x17ffc. That machine code is in **libswiftCore**, not in this binary,
+  so it cannot be reached by parsing or calling `__TEXT,__text` more carefully.
+
+Loader fixes made while proving this (kept; real bugs):
+
+- `boot_guest` rewrote `__objc_selrefs` slots with `sel((char*)*slot)` without decoding chained-fixup values
+  first. Raw slots (`0x1<<56 | target`) were interned as garbage, which silently dropped 8 of 17
+  `ViewController` methods (including `viewDidLoad`). Slots are now decoded, or recovered by reverse lookup
+  when they point at an interned heap copy.
+- Real `SceneDelegate`/`ViewController`/`PrimaryView` ObjC method lists located and parsed with real IMPs;
+  `viewDidLoad` now resolves.
+- libswiftDispatch `asyncAfter(deadline:qos:flags:execute:)` overlay shim added (schedules the copied block).
+- Core libswiftCore object-model shims added: `swift_allocObject`/`initStackObject`/`deallocObject`,
+  `swift_retain(_n)`/`swift_release(_n)` and the `_xN` register thunks, `swift_beginAccess`/`endAccess`,
+  `swift_unknownObjectWeak*`.
+
+Consequence: running this IPA to a rendered UI on Android requires an arm64 **Darwin** Swift runtime
+(and SceneKit/SwiftUI) implementation, not further reverse engineering of this executable. The app's own
+machine code is all present; the libraries it calls into are not on this device.
+
+## 2026-11-22 (second pass): Swift runtime side-loaded, launch reaches the app's own run loop
+
+The wall recorded above (no arm64 Darwin Swift runtime) has been worked around, not solved: a **real Android aarch64
+Swift 6.2 runtime** is pushed to `/data/local/tmp/swiftrt` and dlopen'ed by `app::SwiftRuntime`
+(`LOADER_SWIFT_RUNTIME_DIR`). The arm64 Swift ABI is the same on both platforms; only the libraries differ. Loaded:
+`libc++_shared`, `libBlocksRuntime`, `libdispatch`, `libswiftCore`, `libswift_Concurrency`, `libswiftSwiftOnoneSupport`,
+`libswift_StringProcessing`, `libswiftSynchronization`, `libswiftDispatch` (`libswiftObservation` fails on a missing
+`swift::threading::fatal`, harmless).
+
+Run command used for every result below (device SM-S926B, 20-25 s, no foreground launch):
+
+```
+cd /data/local/tmp/calc324 && LOADER_APP=1 LOADER_ALLOW_UNRESOLVED=1 LOADER_AUDIO=0   LOADER_SWIFT_RUNTIME_DIR=/data/local/tmp/swiftrt LOADER_GAME_DIR=/data/local/tmp/calc324   timeout -s KILL 25 /data/local/tmp/xnuroid_loader
+```
+
+**Reached (observed):** AppDelegate `didFinishLaunchingWithOptions:` runs to completion, the storyboard loads
+(`ViewController` view nib, 16 objects; `UINavigationController` nib, 33 objects), the app's own Swift build creates a
+`_TtC10SimpleCore10LaunchView`, adds it to the controller's view and activates four anchor constraints, a notification
+observer is registered, `SceneDelegate` is reached, and the process **enters the main run loop and drains the main
+queue**. `ViewController.viewDidLoad`'s `DispatchQueue.main.asyncAfter` block runs and calls the app's own persistence
+code (`UserDefaults`, `JSONEncoder`).
+
+**Still not reached:** a `UIHostingController` (SwiftUI) or any SceneKit view. The app's keypad/display are SwiftUI and
+SceneKit; **no pixels from the app and no touch handling exist yet**. T2-T4 remain blocked on SwiftUI/SceneKit, exactly
+as G2 predicted; the Swift runtime was necessary but is not sufficient.
+
+Loader changes made in this pass (all real bugs):
+
+- **Dictionary bridging.** `Dictionary<String, Any>` is `guaranteedNative`, so the compiler deletes the cocoa branch
+  from every inlined subscript; a cocoa word (`pointer | 1 << 62`, confirmed from `_BridgeStorage.init(objC:)` in the
+  Android runtime) makes the inlined `find()` read the tag as a bucket pointer, and fabricated native storage needs
+  String keys that libswiftCore must hash and compare itself. The bridge now answers with the runtime's own empty
+  dictionary singleton (`__RawDictionaryStorage.empty`) and logs the keys it drops (the 44 are `Info.plist`'s). A fresh
+  install reads defaults for every key it did not write, which is what this launch does.
+- **Inlined String comparison.** `==` / `<` / `>` on String are `@inlinable` and compile to a call to
+  `_stringCompareWithSmolCheck(_:_:expecting:)` in libswiftCore; that import is now shimmed and decodes both operands
+  (inline small string 0xE0|count, native large string count + storage + 0x20) before comparing, so a String built by
+  either toolchain compares correctly instead of walking off the heap.
+- **`JSONEncoder.encode` thunk ABI.** The stdlib generic thunk passes the result buffer in **x0**, not x8; writing
+  through x8 stored zeros at an uninitialised pointer. The shim now writes an empty 16-byte `Data` through x0.
+- **Nib loading.** `load_nib` had no guard at two of its call sites (storyboard entry point, recursive view nibs): an
+  escaping C++ exception reached `std::terminate` and aborted the process. All call sites now go through a wrapper that
+  logs and returns nil.
+- **`app_runtime.cpp:172`** did not compile (`reinterpret_cast` between two integral types, `unsigned long long` ->
+  `Class`); changed to `static_cast` so the arm64 build links again.
+- **Assertion diagnostics.** `_assertionFailure` reports the message, file and line before returning instead of a
+  silent swallow; the trap after it is still the app's own.
+
+- **Unmapped class pointers.** `class_name()` called `rc_of_class_exact()` on a 32-bit guest word (a truncated metadata
+  pointer from a stubbed accessor), which read `class_t.cache` through an unmapped address and took the process down
+  before the run loop. `rc_of_class_exact` now rejects any pointer the kernel has no page for (`mincore`) and the
+  caller reports `?`.
+
+**State after these fixes:** two consecutive 20 s runs reach `run loop: pumping` and are killed by `timeout`
+(exit 137) with no signal, no trap and no assertion. The app is alive inside its own main run loop.
+
+**Why still no pixels.** `LOADER_UI_TREE=1` shows one `UIWindow` `(0,0 320x568)` with `bg=nil` and **zero subviews**,
+and the compositor logs `painted 0 px of 1080 x 1920`. The storyboard's initial `NavigationController` and the
+`ViewController` view were built (see above), but nothing ever attaches them to a window: `SceneDelegate
+scene:willConnectToSession:options:` has no static IMP in the image (Swift synthesises it), so the loader skips the
+scene lifecycle, and no `scene(_:willConnectTo:options:)` runs to create the window's root view controller. Attaching
+the storyboard controller to the existing window in the harness is the next concrete step for UIKit-level pixels; the
+SwiftUI keypad still cannot be built at all.
+
+**Open blockers, in order:** (1) the app's launch-side Swift code silently degrades to nil state (empty bridged
+`Info.plist` dictionary, stubbed JSON/Data layer, no `SceneDelegate` callback), so the scene never connects; (2) even
+once a window is wired, SwiftUI (2376 imports) and SceneKit are unimplemented, so the calculator UI cannot render;
+(3) the objective-C/`NSObject` fake class hierarchy is still thin enough that `NSObject` messages
+(`copyWithZone:`, `NSAssertionHandler`) are answered generically rather than correctly.
+
+## 2026-11-22 (third pass): the class lookup was truncating every arm64 class
+
+This pass found and fixed the reason the storyboard produced no real objects, and then found the next wall. It is a hard
+wall, not a bug: **the app fatalErrors in `SimpleCore/Goods.swift` during launch**, and its UI is SwiftUI.
+
+**The bug (`rc_of_class`).** The loader was written for 32-bit guests, where every class address is below 4 GB:
+
+```cpp
+if (v > 0xFFFFFFFFull) return rc_of_class_exact(static_cast<Class>(v & 0xFFFFFFFFull));   // before
+```
+
+An arm64 guest's classes are mapped by the host far above 4 GB (`_TtC20andyworks_calculator20NavigationController` at
+`0x72fa9a74c8`), so that line sent **every app class** to an unmapped low word (`0xfa9a74c8`). Consequences: nib/storyboard
+class names "degraded to ?" and the storyboard produced no view controller; `class_name`/`is_kind` failed for every app
+class; the older crash at `fault_addr=0xe3d92dc0` was the same truncation reading `class_t.cache` from an unmapped page.
+Fixed by looking the exact address up first and only retrying the low word when that fails (the 32-bit clobbered-isa
+recovery is still needed for armv7). `rc_of_class_exact` now answers registered classes from the address table before
+touching memory, and rejects an address with no mapped page (`mincore`) instead of faulting.
+
+**What that bought (observed).**
+
+- `storyboard initial view controller: _TtC20andyworks_calculator20NavigationController`
+- `setRootViewController: ... view=0x5001b1f8 window=0x5001b1d8 subviews-before=0` → `window subviews now 1`
+- `410 guest classes, 410 with Swift metadata`, `3071 selectors`; the app classes resolve by name
+  (`ReadoutView`, `ButtonView`, `KeypadView`, `PrimaryView`, `NavigationController`, all `swift`).
+
+**The next wall: `Goods.swift` fatalErrors.** With the root view controller attached, the first main-queue block the app
+runs calls `_assertionFailure`, which is now decoded instead of silently swallowed:
+
+```
+assertionFailure args: 0x709d0f8210 0xb 0x2 0xd000000000000025 0x800000709d1184b0 0x9d1184b0
+Swift assertionFailure swallowed: "Fatal error": SimpleCore/Goods.swift at :<line word>
+```
+
+`Goods.swift` is the app's product catalogue. It runs `fatalError`/`try!` on state that StoreKit would have provided
+(`Product.products(for:)`, `Transaction.currentEntitlements`, ...) — those imports are stubbed, so the app cannot get
+past its own launch block. Swallowing the trap does not help: the function is `-> Never`, so returning runs the caller
+into `swift_retain(0xc)` and a SIGSEGV (now reported: `pc -> libswiftCore!swift_retain+0x2c`, called from image+0x732990).
+`SIGTRAP` was added to the crash handler so a Swift trap reports where it happened instead of vanishing.
+
+**Also fixed / added this pass:** `SIGTRAP` crash reporting; `_assertionFailure` decoded as
+(`"Fatal error"`, message StaticString including the indirect bit-63 form, file, line) so a Swift precondition names its
+source file; a launch-time log of the `Info.plist` key count and `UIMainStoryboardFile` value (44 keys, `Main`, every
+run — the earlier "storyboard sometimes missing" was the class truncation, not the plist).
+
+**Regression check:** `/data/local/tmp/glview` (32-bit armv7 app) still logs `storyboard initial view controller:
+OEVTabBarController` and runs to the timeout with no crash after the `rc_of_class` change.
+
+**Still no pixels, and why.** `painted 0 px` comes from the app dying before the first composed frame: the launch block
+traps in `Goods.swift` within milliseconds of `dispatch: main queue drain ready`. Even with that solved, the keypad and
+readout are SwiftUI (`UIHostingController` views), which this project does not implement. Two independent blockers, in
+order: (1) StoreKit-shaped data the app force-unwraps in `Goods.swift`; (2) SwiftUI/SceneKit.
