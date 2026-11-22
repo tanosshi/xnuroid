@@ -444,3 +444,28 @@ to pin down -- with the probe in place, one run shows the bytes around the point
 
 **State:** build green; app reaches the run loop, attaches the storyboard root view controller, bridges its Info.plist
 into a real native dictionary, and still traps at `Goods.swift:22`. No pixels, no touch.
+
+## 2026-11-22 (sixth pass): the immortal-string bias, and Goods.swift:22 is passed
+
+The 2-byte-looking offset was the **`-0x20` pointer bias**: a Darwin immortal string stores `utf8_start - 0x20` in its
+object word (`0x8000... | addr`), so the runtime can reach heap storage (32-byte object header) and literals through the
+same `+0x20`. With the pointer at `...4e0`, the bytes of the real key `REVENUECAT_APPGROUP` sit at `...500` -- the second
+occurrence visible in the byte dump. Decoding now adds `0x20` for the immortal and the heap form alike, and the bridge
+packs its own keys the same way (text at `buffer + 0x20`, stored `0x8000... | buffer`).
+
+Result on device: the probe shows `"REVENUECAT_APPGROUP" [0xd000000000000013 0x800000767b2e34e0]`, the table matches it,
+and **no `Goods.swift:22` assertion fires any more**. The app now walks past the RevenueCat group lookup and dies later,
+on the next missing Foundation API.
+
+Also fixed: the `_DictionaryStorage.resize` trigger. `_capacity` is three quarters of the bucket count, so the table is
+sized so `_count < _capacity` (44 entries in 64 buckets, capacity 48); the import-level resize hook stays as a backstop
+for copies the app itself starts. (A copy started inside `libswiftCore` bypasses an import hook, which is why the shape
+has to be right rather than merely intercepted.)
+
+Two crash sources found in the diagnostics themselves, both now guarded: the byte dump must only follow object words
+(a small string packs its bytes, so `0x...DTCompiler` was dereferenced as a pointer), and the compare must reject
+unmapped pointers before reading.
+
+**State:** Info.plist bridges into a real native dictionary whose keys answer correctly; the app survives the RevenueCat
+group guard and stops at `[STUB] _$s10Foundation6LocaleV7currentACvgZ` (a struct-returning Foundation stub) followed by a
+bionic abort. No pixels, no touch yet.

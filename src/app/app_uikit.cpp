@@ -2940,7 +2940,10 @@ void make_string(uint64_t out[2], const std::string& s) {
         out[1] |= (0xE0ull | s.size()) << 56;
         return;
     }
-    char* p = strdup(s.c_str());
+    // Darwin's immortal form stores `utf8_start - 0x20`, so the runtime can bias heap storage (a 32-byte object header)
+    // and literals through the same `+0x20`. Keep the same convention here: the text starts 0x20 into the allocation.
+    char* p = static_cast<char*>(calloc(1, s.size() + 0x21));
+    std::memcpy(p + 0x20, s.c_str(), s.size());
     out[0] = 0xD000000000000000ull | s.size();
     out[1] = 0x8000000000000000ull | reinterpret_cast<uint64_t>(p);
 }
@@ -2974,6 +2977,9 @@ uint64_t build(id nsdict) {
     if (n == 0 || !meta || !string_metadata()) return 0;
     size_t buckets = 8;
     while (buckets < n + 1) buckets <<= 1;
+    // `_capacity` is three quarters of the bucket count; staying below it keeps the runtime from wanting to resize a table
+    // that never changes (`_count >= _capacity` is what triggers the grow path).
+    while (buckets / 4 * 3 < n + 1) buckets <<= 1;
     unsigned scale = 0;
     while ((1ull << scale) < buckets) ++scale;
     const size_t words = buckets / 64;
@@ -2984,7 +2990,7 @@ uint64_t build(id nsdict) {
     *reinterpret_cast<uint64_t*>(obj + 0x00) = meta;          // isa
     *reinterpret_cast<uint64_t*>(obj + 0x08) = 2;             // refcount pinned: one release never deallocates it
     *reinterpret_cast<uint64_t*>(obj + 0x10) = n;             // _count
-    *reinterpret_cast<uint64_t*>(obj + 0x18) = buckets - 1;   // _capacity
+    *reinterpret_cast<uint64_t*>(obj + 0x18) = buckets / 4 * 3;   // _capacity
     obj[0x20] = static_cast<uint8_t>(scale);                  // _scale
     *reinterpret_cast<uint64_t*>(obj + 0x28) = 0;             // _seed
     *reinterpret_cast<uint64_t*>(obj + 0x30) = reinterpret_cast<uint64_t>(keys);
@@ -3125,14 +3131,16 @@ static bool app_string_guts_bytes(uint64_t w0, uint64_t w1, std::string& out) {
     }
     const uint64_t count = w0 & 0x0000FFFFFFFFFFFFULL;
     const uintptr_t storage = static_cast<uintptr_t>(w1 & 0x0000FFFFFFFFFFFFULL);
-    // Immortal string (a literal, or a key this bridge built): the bytes are at the pointer itself, marked in bits 63/60
-    // of the two words. A heap-backed native string keeps them 0x20 bytes into its storage object.
+    // Immortal string (a literal, or a key this bridge built): `_object` holds `utf8_start - 0x20`, the same bias a heap
+    // string's storage object uses for its own 32-byte header, so +0x20 reaches the bytes either way. Detected by the
+    // flag nibble of the count word (0xD0) plus bit 63 of the object word.
     const bool immortal = (w1 >> 63) != 0 && ((w0 >> 56) & 0xDF) == 0xD0;
     if (count <= (1u << 20) && storage >= 0x10000 &&
-        app_strmap::mapped(storage + (immortal ? 0 : 0x20), static_cast<size_t>(count) + 1)) {
-        out.assign(reinterpret_cast<const char*>(storage + (immortal ? 0 : 0x20)), static_cast<size_t>(count));
+        app_strmap::mapped(storage + 0x20, static_cast<size_t>(count) + 1)) {
+        out.assign(reinterpret_cast<const char*>(storage + 0x20), static_cast<size_t>(count));
         return true;
     }
+    (void)immortal;
     if (getenv("LOADER_TRACE_STRCOMP"))
         log("string compare: undecodable guts %#llx %#llx (count %llu storage %p)",
             static_cast<unsigned long long>(w0), static_cast<unsigned long long>(w1),
@@ -3152,8 +3160,9 @@ extern "C" bool app_string_compare_smol(uint64_t a0, uint64_t a1, uint64_t b0, u
         // Show the bytes either side of each immortal pointer: a literal that shares a pool with a longer string shows up
         // here as an offset into it.
         for (uint64_t w : {b0, b1, a0, a1}) {
+            if ((w >> 63) == 0) continue;   // only an object word carries a pointer; a small string packs its bytes
             const uintptr_t p = static_cast<uintptr_t>(w & 0x0000FFFFFFFFFFFFULL);
-            if (p < 0x10010) continue;
+            if (p < 0x10010 || !app_strmap::mapped(p, 0x60)) continue;
             char buf[96] = {0};
             for (size_t i = 0; i < 80; ++i) {
                 const char ch = reinterpret_cast<const char*>(p - 16)[i];
