@@ -2950,6 +2950,16 @@ void make_string(uint64_t out[2], const std::string& s) {
 
 // The 32-byte `Any` holding a String: 16 bytes of String, 8 zero, then String's type metadata, so the app's
 // `dict[key] as? String` matches metadata-for-metadata and needs no bridging step.
+// Always the immortal reference form, never the 0xEx small-string tagging. A value handed back from a framework getter
+// crosses into libswiftCore (hashing, decoding, copying), which only knows the Darwin 0xD0/bit-63 layout, so the
+// reference form is the one both sides read the same way.
+void make_string_ref(uint64_t out[2], const std::string& s) {
+    char* p = static_cast<char*>(calloc(1, s.size() + 0x21));
+    std::memcpy(p + 0x20, s.c_str(), s.size());
+    out[0] = 0xD000000000000000ull | s.size();
+    out[1] = 0x8000000000000000ull | reinterpret_cast<uint64_t>(p);
+}
+
 void make_string_any(uint8_t* out, const std::string& s) {
     uint64_t words[2];
     make_string(words, s);
@@ -3023,6 +3033,79 @@ bool is_ours(void* p) {
 // `Hasher._finalize()` is what turns a key into the hash the inlined dictionary code masks into a bucket index. Answering
 // 0 makes every key land on bucket 0 and probe upwards, which is exactly the order a bridged table is laid out in.
 extern "C" long app_hasher_finalize(void*) { return 0; }
+
+// ---- Swift framework value getters ---------------------------------------------------------------------------------
+// The generic unresolved-import stub answers zero. That is a legal nil for an object but garbage for a value-type
+// getter: the caller's String is read out of two zeroed words, and its first use dereferences whatever those words
+// happen to mean. The app reaches a whole shelf of `Foundation` getters on the way to its first screen (a `Locale` for
+// RevenueCat's price formatting, then dates, then the calculator's own formatter), so answer them by name: the specific
+// ones with real values, and every other String-returning one with a valid empty String.
+namespace app_swift_values {
+
+bool ends_with(const char* s, const char* suffix) {
+    const size_t l = std::strlen(s), n = std::strlen(suffix);
+    return l >= n && std::memcmp(s + l - n, suffix, n) == 0;
+}
+
+bool has(const char* s, const char* frag) { return std::strstr(s, frag) != nullptr; }
+
+struct StrAnswer {
+    const char* frag;
+    const char* value;
+};
+
+const StrAnswer kStrings[] = {
+    {"6LocaleV10identifierSSvg", "en_US"},
+    {"6LocaleV12languageCodeSSSgvg", "en"},
+    {"6LocaleV10regionCodeSSSgvg", "US"},
+    {"6LocaleV12currencyCodeSSSgvg", "USD"},
+    {"6LocaleV16decimalSeparatorSSSgvg", "."},
+    {"6LocaleV18groupingSeparatorSSSgvg", ","},
+    {"6LocaleV11usesMetricSbvg", nullptr},   // bool, the zero answer is already right
+    {"6LocaleV22_preferredLanguagesSSSgvg", "en"},
+};
+
+}  // namespace app_swift_values
+
+// Returns true when the call was answered. `regs` is the guest's register file (x0..x7), `x8` holds the sret pointer for
+// a struct too big to come back in registers.
+bool swift_value_answer(const char* sym, uint64_t* regs, uint64_t* ret0, uint64_t* ret1) {
+    using namespace app_swift_values;
+    if (!sym) return false;
+    for (const auto& a : kStrings) {
+        if (!has(sym, a.frag)) continue;
+        if (!a.value) return false;
+        uint64_t w[2];
+        app_dict::make_string_ref(w, a.value);
+        *ret0 = w[0];
+        *ret1 = w[1];
+        return true;
+    }
+    // A one-word reference wrapper (`Locale`, `Calendar`, `TimeZone` all hold their Cocoa object). Any object will do:
+    // every property is answered above, and retain/release work on a fake NSString.
+    if ((has(sym, "6LocaleV7currentACvgZ") || has(sym, "8CalendarV7currentACvgZ") ||
+         has(sym, "8TimeZoneV7currentACvgZ")) && ends_with(sym, "ACvgZ")) {
+        static id locale_obj = 0;
+        if (!locale_obj) locale_obj = str_new("en_US");
+        *ret0 = reinterpret_cast<uint64_t>(locale_obj);
+        *ret1 = 0;
+        return true;
+    }
+    // `Date` is one Double of seconds since 2001 and `UUID` is sixteen opaque bytes, both written through the sret
+    // pointer -- a register this frame does not carry. Zero is a valid instant and any sixteen bytes are a valid UUID,
+    // so the untouched buffer the caller passed is already usable; nothing to answer.
+    (void)regs;
+    if (has(sym, "4DateV7currentACvgZ") || has(sym, "4UUIDV")) return false;
+    // Every other unresolved String getter: a valid empty String rather than a zeroed pair.
+    if (ends_with(sym, "SSvg") || ends_with(sym, "SSSgvg")) {
+        uint64_t w[2];
+        app_dict::make_string_ref(w, std::string());
+        *ret0 = w[0];
+        *ret1 = w[1];
+        return true;
+    }
+    return false;
+}
 
 extern "C" void* app_dict_storage_resize(void* original, void* capacity, void* moving, bool flag) {
     static auto real = reinterpret_cast<void* (*)(void*, void*, void*, bool)>(

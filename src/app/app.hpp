@@ -141,6 +141,19 @@ inline R send_super(id obj, Class from, const char* name, A... a) {
     SEL s = sel(name);
     IMP imp = lookup_super(from, s);
     if (!obj || !imp) return R();
+    // The superclass implementation can be guest code (a Swift class inheriting from another): it cannot be called
+    // natively, so run it in the 32-bit interpreter exactly like send() does.
+    if (armv7bridge::is_imp && armv7bridge::send && armv7bridge::is_imp(reinterpret_cast<uint64_t>(imp))) {
+        if constexpr (sizeof...(A) <= 2 && ((sizeof(A) <= 8 && (std::is_arithmetic_v<A> || std::is_pointer_v<A>)) && ...)) {
+            uint64_t bits[2] = {0, 0};
+            int i = 0;
+            ((bits[i++] = arg_bits(a)), ...);
+            return from_bits<R>(armv7bridge::send(reinterpret_cast<uint64_t>(imp), reinterpret_cast<uint64_t>(obj),
+                                                  reinterpret_cast<uint64_t>(s), bits, static_cast<int>(sizeof...(A))));
+        } else {
+            return R();
+        }
+    }
     return reinterpret_cast<R (*)(id, SEL, A...)>(imp)(obj, s, a...);
 }
 // explicit no-arg variant to send a SEL already in hand without extra template plumbing
@@ -250,6 +263,9 @@ void register_runtime_symbols(std::unordered_map<std::string, void*>& m);
 void register_foundation_symbols(std::unordered_map<std::string, void*>& m);
 void register_foundation2_symbols(std::unordered_map<std::string, void*>& m);
 void register_uikit_symbols(std::unordered_map<std::string, void*>& m);
+// Answers an unresolved Swift framework getter whose zero answer would hand the caller a malformed value (a String, or
+// a one-word reference wrapper). Returns true when it wrote the return registers.
+bool swift_value_answer(const char* sym, uint64_t* regs, uint64_t* ret0, uint64_t* ret1);
 void register_gl_symbols(std::unordered_map<std::string, void*>& m);
 void register_audio_symbols(std::unordered_map<std::string, void*>& m);
 void register_cg_symbols(std::unordered_map<std::string, void*>& m);
@@ -291,6 +307,7 @@ void prepare();                                   // register native classes + C
 void* resolve_symbol(const std::string& name);    // null if app mode does not provide it
 void boot(const ImageInfo& info);                 // after binds: register classes, attach categories, +load
 void swift_set_command_line(int argc, char** argv);   // what the guest's CommandLine.argc/unsafeArgv answer
+void* swift_runtime_symbol(const char* name);          // dlsym into the side-loaded Android Swift runtime
 [[noreturn]] void run_main(void* entry, int argc, char** argv);
 std::string bundle_executable(const std::string& bundle);   // CFBundleExecutable from Info.plist, "" if none
 }  // namespace app

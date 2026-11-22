@@ -2286,6 +2286,9 @@ static void shim_app_nil(CallFrame& frame, void* ctx) {
         std::lock_guard<std::mutex> l(mu);
         if (seen.insert(sym ? sym : "?").second) fprintf(stderr, "[APP] [STUB] %s\n", sym ? sym : "?");
     }
+    // A framework getter that returns a value type cannot take the zero answer: the app reads a String out of two
+    // zeroed words and dereferences the result. The app module knows which ones these are.
+    if (app::swift_value_answer(sym, frame.x, &frame.ret_x0, &frame.ret_x1)) return;
     frame.ret_x0 = 0;
     frame.ret_x1 = 0;
 }

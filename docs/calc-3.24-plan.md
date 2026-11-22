@@ -469,3 +469,31 @@ unmapped pointers before reading.
 **State:** Info.plist bridges into a real native dictionary whose keys answer correctly; the app survives the RevenueCat
 group guard and stops at `[STUB] _$s10Foundation6LocaleV7currentACvgZ` (a struct-returning Foundation stub) followed by a
 bionic abort. No pixels, no touch yet.
+
+## 2026-11-22 (seventh pass): the framework value getters, answered by name
+
+`shim_app_nil` used to answer every unresolved import with zero. Zero is a legal nil for an object but garbage for a
+value-type getter -- the app reads a `String` out of two zeroed words and dereferences the result. It now asks the app
+module first (`app::swift_value_answer`), which recognises the getters by mangled-name fragment:
+
+| fragment | answer |
+| --- | --- |
+| `6LocaleV10identifierSSvg` | `"en_US"` |
+| `6LocaleV12languageCodeSSSgvg` / `10regionCode` | `"en"` / `"US"` |
+| `6LocaleV12currencyCodeSSSgvg` | `"USD"` |
+| `6LocaleV16decimalSeparator` / `18groupingSeparator` | `"."` / `","` |
+| `6LocaleV7currentACvgZ`, `8CalendarV7current`, `8TimeZoneV7current` | a one-word wrapper holding a fake `NSString` (every property is answered above, retain/release work on it) |
+| any other `SSvg` / `SSSgvg` | a valid **empty** String, never a zeroed pair |
+
+Strings handed across the boundary use the immortal reference form only (`app_dict::make_string_ref`), never the `0xEx`
+small-string tagging, because the value goes on into libswiftCore and only the Darwin `0xD0`/bit-63 layout decodes the
+same way on both sides. `Date` (one Double) and `UUID` (sixteen opaque bytes) are written through a sret register this
+frame does not carry, and both leave the caller's buffer already usable -- a zeroed Date is a real instant and any
+sixteen bytes are a real UUID -- so they are deliberately left to the zero answer.
+
+On device the run now walks through `Locale.current`, `Locale.region` -> `Locale.Region.identifier`, `URL(string:)` and
+`URL.absoluteString`, and stops deeper in the guest: `image+0x3bb000` calls into `libswiftCore+0x23d6fc`, which faults
+on `0x3ffffffffffffff8` -- the same stdlib helper (`_HashTable`'s storage copy, the address seen when a fabricated
+`_RawDictionaryStorage` was copied earlier). That call site follows a dictionary read (`ldr x8, [x21, #0x10]` = `_count`),
+so the next question is which stdlib entry the guest reaches there, and whether the copy must be answered from the
+loader itself rather than from an import hook.
