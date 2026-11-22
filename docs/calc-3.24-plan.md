@@ -497,3 +497,33 @@ on `0x3ffffffffffffff8` -- the same stdlib helper (`_HashTable`'s storage copy, 
 `_RawDictionaryStorage` was copied earlier). That call site follows a dictionary read (`ldr x8, [x21, #0x10]` = `_count`),
 so the next question is which stdlib entry the guest reaches there, and whether the copy must be answered from the
 loader itself rather than from an import hook.
+
+## 2026-11-22 (eighth pass): what `image+0x78b0cc` really is, and why a C shim could never forward it
+
+`llvm-objdump` names the stub: `image+0x78b0cc` is the symbol stub for
+`_$ss18_DictionaryStorageC6resize8original8capacity4moveAByxq_Gs05__RawaB0C_SiSbtFZ`, i.e. `_DictionaryStorage.resize`,
+which the loader already registers. `libswiftCore+0x23d6fc` is `_$ss18_DictionaryStorageC8allocate5scale3age4seed...`:
+
+```
+23d6f4  ldp  x10, x9, [x20, #0x90]      ; two generic-argument metadata pointers
+23d6fc  ldur x10, [x10, #-0x8]          ; metadata[-1] = its value witness table  <-- fault
+```
+
+`x10` is `0x4000000000000000`, so `x10 - 8` is the reported `0x3ffffffffffffff8`. The conclusion is worth recording: the
+fault is **not** a resize argument, it is a *type metadata pointer* read out of the generic context in `x20`, i.e. the
+caller's `DictionaryStorage<Key, Value>` instantiation passed metadata that is not metadata.
+
+The registered shim had been a plain C function, which cannot forward this call at all: `resize` is generic, so
+`Key`/`Value` metadata travel in `x20`/`x21` (swiftcall), and an ordinary C call leaves arbitrary values in them -- the
+callee then dereferences one, exactly as above. It is now a **naked thunk** that touches only `x9`: our own table answers
+through a C growth path, and everything else branches to the runtime implementation with every register intact.
+
+That growth path is new too. Returning our 44-slot storage for a resize lets a later insert run past the end of the
+table, which showed up as wild-address crashes in two different loader functions (`base+0x14d698`, `base+0x1ca5b8`,
+fault addresses that looked like ASCII). A resize of our table now builds a wider table of the same shape -- entries from
+bucket 0, everything above them empty, hashes still forced to 0 -- and copies the existing key/value arrays into it.
+
+**State after this pass:** the crash moved back to the same stdlib `allocate` site and is now deterministic, with the
+caller at `image+0x3bb000` supplying the bad metadata in `x20`. So the next question is which type metadata accessor that
+caller used -- the loader answers unknown `/Ma/` symbols with one shared eight-byte value-layout metadata, which is not a
+usable `Dictionary` generic argument. Still no pixels, no touch.

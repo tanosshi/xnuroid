@@ -2910,6 +2910,8 @@ extern "C" void app_swift_assertion_failure(uint64_t a0, uint64_t a1, uint64_t a
 namespace app_dict {
 
 std::vector<uint64_t> g_storage;   // fabricated storages live for the session
+extern "C" uint64_t g_dict_cur_storage;   // defined below; the resize thunk compares against it
+extern "C" uint64_t g_dict_keys, g_dict_vals, g_dict_count, g_dict_capacity;
 
 uint64_t storage_metadata() {
     static uint64_t meta = 0;
@@ -3014,6 +3016,11 @@ uint64_t build(id nsdict) {
     };
     for (size_t i = 0; i < n; ++i) fill(i, i);
     g_storage.push_back(reinterpret_cast<uint64_t>(obj));
+    g_dict_cur_storage = reinterpret_cast<uint64_t>(obj);
+    g_dict_keys = reinterpret_cast<uint64_t>(keys);
+    g_dict_vals = reinterpret_cast<uint64_t>(vals);
+    g_dict_count = n;
+    g_dict_capacity = buckets / 4 * 3;
     log("bridge: native Dictionary %zu entries, %zu buckets, scale %u, keys %p values %p", n, buckets, scale,
         static_cast<void*>(keys), static_cast<void*>(vals));
     return reinterpret_cast<uint64_t>(obj);
@@ -3107,11 +3114,75 @@ bool swift_value_answer(const char* sym, uint64_t* regs, uint64_t* ret0, uint64_
     return false;
 }
 
-extern "C" void* app_dict_storage_resize(void* original, void* capacity, void* moving, bool flag) {
-    static auto real = reinterpret_cast<void* (*)(void*, void*, void*, bool)>(
-        app::swift_runtime_symbol("$ss18_DictionaryStorageC6resize8original8capacity4moveAByxq_Gs05__RawaB0C_SiSbtFZ"));
-    if (app_dict::is_ours(original)) return original;
-    return real ? real(original, capacity, moving, flag) : original;
+// `_DictionaryStorage.resize(original:capacity:moving:)` is a *generic* Swift function: the Key and Value metadata
+// travel in x20/x21 (swiftcall), and the runtime implementation reads one of them straight away. An ordinary C shim
+// cannot forward that -- a C call leaves arbitrary values in x20/x21, and the callee then dereferences a metadata
+// pointer out of them (that is the `0x3ffffffffffffff8` fault inside `_DictionaryStorage.allocate` at
+// libswiftCore+0x23d6fc: `ldp x10, x9, [x20, #0x90]` then `ldur x10, [x10, #-0x8]` with x20 holding garbage).
+// Forward from a naked thunk that touches nothing but x9: our own immutable table answers with itself (a copy of a
+// table that never changes is the table), and every other storage -- including the app's own dictionaries and the empty
+// singleton -- goes to the runtime implementation with its registers intact.
+extern "C" uint64_t g_dict_cur_storage = 0;    // the fabricated table the bridge handed out
+extern "C" uint64_t g_dict_real_resize = 0;    // the runtime's own implementation, resolved at registration
+extern "C" uint64_t g_dict_keys = 0, g_dict_vals = 0, g_dict_count = 0, g_dict_capacity = 0;
+
+// Growth of a bridged table. The app is free to copy its Info.plist dictionary and insert into it, and that path asks
+// for a resize; answering with the same 44-slot storage would let the insert run off the end of it. Build a wider table
+// of the same shape (entries from bucket 0, everything above them empty, hashes still forced to 0) and keep the old
+// key/value arrays' contents.
+extern "C" void* app_dict_resize_ours(void* original, long capacity, long) {
+    if (capacity <= static_cast<long>(g_dict_capacity)) return original;
+    size_t buckets = 8;
+    while (static_cast<long>(buckets / 4 * 3) < capacity) buckets <<= 1;
+    unsigned scale = 0;
+    while ((1ull << scale) < buckets) ++scale;
+    const uint64_t meta = app_dict::storage_metadata();
+    if (!meta) return original;
+    const size_t words = buckets / 64;
+    uint8_t* obj = static_cast<uint8_t*>(calloc(1, 0x40 + words * 8));
+    uint8_t* keys = static_cast<uint8_t*>(calloc(buckets, 16));
+    uint8_t* vals = static_cast<uint8_t*>(calloc(buckets, 32));
+    if (!obj || !keys || !vals) return original;
+    const size_t n = static_cast<size_t>(g_dict_count);
+    if (g_dict_keys) std::memcpy(keys, reinterpret_cast<void*>(g_dict_keys), n * 16);
+    if (g_dict_vals) std::memcpy(vals, reinterpret_cast<void*>(g_dict_vals), n * 32);
+    *reinterpret_cast<uint64_t*>(obj + 0x00) = meta;
+    *reinterpret_cast<uint64_t*>(obj + 0x08) = 2;
+    *reinterpret_cast<uint64_t*>(obj + 0x10) = n;
+    *reinterpret_cast<uint64_t*>(obj + 0x18) = buckets / 4 * 3;
+    obj[0x20] = static_cast<uint8_t>(scale);
+    *reinterpret_cast<uint64_t*>(obj + 0x28) = 0;
+    *reinterpret_cast<uint64_t*>(obj + 0x30) = reinterpret_cast<uint64_t>(keys);
+    *reinterpret_cast<uint64_t*>(obj + 0x38) = reinterpret_cast<uint64_t>(vals);
+    uint64_t* bits = reinterpret_cast<uint64_t*>(obj + 0x40);
+    for (size_t w = 0; w < words; ++w) bits[w] = ~0ull;
+    for (size_t i = n; i < buckets; ++i) bits[i >> 6] &= ~(1ull << (i & 63));
+    g_dict_cur_storage = reinterpret_cast<uint64_t>(obj);
+    g_dict_keys = reinterpret_cast<uint64_t>(keys);
+    g_dict_vals = reinterpret_cast<uint64_t>(vals);
+    g_dict_capacity = static_cast<uint64_t>(buckets / 4 * 3);
+    log("bridge: grew dictionary to %zu buckets (capacity %ld, %zu entries)", buckets, capacity, n);
+    return obj;
+}
+
+extern "C" void* app_dict_resize_ours(void* original, long capacity, long moving);
+
+extern "C" __attribute__((naked)) void app_dict_storage_resize() {
+    __asm__ volatile(
+        "adrp x9, g_dict_cur_storage\n\t"
+        "add  x9, x9, :lo12:g_dict_cur_storage\n\t"
+        "ldr  x9, [x9]\n\t"
+        "cmp  x0, x9\n\t"
+        "b.ne 1f\n\t"
+        "b app_dict_resize_ours\n\t"   // ours: grow (or keep) it in C; x0/x1/x2 are as the caller left them
+        "1:\n\t"
+        "adrp x9, g_dict_real_resize\n\t"
+        "add  x9, x9, :lo12:g_dict_real_resize\n\t"
+        "ldr  x9, [x9]\n\t"
+        "cbz  x9, 2f\n\t"
+        "br   x9\n\t"
+        "2:\n\t"
+        "ret\n\t");
 }
 
 extern "C" uint64_t app_cocoa_dict_bridge(void* nsdict, void* result, void*, void*) {
@@ -3338,6 +3409,9 @@ void register_uikit_symbols(std::unordered_map<std::string, void*>& m) {
         reinterpret_cast<void*>(&app_string_compare_smol);
     m["_$ss18_DictionaryStorageC6resize8original8capacity4moveAByxq_Gs05__RawaB0C_SiSbtFZ"] =
         reinterpret_cast<void*>(&app_dict_storage_resize);
+    g_dict_real_resize = reinterpret_cast<uint64_t>(
+        app::swift_runtime_symbol("$ss18_DictionaryStorageC6resize8original8capacity4moveAByxq_Gs05__RawaB0C_SiSbtFZ"));
+    log("bridge: resize passthrough = %#llx", static_cast<unsigned long long>(g_dict_real_resize));
     m["_$ss6HasherV9_finalizeSiyF"] = reinterpret_cast<void*>(&app_hasher_finalize);
     m["_$ss6HasherV8finalizeSiyF"] = reinterpret_cast<void*>(&app_hasher_finalize);
     m["_$sSS10FoundationE19_bridgeToObjectiveCSo8NSStringCyF"] = reinterpret_cast<void*>(&app_nsstring_from_swift_string);
