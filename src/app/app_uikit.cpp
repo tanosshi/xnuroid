@@ -8,12 +8,17 @@
 #include <android/native_window.h>
 
 #include "gles_backend.hpp"
+#include "ttf.hpp"   // label text without a host text engine (the command-line loader has none)
 #include <GLES3/gl32.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <deque>
+#include <functional>
 #include <map>
+#include <unordered_set>
+#include <unordered_set>
 
 extern "C" ANativeWindow* host_window() __attribute__((weak));
 // the system document picker (android_app.cpp); absent in the command-line host
@@ -106,7 +111,8 @@ void screen_content_rect(int& x, int& y, int& w, int& h, int& sw, int& sh) {
 // view storage
 // ---------------------------------------------------------------------------------------------------------------
 static Class C_UIResponder, C_UIView, C_UIWindow, C_UIViewController, C_UIApplication, C_CALayer, C_CAEAGLLayer, C_UITouch, C_UIEvent,
-    C_UIColor, C_UIFont, C_UIScreen, C_UIImage, C_UIGestureRecognizer, C_UITapGR, C_UIControl;
+    C_UIColor, C_UIFont, C_UIFontDescriptor, C_UIScreen, C_UIImage, C_UIGestureRecognizer, C_UITapGR, C_UIPanGR, C_ULongGR,
+    C_UISwipeGR, C_UIControl;
 
 struct LayerExt : Ext {
     CGRect bounds{{0, 0}, {0, 0}};
@@ -115,9 +121,16 @@ struct LayerExt : Ext {
     bool hidden = false, opaque = false, masks = false;
     id delegate = nullptr;            // weak (the view)
     id drawable_props = nullptr, contents = nullptr, background = nullptr;
+    // borders and the specializations the compositor paints itself (CAShapeLayer, CAGradientLayer, CATextLayer)
+    double border = 0, line_w = 1, grad_radius = 0;
+    id border_color = nullptr, fill_color = nullptr, stroke_color = nullptr, shape_path = nullptr;
+    id colors = nullptr, locations = nullptr, text = nullptr;
+    CGPoint grad_start{0.5, 0}, grad_end{0.5, 1};
     std::vector<id> sublayers;
     id superlayer = nullptr;          // weak
     ~LayerExt() override {
+        release(border_color); release(fill_color); release(stroke_color); release(shape_path);
+        release(colors); release(locations); release(text);
         release(drawable_props); release(contents); release(background);
         for (id l : sublayers) {
             if (auto* sub = ext_as<LayerExt>(l)) sub->superlayer = nullptr;   // a sublayer the app still holds must not point at this one
@@ -133,6 +146,7 @@ struct ViewExt : Ext {
     double alpha = 1, content_scale = 1;
     bool hidden = false, interaction = true, multitouch = false, opaque = true, clips = false, exclusive = false;
     long tag = 0, content_mode = 0;
+    long text_align = 0, num_lines = 1;   // UILabel: NSTextAlignment and numberOfLines, read by the compositor
     NSUInteger autoresize = 0;
     id layer = nullptr, background = nullptr;
     id superview = nullptr;           // weak
@@ -140,7 +154,11 @@ struct ViewExt : Ext {
     std::vector<id> subviews;
     std::vector<id> recognizers;
     std::unordered_map<std::string, id> props;   // controls: text, font, image, title, ...
+    long dirty = 0;                  // bumped by setNeedsDisplay: the cached drawRect: pixels are stale
+    id drawn_ctx = nullptr;          // the CGContext of this view's own drawing, kept between frames
+    uint64_t drawn_hash = 0;
     ~ViewExt() override {
+        release(drawn_ctx);
         for (id v : subviews) { if (ViewExt* e = ext_as<ViewExt>(v)) e->superview = nullptr; release(v); }
         for (id g : recognizers) release(g);
         release(layer);
@@ -233,15 +251,28 @@ static void deliver(const std::vector<id>& touches, const char* sel_name, id eve
     for (auto& [view, ts] : by_view) {
         if (!view) continue;
         id set = send_cls(class_named("NSSet"), "setWithArray:", arr(ts));
+        // UIKit hands the touch to the hit view, whose own touchesBegan: forwards it along the responder chain when it
+        // does not handle it. A UIImageView does not; the Swift view above it in this app does (taps start the launch
+        // sequence), so the chain has to be walked here.
+        // Only the app's own classes are candidates: every framework view here shares one fake implementation and so
+        // "responds" to touchesBegan: even though UIKit's UIImageView does not handle it.
+        id target = view;
+        for (id v = view; v; v = vx(v) ? vx(v)->superview : nullptr) {
+            const char* cn = class_name(class_of(v));
+            if (cn && std::strncmp(cn, "_Tt", 3) == 0 && responds(v, sel(sel_name))) { target = v; break; }
+        }
         if (trace_enabled("touch")) {
             CGPoint p = ext_get<TouchExt>(ts[0])->loc;
-            log("%s -> %s (%zu) at %.1f,%.1f", sel_name, class_name(class_of(view)), ts.size(), p.x, p.y);
+            log("%s -> %s (%zu) at %.1f,%.1f", sel_name, class_name(class_of(target)), ts.size(), p.x, p.y);
         }
-        send<void>(view, sel_name, set, event);
+        send<void>(target, sel_name, set, event);
     }
 }
 
 static void recognizers_on_end(id touch);
+static void recognizers_on_begin(id touch);
+static void recognizers_on_move(id touch);
+static void recognizers_on_cancel(id touch);
 static id window_at(CGPoint p);
 
 static void deliver_host_touches() {
@@ -286,8 +317,14 @@ static void deliver_host_touches() {
         const char* sel_name = te->phase == 0 ? "touchesBegan:withEvent:" : te->phase == 1 ? "touchesMoved:withEvent:" : te->phase == 3 ? "touchesEnded:withEvent:" : "touchesCancelled:withEvent:";
         void* pool = pool_push();
         deliver({touch}, sel_name, event);
+        if (te->phase == 0) recognizers_on_begin(touch);
+        if (te->phase == 1) recognizers_on_move(touch);
         if (te->phase == 3) { recognizers_on_end(touch); table_touch_ended(te->view); }
+        if (te->phase == 4) recognizers_on_cancel(touch);
         pool_pop(pool);
+        // UIKit reports a touch that did not move on the next event dispatch as Stationary, not as Began again. A touch
+        // left in Began is a press the engine never sees held, so "hold to accelerate"-style controls never engage.
+        if (te->phase == 0 || te->phase == 1) te->phase = 2;
         if (te->phase >= 3) {
             release(touch);
             live.erase(h.id);
@@ -331,8 +368,16 @@ static id hit_test(id view, CGPoint pw) {
     ViewExt* e = vx(view);
     if (!e || e->hidden || !e->interaction || e->alpha < 0.01) return nullptr;
     CGPoint local = convert_to_view(view, pw);
-    bool inside = local.x >= e->bounds.origin.x && local.y >= e->bounds.origin.y && local.x < e->bounds.origin.x + e->bounds.size.width &&
-                  local.y < e->bounds.origin.y + e->bounds.size.height;
+    // A view the guest sized through Auto Layout (constraints, no setFrame:) has an empty bounds while its frame
+    // answers the screen; hit testing has to use that effective rect or every touch falls through to the window and the
+    // app's own views never hear about a tap.
+    CGRect rect = e->bounds;
+    if (rect.size.width <= 0 || rect.size.height <= 0) rect = {{0, 0}, view_frame(e).size};
+    bool inside = local.x >= rect.origin.x && local.y >= rect.origin.y && local.x < rect.origin.x + rect.size.width &&
+                  local.y < rect.origin.y + rect.size.height;
+    if (trace_enabled("touch"))
+        log("hit %s local=%.1f,%.1f rect=%.0f,%.0f %.0fx%.0f inside=%d subs=%zu", class_name(class_of(view)), local.x,
+            local.y, rect.origin.x, rect.origin.y, rect.size.width, rect.size.height, inside ? 1 : 0, e->subviews.size());
     if (!inside && !is_kind(view, C_UIWindow)) return nullptr;
     for (auto it = e->subviews.rbegin(); it != e->subviews.rend(); ++it)
         if (id h = hit_test(*it, pw)) return h;
@@ -340,6 +385,8 @@ static id hit_test(id view, CGPoint pw) {
 }
 
 static void add_subview(id parent, id child, long index);
+static id view_window(id v);
+static void notify_window_changed(id v, int depth);
 
 // A container controller (a tab bar, a navigation stack) owns the child that is on screen: that child's view has to be
 // in the container's view before either of them hears about appearing, exactly as UIKit arranges it.
@@ -366,7 +413,18 @@ static void add_subview(id parent, id child, long index = -1) {
     if (!child || child == parent) return;
     ViewExt* pe = vx(parent);
     ViewExt* ce = vx(child);
-    if (!pe || !ce) return;
+    if (!pe || !ce) {
+        // A guest object that is not one of our view instances cannot take part in the tree; say so, because a silently
+        // dropped addSubview leaves the window empty with no other trace of why.
+        if (getenv("LOADER_UI_TRACE"))
+            log("addSubview skipped: parent %p (%s ext=%d) child %p (%s ext=%d)", static_cast<void*>(parent),
+                parent ? class_name(class_of(parent)) : "nil", pe ? 1 : 0, static_cast<void*>(child),
+                child ? class_name(class_of(child)) : "nil", ce ? 1 : 0);
+        return;
+    }
+    if (getenv("LOADER_UI_TRACE"))
+        log("addSubview %s(%p) <- %s(%p) index %ld", class_name(class_of(parent)), static_cast<void*>(parent),
+            class_name(class_of(child)), static_cast<void*>(child), index);
     retain(child);
     if (ce->superview) {
         ViewExt* old = vx(ce->superview);
@@ -379,7 +437,12 @@ static void add_subview(id parent, id child, long index = -1) {
     ce->superview = parent;
     if (ce->layer && pe->layer) { LayerExt* pl = lx(pe->layer); LayerExt* cl = lx(ce->layer); if (!cl->superlayer) { pl->sublayers.push_back(retain(ce->layer)); cl->superlayer = pe->layer; } }
     send<void>(child, "didMoveToSuperview");
-    send<void>(child, "didMoveToWindow");
+    // -didMoveToWindow goes to the whole subtree, and again when an ancestor joins a window: UIKit changes a view's
+    // window for every descendant of the view that moved, not just for the view -addSubview: was sent to. This app's
+    // keypad builds its buttons in -didMoveToWindow, guarded by `window != nil`; sending the callback only once, at
+    // -addSubview: time (when the controller's own view was still detached), left CalculatorKeypadView with no buttons
+    // and therefore nothing to lay out or paint.
+    notify_window_changed(child, 0);
     send<void>(parent, "didAddSubview:", child);
 }
 static void remove_from_superview(id child) {
@@ -404,6 +467,20 @@ static id view_window(id v) {
     for (; v; v = vx(v) ? vx(v)->superview : nullptr)
         if (is_kind(v, C_UIWindow)) return v;
     return nullptr;
+}
+
+// Sends -willMoveToWindow:/ -didMoveToWindow to a view and its descendants. The window is computed per view, so a view
+// that just joined a detached parent hears the callback with a nil window (which is what UIKit does on removal) and
+// hears it again with the real window once the hierarchy is attached.
+static void notify_window_changed(id v, int depth) {
+    ViewExt* e = vx(v);
+    if (!e || depth > 32) return;
+    id w = view_window(v);
+    if (w) send<void>(v, "willMoveToWindow:", w);
+    send<void>(v, "didMoveToWindow");
+    // The callback may add or remove subviews (this app's keypad creates its buttons there), so walk a snapshot.
+    const std::vector<id> kids = e->subviews;
+    for (id s : kids) notify_window_changed(s, depth + 1);
 }
 
 static id view_layer(id v) {
@@ -443,14 +520,79 @@ id make_color(double r, double g, double b, double a) { return color(r, g, b, a)
 // ---- software compositor ---------------------------------------------------------------------------------------
 // Views carry frames, background colours and a tree, but nothing turned them into pixels: an app that draws through
 // UIKit instead of GL (a storyboard app) was left with an empty window. Walk the key window's tree into an RGBA
-// buffer and present it through the GL backend. Only backgrounds are painted; text and images belong to the guest's
-// drawing code, which is not available here.
+// buffer and present it through the GL backend. Backgrounds (with the layer's corner radius), `UILabel` text through the
+// host's text engine, and `UIImageView` bitmaps are painted; anything the guest draws through CoreGraphics into its own
+// context still belongs to the guest's drawing code.
+static id prop(id view, const char* key);   // defined below, once the view classes exist
+double font_size(id f);
+
 namespace {
+
+// The host's text engine (Android Paint + Canvas over JNI, see platform/android_app.cpp). Weak, so a host without one
+// still links and the compositor falls back to its metric estimate.
+extern "C" int host_text_measure(const uint16_t*, int, float, float*, float*, float*, float*) __attribute__((weak));
+extern "C" int host_text_draw(const uint16_t*, int, float, uint32_t, uint8_t*, int, int, float, float)
+    __attribute__((weak));
+
+// Label painting and the debug overlay: defined further down, used by ui_paint. All unnamed namespaces in a translation
+// unit are the same namespace, so this declaration and that definition are one function.
+void ui_draw_label(std::vector<uint8_t>& px, int w, int h, id v, const ViewExt* e, double x, double y, double rw,
+                   double rh, double scale);
+void ui_overlay(id v, std::vector<uint8_t>& px, int w, int h, double ox, double oy, double scale, int depth);
+
+// The device's own TrueType font, used when the host has no text engine. Loaded once; null when no font parses.
+ttf::Font* ui_font() {
+    static ttf::Font f;
+    static bool tried = false;
+    if (!tried) {
+        tried = true;
+        if (!ttf::load(f, {"/system/fonts/Roboto-Regular.ttf", "/system/fonts/RobotoStatic-Regular.ttf",
+                           "/system/fonts/DroidSans.ttf"})) {
+            log("ui text: no TrueType font on this device; labels will be blank");
+        }
+    }
+    return f.valid ? &f : nullptr;
+}
+
+void ui_text_run_ttf(std::vector<uint8_t>& px, int w, int h, const std::string& text, double x, double y, double rw,
+                     double rh, double size, const double rgba[4], long align);
+
+// The compositor's clip: set while painting a view that clips to its bounds (clipsToBounds, or a layer's
+// masksToBounds). Every primitive intersects its pixel bounds with it, so any tree clips without threading a
+// rectangle through every call.
+static thread_local bool t_clip_on = false;
+static thread_local double t_clip[4] = {0, 0, 0, 0};
+static void clip_bounds(int& x0, int& y0, int& x1, int& y1) {
+    if (!t_clip_on) return;
+    x0 = std::max<int>(x0, static_cast<int>(std::floor(t_clip[0])));
+    y0 = std::max<int>(y0, static_cast<int>(std::floor(t_clip[1])));
+    x1 = std::min<int>(x1, static_cast<int>(std::ceil(t_clip[2])));
+    y1 = std::min<int>(y1, static_cast<int>(std::ceil(t_clip[3])));
+}
+
+struct ClipScope {
+    bool prev_on = false;
+    double prev[4] = {0, 0, 0, 0};
+    ClipScope(bool on, double x0, double y0, double x1, double y1) : prev_on(t_clip_on) {
+        for (int i = 0; i < 4; ++i) prev[i] = t_clip[i];
+        if (!on) return;
+        t_clip[0] = t_clip_on ? std::max(x0, t_clip[0]) : x0;
+        t_clip[1] = t_clip_on ? std::max(y0, t_clip[1]) : y0;
+        t_clip[2] = t_clip_on ? std::min(x1, t_clip[2]) : x1;
+        t_clip[3] = t_clip_on ? std::min(y1, t_clip[3]) : y1;
+        t_clip_on = true;
+    }
+    ~ClipScope() {
+        t_clip_on = prev_on;
+        for (int i = 0; i < 4; ++i) t_clip[i] = prev[i];
+    }
+};
 
 void ui_fill(std::vector<uint8_t>& px, int w, int h, double x, double y, double rw, double rh, const ColorExt& c) {
     if (rw <= 0 || rh <= 0 || c.a <= 0.004) return;
     int x0 = std::max(0, static_cast<int>(std::floor(x))), y0 = std::max(0, static_cast<int>(std::floor(y)));
     int x1 = std::min(w, static_cast<int>(std::ceil(x + rw))), y1 = std::min(h, static_cast<int>(std::ceil(y + rh)));
+    clip_bounds(x0, y0, x1, y1);
     const int r = static_cast<int>(c.r * 255), g = static_cast<int>(c.g * 255), b = static_cast<int>(c.b * 255);
     const int a = static_cast<int>(c.a * 255);
     for (int yy = y0; yy < y1; ++yy) {
@@ -465,16 +607,497 @@ void ui_fill(std::vector<uint8_t>& px, int w, int h, double x, double y, double 
     }
 }
 
+// A rounded rectangle filled with analytic coverage: the distance from the pixel centre to the rect shrunk by the corner
+// radius, clamped, gives a one-pixel-wide antialiased edge. Buttons and cards in this app are rounded, so the corner
+// radius is what makes the keypad look like a keypad instead of a grid of squares.
+void ui_fill_round(std::vector<uint8_t>& px, int w, int h, double x, double y, double rw, double rh, double radius,
+                   const ColorExt& c) {
+    if (rw <= 0 || rh <= 0 || c.a <= 0.004) return;
+    const double r = std::clamp(radius, 0.0, std::min(rw, rh) / 2);
+    if (r < 0.5) { ui_fill(px, w, h, x, y, rw, rh, c); return; }
+    const double x0 = x + r, x1 = x + rw - r, y0 = y + r, y1 = y + rh - r;
+    int ix0 = std::max(0, static_cast<int>(std::floor(x))), iy0 = std::max(0, static_cast<int>(std::floor(y)));
+    int ix1 = std::min(w, static_cast<int>(std::ceil(x + rw))), iy1 = std::min(h, static_cast<int>(std::ceil(y + rh)));
+    clip_bounds(ix0, iy0, ix1, iy1);
+    const double cr = c.r * 255, cg = c.g * 255, cb = c.b * 255;
+    for (int yy = iy0; yy < iy1; ++yy) {
+        uint8_t* row = px.data() + static_cast<size_t>(yy) * w * 4;
+        for (int xx = ix0; xx < ix1; ++xx) {
+            const double cx = xx + 0.5, cy = yy + 0.5;
+            const double qx = std::clamp(cx, x0, x1), qy = std::clamp(cy, y0, y1);
+            const double dx = cx - qx, dy = cy - qy;
+            const double dist = std::sqrt(dx * dx + dy * dy);
+            const double cov = std::clamp(r + 0.5 - dist, 0.0, 1.0);
+            const double a = cov * c.a;
+            if (a <= 0.004) continue;
+            uint8_t* p = row + static_cast<size_t>(xx) * 4;
+            const int ai = static_cast<int>(std::lround(a * 255));
+            p[0] = static_cast<uint8_t>((p[0] * (255 - ai) + static_cast<int>(cr) * ai) / 255);
+            p[1] = static_cast<uint8_t>((p[1] * (255 - ai) + static_cast<int>(cg) * ai) / 255);
+            p[2] = static_cast<uint8_t>((p[2] * (255 - ai) + static_cast<int>(cb) * ai) / 255);
+            p[3] = 255;
+        }
+    }
+}
+
+// Scaled, bilinear blit of a premultiplied RGBA8 bitmap into the destination rect. `UIImage`s are premultiplied, so the
+// source channels can be added straight onto a destination that is already opaque.
+void ui_blit_crop(std::vector<uint8_t>& px, int w, int h, double x, double y, double rw, double rh, const uint8_t* src,
+                  int sw, int sh, double u0, double v0, double u1, double v1) {
+    if (!src || sw <= 0 || sh <= 0 || rw <= 0 || rh <= 0) return;
+    int ix0 = std::max(0, static_cast<int>(std::floor(x))), iy0 = std::max(0, static_cast<int>(std::floor(y)));
+    int ix1 = std::min(w, static_cast<int>(std::ceil(x + rw))), iy1 = std::min(h, static_cast<int>(std::ceil(y + rh)));
+    clip_bounds(ix0, iy0, ix1, iy1);
+    for (int yy = iy0; yy < iy1; ++yy) {
+        uint8_t* row = px.data() + static_cast<size_t>(yy) * w * 4;
+        const double sy = std::clamp(v0 * sh + (yy + 0.5 - y) / rh * (v1 - v0) * sh - 0.5, 0.0, sh - 1.0);
+        const int y0 = static_cast<int>(sy), y1 = std::min(sh - 1, y0 + 1);
+        const double fy = sy - y0;
+        for (int xx = ix0; xx < ix1; ++xx) {
+            const double sx = std::clamp(u0 * sw + (xx + 0.5 - x) / rw * (u1 - u0) * sw - 0.5, 0.0, sw - 1.0);
+            const int x0 = static_cast<int>(sx), x1 = std::min(sw - 1, x0 + 1);
+            const double fx = sx - x0;
+            const uint8_t* p00 = src + (static_cast<size_t>(y0) * sw + x0) * 4;
+            const uint8_t* p10 = src + (static_cast<size_t>(y0) * sw + x1) * 4;
+            const uint8_t* p01 = src + (static_cast<size_t>(y1) * sw + x0) * 4;
+            const uint8_t* p11 = src + (static_cast<size_t>(y1) * sw + x1) * 4;
+            uint8_t* d = row + static_cast<size_t>(xx) * 4;
+            for (int c = 0; c < 4; ++c) {
+                const double top = p00[c] * (1 - fx) + p10[c] * fx;
+                const double bot = p01[c] * (1 - fx) + p11[c] * fx;
+                const int s = static_cast<int>(std::lround(top * (1 - fy) + bot * fy));
+                const int a = static_cast<int>(std::lround((p00[3] * (1 - fx) + p10[3] * fx) * (1 - fy) +
+                                                           (p01[3] * (1 - fx) + p11[3] * fx) * fy));
+                d[c] = static_cast<uint8_t>(std::min(255, s + d[c] * (255 - a) / 255));
+            }
+            d[3] = 255;
+        }
+    }
+}
+
+void ui_blit(std::vector<uint8_t>& px, int w, int h, double x, double y, double rw, double rh, const uint8_t* src, int sw,
+             int sh) {
+    ui_blit_crop(px, w, h, x, y, rw, rh, src, sw, sh, 0, 0, 1, 1);
+}
+
+float ui_text_measure(const std::u16string& s, double size, float* ascent, float* descent) {
+    float w = 0, a = 0, d = 0, l = 0;
+    if (host_text_measure && !s.empty() &&
+        host_text_measure(reinterpret_cast<const uint16_t*>(s.data()), static_cast<int>(s.size()),
+                          static_cast<float>(size), &w, &a, &d, &l)) {
+        if (ascent) *ascent = a;
+        if (descent) *descent = d;
+        return w;
+    }
+    if (ttf::Font* f = ui_font()) {
+        double adv = 0;
+        for (char16_t c : s) adv += ttf::advance(*f, c, size);
+        double as = 0, de = 0;
+        ttf::metrics(*f, size, as, de);
+        if (ascent) *ascent = static_cast<float>(as);
+        if (descent) *descent = static_cast<float>(de);
+        return static_cast<float>(adv);
+    }
+    if (ascent) *ascent = static_cast<float>(size * 0.8);
+    if (descent) *descent = static_cast<float>(size * 0.2);
+    return static_cast<float>(0.55 * size * static_cast<double>(s.size()));
+}
+
+// One run of text: rendered by the host engine into a scratch buffer the size of the run's rect, then premultiplied-over
+// onto the frame. The baseline sits so a single line is vertically centred, which is what UILabel does.
+void ui_text_run(std::vector<uint8_t>& px, int w, int h, const std::string& text, double x, double y, double rw,
+                 double rh, double size, const double rgba[4], long align) {
+    if (rh < 2 || rw < 2 || text.empty() || size < 1) return;
+    if (!host_text_draw) {
+        ui_text_run_ttf(px, w, h, text, x, y, rw, rh, size, rgba, align);
+        return;
+    }
+    if (getenv("LOADER_UI_TRACE_TEXT")) {
+        static int runs = 0;
+        if (runs++ < 8)
+            log("ui text: \"%s\" at %.1f,%.1f %.0fx%.0f size %.1f", text.c_str(), x, y, rw, rh, size);
+    }
+    std::u16string s16 = to16(text);
+    const std::u16string& u = s16;
+    float asc = 0, desc = 0;
+    const float tw = ui_text_measure(u, size, &asc, &desc);
+    int ix0 = std::max(0, static_cast<int>(std::floor(x))), iy0 = std::max(0, static_cast<int>(std::floor(y)));
+    int ix1 = std::min(w, static_cast<int>(std::ceil(x + rw))), iy1 = std::min(h, static_cast<int>(std::ceil(y + rh)));
+    clip_bounds(ix0, iy0, ix1, iy1);
+    if (ix1 <= ix0 || iy1 <= iy0) return;
+    const int sw = ix1 - ix0, sh = iy1 - iy0;
+    std::vector<uint8_t> scratch(static_cast<size_t>(sw) * sh * 4, 0);
+    double tx = x;
+    if (align == 1) tx = x + (rw - tw) / 2;
+    else if (align == 2) tx = x + rw - tw;
+    const double baseline = y + (rh - (asc + desc)) / 2 + asc;
+    const auto byte = [](double c) { return static_cast<uint32_t>(std::lround(std::clamp(c, 0.0, 1.0) * 255)); };
+    const uint32_t color = byte(rgba[0]) << 24 | byte(rgba[1]) << 16 | byte(rgba[2]) << 8 | byte(rgba[3]);
+    if (!host_text_draw(reinterpret_cast<const uint16_t*>(u.data()), static_cast<int>(u.size()), static_cast<float>(size),
+                        color, scratch.data(), sw, sh, static_cast<float>(tx - ix0),
+                        static_cast<float>(baseline - iy0))) {
+        static bool said = false;
+        if (!said && getenv("LOADER_UI_TRACE_TEXT")) {
+            said = true;
+            log("ui text: host engine refused \"%s\" at %.1f px", text.c_str(), size);
+        }
+        return;
+    }
+    for (int yy = iy0; yy < iy1; ++yy) {
+        const uint8_t* s = scratch.data() + static_cast<size_t>(yy - iy0) * sw * 4;
+        uint8_t* d = px.data() + static_cast<size_t>(yy) * w * 4 + static_cast<size_t>(ix0) * 4;
+        for (int xx = ix0; xx < ix1; ++xx, s += 4, d += 4) {
+            const int a = s[3];
+            if (!a) continue;
+            d[0] = static_cast<uint8_t>(std::min(255, s[0] + d[0] * (255 - a) / 255));
+            d[1] = static_cast<uint8_t>(std::min(255, s[1] + d[1] * (255 - a) / 255));
+            d[2] = static_cast<uint8_t>(std::min(255, s[2] + d[2] * (255 - a) / 255));
+            d[3] = 255;
+        }
+    }
+}
+
+// The same run, drawn with the built-in TrueType rasterizer: per-glyph coverage bitmaps composited in the run's colour,
+// clipped to the run's rect. Used when the host provides no text engine (the command-line loader), so labels still show.
+void ui_text_run_ttf(std::vector<uint8_t>& px, int w, int h, const std::string& text, double x, double y, double rw,
+                     double rh, double size, const double rgba[4], long align) {
+    ttf::Font* f = ui_font();
+    if (!f) return;
+    const std::u16string u = to16(text);
+    double total = 0;
+    for (char16_t c : u) total += ttf::advance(*f, c, size);
+    double asc = 0, desc = 0;
+    ttf::metrics(*f, size, asc, desc);
+    double pen = x;
+    if (align == 1) pen = x + (rw - total) / 2;
+    else if (align == 2) pen = x + rw - total;
+    const double baseline = y + (rh - (asc + desc)) / 2 + asc;
+    if (getenv("LOADER_UI_TRACE_TEXT")) {
+        static int traced = 0;
+        if (traced++ < 3) {
+            log("ui ttf: \"%s\" size %.1f total %.1f asc %.1f desc %.1f rect %.0f,%.0f %.0fx%.0f baseline %.1f", text.c_str(),
+                size, total, asc, desc, x, y, rw, rh, baseline);
+            // One glyph as ASCII, so a wrong outline or box shows up in the log instead of only on screen.
+            for (char probe_char : std::string("UmW")) {
+                std::vector<uint8_t> probe;
+                int pw = 0, ph = 0, pxo = 0, pyo = 0;
+                if (!ttf::rasterize(*f, static_cast<uint32_t>(probe_char), size, probe, pw, ph, pxo, pyo)) {
+                    log("ui ttf: '%c' did not rasterize", probe_char);
+                    continue;
+                }
+                log("ui ttf: '%c' box %dx%d at %d,%d", probe_char, pw, ph, pxo, pyo);
+                for (int yy = 0; yy < ph; yy += 2) {
+                    std::string row;
+                    for (int xx = 0; xx < pw; ++xx) row += probe[static_cast<size_t>(yy) * pw + xx] > 110 ? '#' : '.';
+                    log("ui ttf: |%s|", row.c_str());
+                }
+            }
+        }
+    }
+    const int cr = static_cast<int>(std::lround(std::clamp(rgba[0], 0.0, 1.0) * 255));
+    const int cg = static_cast<int>(std::lround(std::clamp(rgba[1], 0.0, 1.0) * 255));
+    const int cb = static_cast<int>(std::lround(std::clamp(rgba[2], 0.0, 1.0) * 255));
+    const double alpha = std::clamp(rgba[3], 0.0, 1.0);
+    std::vector<uint8_t> cov;
+    int gw = 0, gh = 0, gx = 0, gy = 0;
+    int clip_x0 = static_cast<int>(std::floor(x)), clip_y0 = static_cast<int>(std::floor(y));
+    int clip_x1 = static_cast<int>(std::ceil(x + rw)), clip_y1 = static_cast<int>(std::ceil(y + rh));
+    if (t_clip_on) {
+        clip_x0 = std::max<int>(clip_x0, static_cast<int>(std::floor(t_clip[0])));
+        clip_y0 = std::max<int>(clip_y0, static_cast<int>(std::floor(t_clip[1])));
+        clip_x1 = std::min<int>(clip_x1, static_cast<int>(std::ceil(t_clip[2])));
+        clip_y1 = std::min<int>(clip_y1, static_cast<int>(std::ceil(t_clip[3])));
+    }
+    for (char16_t c : u) {
+        if (c != ' ' && c != '\n' && ttf::rasterize(*f, c, size, cov, gw, gh, gx, gy)) {
+            const int ox = static_cast<int>(std::floor(pen)) + gx;
+            const int oy = static_cast<int>(std::floor(baseline)) + gy;
+            for (int yy = 0; yy < gh; ++yy) {
+                const int py = oy + yy;
+                if (py < 0 || py >= h || py < clip_y0 || py >= clip_y1) continue;
+                uint8_t* row = px.data() + static_cast<size_t>(py) * w * 4;
+                const uint8_t* crow = cov.data() + static_cast<size_t>(yy) * gw;
+                for (int xx = 0; xx < gw; ++xx) {
+                    const int pxx = ox + xx;
+                    if (pxx < 0 || pxx >= w || pxx < clip_x0 || pxx >= clip_x1) continue;
+                    const int a = static_cast<int>(std::lround(crow[xx] * alpha));
+                    if (a <= 0) continue;
+                    uint8_t* p = row + static_cast<size_t>(pxx) * 4;
+                    p[0] = static_cast<uint8_t>((p[0] * (255 - a) + cr * a) / 255);
+                    p[1] = static_cast<uint8_t>((p[1] * (255 - a) + cg * a) / 255);
+                    p[2] = static_cast<uint8_t>((p[2] * (255 - a) + cb * a) / 255);
+                    p[3] = 255;
+                }
+            }
+        }
+        pen += ttf::advance(*f, c, size);
+    }
+}
+
+// UIColor and CGColor both carry components; a layer's fillColor/strokeColor is usually the latter.
+bool any_color(id c, double rgba[4]) {
+    if (!c) return false;
+    if (color_components(c, rgba)) return true;
+    // A CGColor (what `UIColor -CGColor`, layer.colors and CGContextSetFillColorWithColor hand out). Ask app_cg for its
+    // components directly: resolving `_CGColorGetComponents` by name from a paint loop re-enters the app's prepare().
+    return app::cg_color_components(c, rgba);
+}
+
+// A control's text: a UIButton's title or a UITextField's placeholder, in the font and colour the app set.
+void ui_draw_text_prop(std::vector<uint8_t>& px, int w, int h, id v, const ViewExt* e, double x, double y, double rw,
+                       double rh, double scale, const char* key, bool placeholder) {
+    id t = prop(v, key);
+    std::string text = t ? utf8(t) : std::string();
+    if (text.empty()) return;
+    double rgba[4];
+    id tc = placeholder ? nullptr : prop(v, "titleColor");
+    if (!tc) tc = prop(v, "textColor");
+    if (!any_color(tc, rgba)) {
+        rgba[0] = rgba[1] = rgba[2] = placeholder ? 0.6 : 0;
+        rgba[3] = 1;
+    }
+    if (placeholder) rgba[3] *= 0.6;
+    rgba[3] *= e->alpha;
+    double size = font_size(prop(v, "font"));
+    if (id tl = prop(v, "#titleLabel"))
+        if (double s2 = font_size(prop(tl, "font"))) size = s2;
+    if (size < 1) size = 17;
+    long align = e->text_align;
+    if (key && std::strcmp(key, "title") == 0) align = 1;   // UIButton centres its title
+    ui_text_run(px, w, h, text, x, y, rw, rh, size * scale, rgba, align);
+}
+
+// An image in its view: contentMode decides the rect (and the source crop for aspect fill), exactly as UIImageView does.
+void ui_draw_image(id img, std::vector<uint8_t>& px, int w, int h, double x, double y, double vw, double vh, long mode,
+                   double alpha) {
+    const uint8_t* src = nullptr;
+    int sw = 0, sh = 0;
+    if (!app::uiimage_bitmap(img, &src, &sw, &sh) || sw <= 0 || sh <= 0) return;
+    if (vw <= 0 || vh <= 0) return;
+    const double ia = double(sw) / sh, ba = vw / std::max(vh, 1.0);
+    double u0 = 0, v0 = 0, u1 = 1, v1 = 1;
+    double dx = x, dy = y, dw = vw, dh = vh;
+    if (mode == 1) {           // scaleAspectFit
+        if (ia > ba) { dh = vw / ia; dy = y + (vh - dh) / 2; } else { dw = vh * ia; dx = x + (vw - dw) / 2; }
+    } else if (mode == 2) {    // scaleAspectFill: crop the source instead of overflowing the view
+        if (ia > ba) { const double keep = ba / ia; u0 = (1 - keep) / 2; u1 = 1 - u0; }
+        else { const double keep = ia / ba; v0 = (1 - keep) / 2; v1 = 1 - v0; }
+    } else if (mode == 4) {    // center: the image's own point size, centred
+        dw = sw;
+        dh = sh;
+        dx = x + (vw - dw) / 2;
+        dy = y + (vh - dh) / 2;
+    } else if (mode == 5) { dy = y; dh = sh; dw = sw; dx = x + (vw - dw) / 2; }
+    else if (mode == 6) { dh = sh; dw = sw; dx = x + (vw - dw) / 2; dy = y + vh - dh; }
+    else if (mode == 7) { dw = sw; dh = sh; dx = x; dy = y + (vh - dh) / 2; }
+    else if (mode == 8) { dw = sw; dh = sh; dx = x + vw - dw; dy = y + (vh - dh) / 2; }
+    ui_blit_crop(px, w, h, dx, dy, dw, dh, src, sw, sh, u0, v0, u1, v1);
+}
+
+// A linear gradient over a rect, from the layer's startPoint to endPoint in unit coordinates.
+void ui_gradient_bar(std::vector<uint8_t>& px, int w, int h, double x, double y, double rw, double rh, id colors,
+                     CGPoint s, CGPoint e2, double alpha) {
+    const auto& cs = arr_items(colors);
+    if (cs.size() < 2 || rw <= 0 || rh <= 0) return;
+    int x0 = std::max(0, static_cast<int>(std::floor(x))), y0 = std::max(0, static_cast<int>(std::floor(y)));
+    int x1 = std::min(w, static_cast<int>(std::ceil(x + rw))), y1 = std::min(h, static_cast<int>(std::ceil(y + rh)));
+    clip_bounds(x0, y0, x1, y1);
+    const double vx = e2.x - s.x, vy = e2.y - s.y;
+    const double len2 = vx * vx + vy * vy;
+    if (len2 < 1e-9) return;
+    std::vector<std::array<double, 4>> stops(cs.size());
+    for (size_t i = 0; i < cs.size(); ++i) {
+        double c[4] = {0, 0, 0, 1};
+        any_color(cs[i], c);
+        for (int k = 0; k < 4; ++k) stops[i][k] = c[k];
+    }
+    for (int yy = y0; yy < y1; ++yy) {
+        uint8_t* row = px.data() + static_cast<size_t>(yy) * w * 4;
+        for (int xx = x0; xx < x1; ++xx) {
+            const double u = (xx + 0.5 - x) / rw, v = (yy + 0.5 - y) / rh;
+            double t = ((u - s.x) * vx + (v - s.y) * vy) / len2;
+            t = std::clamp(t, 0.0, 1.0);
+            const double pos = t * (stops.size() - 1);
+            const size_t i0 = std::min(stops.size() - 2, static_cast<size_t>(pos));
+            const double f = pos - i0;
+            double a = (stops[i0][3] + (stops[i0 + 1][3] - stops[i0][3]) * f) * alpha;
+            if (a <= 0.002) continue;
+            a *= 255;
+            double c[3];
+            for (int k = 0; k < 3; ++k) c[k] = (stops[i0][k] + (stops[i0 + 1][k] - stops[i0][k]) * f) * a;
+            uint8_t* p = row + static_cast<size_t>(xx) * 4;
+            for (int k = 0; k < 3; ++k) p[k] = static_cast<uint8_t>(std::min(255.0, c[k] + p[k] * (255 - a) / 255));
+            p[3] = 255;
+        }
+    }
+}
+
+// Whatever the view's own CALayer draws behind and around it: background, contents, border, and the shape/gradient
+// subclasses apps use as decoration.
+void ui_paint_layer(id lay, std::vector<uint8_t>& px, int w, int h, double x, double y, double vw, double vh, double scale,
+                    double alpha) {
+    LayerExt* l = ext_as<LayerExt>(lay);
+    if (!l || l->hidden || l->opacity <= 0.004) return;
+    const bool lt = getenv("LOADER_UI_TRACE") != nullptr;
+    const double a = alpha * l->opacity;
+    const double r = l->corner * scale;
+    if (lt) log("layer %s corner=%.1f border=%.1f bg=%p colors=%p path=%p contents=%p", class_name(class_of(lay)), r, l->border,
+                static_cast<void*>(l->background), static_cast<void*>(l->colors), static_cast<void*>(l->shape_path),
+                static_cast<void*>(l->contents));
+    if (l->background) {
+        ColorExt cc;
+        double c[4];
+        if (any_color(l->background, c)) {
+            cc.r = c[0]; cc.g = c[1]; cc.b = c[2]; cc.a = c[3] * a;
+            ui_fill_round(px, w, h, x, y, vw, vh, r, cc);
+        }
+    }
+    if (l->colors && arr_items(l->colors).size() >= 2)
+        ui_gradient_bar(px, w, h, x, y, vw, vh, l->colors, l->grad_start, l->grad_end, a);
+    if (lt) log("layer: gradient done");
+    if (l->contents) {
+        const uint8_t* src = nullptr;
+        int sw = 0, sh = 0;
+        if (app::uiimage_bitmap(l->contents, &src, &sw, &sh)) ui_blit(px, w, h, x, y, vw, vh, src, sw, sh);
+    }
+    if (lt) log("layer: contents done");
+    if (l->shape_path) {   // CAShapeLayer: fill and stroke its CGPath through the rasterizer
+        const int pw = std::max(1, static_cast<int>(std::lround(vw))), ph = std::max(1, static_cast<int>(std::lround(vh)));
+        id ctx = app::cg_bitmap_context(pw, ph, 1.0);
+        double f[4] = {0, 0, 0, 0};
+        if (any_color(l->fill_color, f) && f[3] > 0) app::cg_fill_path_obj(ctx, l->shape_path, false, f, a);
+        double s2[4] = {0, 0, 0, 0};
+        if (any_color(l->stroke_color, s2) && s2[3] > 0) app::cg_stroke_path_obj(ctx, l->shape_path, s2, l->line_w, a);
+        const uint8_t* src = nullptr;
+        int sw = 0, sh = 0;
+        if (app::cg_context_pixels(ctx, &src, &sw, &sh)) ui_blit(px, w, h, x, y, vw, vh, src, sw, sh);
+    }
+    if (lt) log("layer: shape done");
+    if (l->border > 0 && l->border_color) {
+        if (lt) log("layer: border %p", static_cast<void*>(l->border_color));
+        double c[4];
+        if (any_color(l->border_color, c)) {
+            ColorExt cc;
+            cc.r = c[0]; cc.g = c[1]; cc.b = c[2]; cc.a = c[3] * a;
+            const double t = std::max(1.0, l->border * scale);
+            ui_fill(px, w, h, x, y, vw, t, cc);
+            ui_fill(px, w, h, x, y + vh - t, vw, t, cc);
+            ui_fill(px, w, h, x, y + t, t, std::max(0.0, vh - 2 * t), cc);
+            ui_fill(px, w, h, x + vw - t, y + t, t, std::max(0.0, vh - 2 * t), cc);
+        }
+    }
+}
+
+// A view that implements its own drawing (drawRect:) gets a bitmap context and its own pixels, rebuilt when its
+// bounds or a setNeedsDisplay changes.
+static IMP g_base_draw_rect = nullptr;
+id ui_view_draw(id v, ViewExt* e, int pw, int ph, double scale) {
+    if (pw <= 0 || ph <= 0) return nullptr;
+    IMP imp = lookup_noforward(v, sel("drawRect:"));
+    // UIView itself has no drawRect: (g_base_draw_rect is null then), so any implementation found is the view's own.
+    if (!imp || (g_base_draw_rect && imp == g_base_draw_rect)) return nullptr;
+    const uint64_t hsh = (static_cast<uint64_t>(pw) * 1000003ull) ^ (static_cast<uint64_t>(ph) * 31ull) ^
+                         (static_cast<uint64_t>(e->dirty) * 7919ull);
+    if (e->drawn_ctx && e->drawn_hash == hsh) return e->drawn_ctx;
+    const long dirty_before = e->dirty;
+    id ctx = app::cg_bitmap_context(pw, ph, scale);
+    app::uigraphics_push(ctx);
+    send<void>(v, "drawRect:", CGRect{{0, 0}, e->bounds.size});
+    app::uigraphics_pop();
+    e->dirty = dirty_before;   // a setNeedsDisplay from inside drawRect: must not schedule another repaint forever
+    release(e->drawn_ctx);
+    e->drawn_ctx = retain(ctx);
+    e->drawn_hash = hsh;
+    return ctx;
+}
+
 void ui_paint(id v, std::vector<uint8_t>& px, int w, int h, double ox, double oy, double scale, int depth) {
     ViewExt* e = ext_as<ViewExt>(v);
     if (!e || e->hidden || e->alpha <= 0.004 || depth > 32) return;
+    static const bool trace_paint = getenv("LOADER_UI_TRACE") != nullptr;
     CGRect f = view_frame(e);
     const double x = ox + f.origin.x * scale, y = oy + f.origin.y * scale;
     const double vw = f.size.width * scale, vh = f.size.height * scale;
-    if (e->background) {
-        if (ColorExt* c = ext_as<ColorExt>(e->background)) ui_fill(px, w, h, x, y, vw, vh, *c);
+    if (trace_paint) {
+        id bgp = e->background;
+        ColorExt cc0{};
+        const bool bg_is_color = bgp && ext_as<ColorExt>(bgp) != nullptr;
+        if (bg_is_color) cc0 = *ext_as<ColorExt>(bgp);
+        void* txt = reinterpret_cast<void*>(prop(v, "text"));
+        void* fnt = reinterpret_cast<void*>(prop(v, "font"));
+        void* tc = reinterpret_cast<void*>(prop(v, "textColor"));
+        log("paint %s%s @(%.0f,%.0f %.0fx%.0f) depth=%d bg=%p bgcolor=%d rgba=%.3f,%.3f,%.3f,%.3f alpha=%.3f hidden=%d "
+            "opaque=%d text=%p font=%p textColor=%p subviews=%zu",
+            std::string(static_cast<size_t>(depth), ' ').c_str(), class_name(class_of(v)), x, y, vw, vh, depth,
+            static_cast<void*>(bgp), bg_is_color ? 1 : 0, cc0.r, cc0.g, cc0.b, cc0.a, e->alpha, e->hidden ? 1 : 0,
+            e->opaque ? 1 : 0, txt, fnt, tc, e->subviews.size());
     }
+    LayerExt* ly = e->layer ? ext_as<LayerExt>(e->layer) : nullptr;
+    const double radius = ly ? ly->corner * scale : 0;
+    ClipScope clip(e->clips || (ly && ly->masks), x, y, x + vw, y + vh);
+    if (e->background) {
+        if (ColorExt* c = ext_as<ColorExt>(e->background)) {
+            ColorExt cc = *c;
+            cc.a *= e->alpha;
+            ui_fill_round(px, w, h, x, y, vw, vh, radius, cc);
+        }
+    }
+    if (trace_paint) log("paint %s: bg done", class_name(class_of(v)));
+    if (ly) ui_paint_layer(e->layer, px, w, h, x, y, vw, vh, scale, e->alpha);
+    if (trace_paint) log("paint %s: layer done", class_name(class_of(v)));
+    if (id ctx = ui_view_draw(v, e, static_cast<int>(std::lround(vw)), static_cast<int>(std::lround(vh)), scale)) {
+        const uint8_t* src = nullptr;
+        int sw = 0, sh = 0;
+        if (app::cg_context_pixels(ctx, &src, &sw, &sh)) ui_blit(px, w, h, x, y, vw, vh, src, sw, sh);
+    }
+    if (id bg = prop(v, "backgroundImage")) ui_draw_image(bg, px, w, h, x, y, vw, vh, 0, e->alpha);
+    if (id img = prop(v, "image")) ui_draw_image(img, px, w, h, x, y, vw, vh, e->content_mode, e->alpha);
+    if (prop(v, "text") || prop(v, "attributedText")) ui_draw_label(px, w, h, v, e, x, y, vw, vh, scale);
+    else if (prop(v, "title")) ui_draw_text_prop(px, w, h, v, e, x, y, vw, vh, scale, "title", false);
+    else if (prop(v, "placeholder")) ui_draw_text_prop(px, w, h, v, e, x, y, vw, vh, scale, "placeholder", true);
     for (id s : e->subviews) ui_paint(s, px, w, h, x, y, scale, depth + 1);
+}
+
+// Everything the compositor reads, folded into one value: the cache below then repaints exactly when the tree or a
+// property the painter uses has changed (a new `text` object is a new pointer), so live values update frame to frame.
+uint64_t ui_hash(id v, uint64_t seed) {
+    ViewExt* e = ext_as<ViewExt>(v);
+    if (!e) return seed;
+    auto mix = [&seed](uint64_t x) { seed = (seed ^ x) * 1099511628211ull; };
+    mix(reinterpret_cast<uint64_t>(class_of(v)));
+    CGRect f = view_frame(e);
+    for (double d : {f.origin.x, f.origin.y, f.size.width, f.size.height, e->alpha}) {
+        uint64_t bits = 0;
+        std::memcpy(&bits, &d, sizeof bits);
+        mix(bits);
+    }
+    mix((e->hidden ? 1u : 0u) | static_cast<uint64_t>(e->text_align) << 8);
+    mix(static_cast<uint64_t>(e->content_mode) << 16);
+    mix(static_cast<uint64_t>(e->dirty));
+    mix(e->clips ? 1u : 0u);
+    mix(reinterpret_cast<uint64_t>(e->background));
+    if (LayerExt* l = e->layer ? ext_as<LayerExt>(e->layer) : nullptr) {
+        for (double d : {l->corner, l->border, l->line_w, l->grad_start.x, l->grad_start.y, l->grad_end.x, l->grad_end.y}) {
+            uint64_t bits = 0;
+            std::memcpy(&bits, &d, sizeof bits);
+            mix(bits);
+        }
+        mix(reinterpret_cast<uint64_t>(l->contents));
+        mix(reinterpret_cast<uint64_t>(l->background));
+        mix(reinterpret_cast<uint64_t>(l->border_color));
+        mix(reinterpret_cast<uint64_t>(l->shape_path));
+        mix(reinterpret_cast<uint64_t>(l->fill_color));
+        mix(reinterpret_cast<uint64_t>(l->stroke_color));
+        mix(reinterpret_cast<uint64_t>(l->colors));
+        mix(l->masks ? 1u : 0u);
+    }
+    for (const auto& kv : e->props) {
+        for (char ch : kv.first) mix(static_cast<unsigned char>(ch));
+        mix(reinterpret_cast<uint64_t>(kv.second));
+        if (kv.first == "text") mix(utf8(kv.second).size());
+    }
+    for (id s : e->subviews) seed = ui_hash(s, seed);
+    return seed;
 }
 
 void ui_log_tree(id v, int depth) {
@@ -485,19 +1108,174 @@ void ui_log_tree(id v, int depth) {
     char bg[64] = "nil";
     if (ColorExt* c = e->background ? ext_as<ColorExt>(e->background) : nullptr)
         std::snprintf(bg, sizeof bg, "%.2f,%.2f,%.2f,%.2f", c->r, c->g, c->b, c->a);
-    log("tree %s%s frame=(%.0f,%.0f %.0fx%.0f) bg=%s hidden=%d alpha=%.2f subviews=%zu", pad.c_str(),
-        class_name(class_of(v)), f.origin.x, f.origin.y, f.size.width, f.size.height, bg, e->hidden ? 1 : 0, e->alpha,
-        e->subviews.size());
+    log("tree %s%s %p frame=(%.0f,%.0f %.0fx%.0f) bg=%s hidden=%d alpha=%.2f subviews=%zu", pad.c_str(),
+        class_name(class_of(v)), static_cast<void*>(v), f.origin.x, f.origin.y, f.size.width, f.size.height, bg,
+        e->hidden ? 1 : 0, e->alpha, e->subviews.size());
     for (id s : e->subviews) ui_log_tree(s, depth + 1);
 }
 
 }  // namespace
 
+// UIKit lays a tree out by sending `layoutSubviews` to each view in turn; a view that overrides it (this app's launch
+// and keypad views do) sizes its subviews there from its own bounds. Without this pass every programmatically created
+// view stays at its zero frame, which is exactly what the first composed frame showed: a black 320x568 view with a 0x0
+// launch view and a 0x0 image view inside it.
+void ui_text_run(std::vector<uint8_t>& px, int w, int h, const std::string& text, double x, double y, double rw,
+                 double rh, double size, const double rgba[4], long align);   // defined with the compositor
+
+// UILabel by way of ui_text_run: the text, colour, font size and alignment come from the view's properties.
+namespace {
+void ui_draw_label(std::vector<uint8_t>& px, int w, int h, id v, const ViewExt* e, double x, double y, double rw,
+                   double rh, double scale) {
+    std::string text = prop(v, "text") ? utf8(prop(v, "text")) : std::string();
+    if (text.empty()) {
+        id at = prop(v, "attributedText");
+        if (at) text = utf8(send(at, "string"));
+    }
+    if (std::getenv("LOADER_UI_TRACE"))
+        log("label %s text=%s(N%zu) font=%p color=%p", class_name(class_of(v)), text.c_str(), text.size(),
+            prop(v, "font"), prop(v, "textColor"));
+    if (text.empty()) return;
+    double rgba[4] = {0, 0, 0, 1};
+    if (id tc = prop(v, "textColor")) color_components(tc, rgba);
+    rgba[3] *= e->alpha;
+    ui_text_run(px, w, h, text, x, y, rw, rh, font_size(prop(v, "font")) * scale, rgba, e->text_align);
+}
+
+// LOADER_UI_OVERLAY: draw each visible view's frame as a one-pixel outline and its class name in the corner. A composed
+// frame then shows the whole tree, which is how a layout problem is spotted without a debugger.
+void ui_overlay(id v, std::vector<uint8_t>& px, int w, int h, double ox, double oy, double scale, int depth) {
+    ViewExt* e = ext_as<ViewExt>(v);
+    if (!e || e->hidden || depth > 32) return;
+    CGRect f = view_frame(e);
+    const double x = ox + f.origin.x * scale, y = oy + f.origin.y * scale;
+    const double vw = f.size.width * scale, vh = f.size.height * scale;
+    ColorExt c;
+    c.r = depth % 3 == 0 ? 1 : 0;
+    c.g = depth % 3 == 1 ? 1 : 0;
+    c.b = depth % 3 == 2 ? 1 : 0;
+    c.a = 0.85;
+    ui_fill(px, w, h, x, y, vw, 1, c);
+    ui_fill(px, w, h, x, y + vh - 1, vw, 1, c);
+    ui_fill(px, w, h, x, y, 1, vh, c);
+    ui_fill(px, w, h, x + vw - 1, y, 1, vh, c);
+    // A dark plate behind the name, so the label reads on any background (the launch art is white).
+    ColorExt dark;
+    dark.r = dark.g = dark.b = 0;
+    dark.a = 0.65;
+    const double white[4] = {1, 1, 1, 1};
+    char label[96];
+    std::snprintf(label, sizeof label, "%s %.0fx%.0f", class_name(class_of(v)), f.size.width, f.size.height);
+    // Stagger the label by depth: sibling views share an origin here, and overlapping labels are unreadable.
+    const double label_y = std::min(y + depth * 44.0, static_cast<double>(h) - 48.0);
+    ui_fill(px, w, h, x, label_y, std::min(vw, 300.0 * scale), 42.0, dark);
+    ui_text_run(px, w, h, label, x + 2, label_y, std::max(vw - 4, 10.0), 40.0, 10.0 * scale, white, 0);
+    for (id s : e->subviews) ui_overlay(s, px, w, h, x, y, scale, depth + 1);
+}
+}  // namespace
+
+static static void al_solve(id v, const CGRect& sb, int depth);   // Auto Layout solver, defined with the constraint classes
+
+void ui_layout(id v, int depth) {
+    ViewExt* e = ext_as<ViewExt>(v);
+    if (!e || depth > 32) return;
+    send<void>(v, "layoutSubviews");
+    for (id s : e->subviews) ui_layout(s, depth + 1);
+}
+
+static const char* g_ui_dump_path = nullptr;   // set by a caller that has the path (setenv is unsafe here: environ is swapped)
+
+// LOADER_UI_SELFTEST capture gate. The frame hook calls ui_present() at the start of every run-loop pass, and that call
+// preempts the app's own view construction: while it is enabled from the first pass, the guest never reaches its layout
+// (runs 134-140 logged `super setFrame: ... 320x568` zero times, against once in run 130 where no present ran early).
+// The gate stays closed until the selftest asks for the late capture, so the guest runs undisturbed first.
+static bool g_capture_gate = true;
+void ui_set_capture_gate(bool on) { g_capture_gate = on; }
+
+// The late capture is the only moment a selftest run may talk to the guest: the app sizes its own keypad from its own
+// -viewDidLayoutSubviews, so the UIKit lifecycle below has to be sent once the guest has finished building its views.
+// Until then every present composes host-side mirrors only (compose_only), which is what keeps the app's construction
+// from being preempted by an early present.
+static bool g_full_lifecycle = false;
+void ui_set_full_lifecycle(bool on) { g_full_lifecycle = on; }
+
 void ui_present() {
-    for (id w : g_windows) table_sweep(w, 0);
+    if (!g_capture_gate) return;
+    const bool trace0 = getenv("LOADER_UI_TRACE") != nullptr;
+    if (trace0) log("present: enter with %zu windows", g_windows.size());
+    // LOADER_UI_SELFTEST: compose from the tree the guest has already built, under a budget. The appearance sequence
+    // below sends the guest's UIKit callbacks, and on this path they do not finish (runs 131-133 spent the full 40 s
+    // inside allocWithZone:/init/addTextContainer: traffic and never reached the compositor). Skipping those callbacks
+    // changes no pixel source: composition still walks the guest's own UIWindow/view/CALayer tree.
+    const bool compose_only = std::getenv("LOADER_UI_SELFTEST") != nullptr && !g_full_lifecycle;
+    // In compose-only mode nothing here sends a message to guest code: a guest call made from this point re-enters the
+    // interpreter while the guest's own frame is mid-execution, and the guest then never reaches its own layout (run
+    // 135 logged `super setFrame: ... 320x568` zero times, run 130 logged it once). Painting below reads only the
+    // host-side mirrors of the guest's window/view/layer state.
+    if (!compose_only) for (id w : g_windows) table_sweep(w, 0);
+    // The UIKit appearance sequence. This app's DisplayViewController/KeypadViewController build and attach their
+    // subviews from the controller callbacks, so a host that only sends -layoutSubviews to views leaves every child
+    // controller's view empty (the first composed frame was a black 320x568 rectangle for exactly that reason).
+    auto for_each_controller = [](id root, const std::function<void(id)>& fn) {
+        if (!root) return;
+        fn(root);
+        id kids = send(root, "childViewControllers");
+        const size_t n = kids ? static_cast<size_t>(send<unsigned long>(kids, "count")) : 0;
+        for (size_t i = 0; i < n; ++i) fn(send(kids, "objectAtIndex:", i));
+    };
+    // The first present happens before the window exists, so the "already appeared" flags may only be set once a
+    // controller was actually visited - otherwise the appearance sequence is spent on an empty window list.
+    static bool appeared = false;
+    if (!appeared && !compose_only) {
+        bool any = false;
+        for (id w : g_windows) {
+            WindowExt* we = wx(w);
+            if (!we || !we->root) continue;
+            any = true;
+            for_each_controller(we->root, [](id vc) {
+                if (getenv("LOADER_UI_LIFECYCLE")) log("lifecycle: viewWillAppear %s", class_name(class_of(vc)));
+                send<void>(vc, "viewWillAppear:", false);
+                send<void>(vc, "viewWillLayoutSubviews");
+            });
+        }
+        appeared = any;
+    }
+    // ui_layout is kept even in compose-only mode: it is what sends -layoutSubviews down the guest's own tree, which is
+    // where CalculatorKeypadView sizes itself (run 130: `super setFrame: on 0x5001d1f8 -> frame 0,0 320x568`). The
+    // appearance callbacks above stay skipped - those are what never returned.
+    (void)compose_only;
+    for (id w : g_windows) {   // constraints place the views, then each view lays out its own subviews
+        ViewExt* we = ext_as<ViewExt>(w);
+        if (we) al_solve(w, view_frame(we), 0);
+        ui_layout(w, 0);
+    }
+    static bool did_layout = false;
+    if (!did_layout && !compose_only) {
+        bool any = false;
+        for (id w : g_windows) {
+            WindowExt* we = wx(w);
+            if (!we || !we->root) continue;
+            any = true;
+            for_each_controller(we->root, [](id vc) {
+                if (getenv("LOADER_UI_LIFECYCLE")) log("lifecycle: viewDidLayoutSubviews/viewDidAppear %s", class_name(class_of(vc)));
+                send<void>(vc, "viewDidLayoutSubviews");
+                send<void>(vc, "viewDidAppear:", false);
+                if (getenv("LOADER_UI_TREE")) {
+                    id v = send(vc, "view");
+                    log("lifecycle: %s.view=%p subviews in window tree=%d", class_name(class_of(vc)),
+                        static_cast<void*>(v), v && vx(v) ? static_cast<int>(vx(v)->subviews.size()) : -1);
+                    if (v) ui_log_tree(v, 2);
+                }
+            });
+            if (we) al_solve(w, view_frame(we), 0);
+            ui_layout(w, 0);
+        }
+        did_layout = any;
+    }
     if (getenv("LOADER_UI_TREE")) for (id w : g_windows) ui_log_tree(w, 0);
     ANativeWindow* win = host_window ? host_window() : nullptr;
-    const char* dump = getenv("LOADER_UI_DUMP");
+    if (trace0) log("present: laid out, surface %p", static_cast<void*>(win));
+    const char* dump = g_ui_dump_path ? g_ui_dump_path : getenv("LOADER_UI_DUMP");
     // The screen shows every visible window in order, not only the key one: an SDK can put a small key window over
     // the app's own (an ad network does), and the app's UI still has to be composed underneath it.
     std::vector<id> wins;
@@ -505,18 +1283,30 @@ void ui_present() {
         ViewExt* e = vx(w);
         if (e && !e->hidden && e->alpha >= 0.01) wins.push_back(w);
     }
+    const bool trace = getenv("LOADER_UI_TRACE") != nullptr;
+    if (trace) log("present: %zu windows visible, host surface %s, dump %s", wins.size(), win ? "yes" : "no", dump ? dump : "(none)");
     if (wins.empty() || (!win && !dump)) return;
     const Screen& s = screen();
-    static id composed_for = nullptr;
+    static uint64_t composed_hash = 0;
     static size_t composed_count = 0;
     static int tw = 0, th = 0;
     static unsigned tex = 0;
     static std::vector<uint8_t> px;
-    if (composed_for != wins.back() || composed_count != wins.size() || tw != s.px_w || th != s.px_h) {
+    // Repaint when anything the painter reads has changed: a new window, a new layout, a new `text`, a new colour.
+    uint64_t tree_hash = 0;
+    for (id w : wins) tree_hash = ui_hash(w, tree_hash ^ reinterpret_cast<uint64_t>(w));
+    if (trace) log("present: hash %llx (was %llx), %zu windows, buffer %dx%d",
+                   static_cast<unsigned long long>(tree_hash), static_cast<unsigned long long>(composed_hash), wins.size(), tw, th);
+    if (composed_hash != tree_hash || composed_count != wins.size() || tw != s.px_w || th != s.px_h) {
         if (tw != s.px_w || th != s.px_h) { tw = s.px_w; th = s.px_h; px.assign(static_cast<size_t>(tw) * th * 4, 0); }
         for (size_t i = 3; i < px.size(); i += 4) px[i] = 255;   // opaque black background
         // WindowExt::root is the root view controller; the view tree hangs off the window itself.
-        for (id w : wins) ui_paint(w, px, tw, th, s.content_x, s.content_y, s.content_w / s.w_pt, 0);
+        for (id w : wins) {
+            if (trace) log("present: painting %s", class_name(class_of(w)));
+            ui_paint(w, px, tw, th, s.content_x, s.content_y, s.content_w / s.w_pt, 0);
+        }
+        if (getenv("LOADER_UI_OVERLAY"))
+            for (id w : wins) ui_overlay(w, px, tw, th, s.content_x, s.content_y, s.content_w / s.w_pt, 0);
         size_t lit = 0;
         for (size_t i = 0; i < px.size(); i += 4) if (px[i] || px[i + 1] || px[i + 2]) ++lit;
         log("ui compositor: painted %zu px of %d x %d over %zu windows, content %.0fx%.0f at %.0f,%.0f", lit, tw, th,
@@ -526,7 +1316,7 @@ void ui_present() {
         log("ui compositor: top %s root %s view %s", class_name(class_of(wins.back())),
             top && top->root ? class_name(class_of(top->root)) : "nil",
             root_view ? class_name(class_of(root_view)) : "nil");
-        composed_for = wins.back();
+        composed_hash = tree_hash;
         composed_count = wins.size();
         if (win) {
             if (!gles::ensure_context()) return;
@@ -542,18 +1332,35 @@ void ui_present() {
             glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, tw, th, 0, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
         }
     }
-    if (!win) {
-        static bool wrote = false;
-        if (wrote) return;
-        wrote = true;
-        FILE* f = fopen(dump, "wb");
-        if (!f) { log("ui dump: cannot open %s", dump); return; }
-        fprintf(f, "P6\n%d %d\n255\n", tw, th);
-        for (int i = 0; i < tw * th; ++i) fwrite(px.data() + static_cast<size_t>(i) * 4, 1, 3, f);
-        fclose(f);
-        log("ui dump: wrote %s (%dx%d)", dump, tw, th);
-        return;
+    if (dump) {
+        // A PPM of the composed frame, so a device run can be looked at without a screenshot pipeline. Written for the
+        // first few distinct frames of a run and then left alone, which is enough to see the first screen.
+        static int written = 0;
+        const int want = getenv("LOADER_UI_DUMP_FRAMES") ? std::atoi(getenv("LOADER_UI_DUMP_FRAMES")) : 1;
+        // Frames compose before the app has laid anything out, so the first ones are all black. Only a frame with pixels
+        // counts: otherwise the budget is spent on the pre-content frames and the dump is useless.
+        size_t dump_lit = 0;
+        for (size_t i = 0; i < px.size(); i += 4) if (px[i] || px[i + 1] || px[i + 2]) ++dump_lit;
+        if (dump_lit > 0 && written < std::max(1, want)) {
+            if (FILE* f = fopen(dump, "wb")) {
+                fprintf(f, "P6\n%d %d\n255\n", tw, th);
+                for (int i = 0; i < tw * th; ++i) fwrite(px.data() + static_cast<size_t>(i) * 4, 1, 3, f);
+                fclose(f);
+                log("ui dump: wrote %s (%dx%d, frame %d)", dump, tw, th, written + 1);
+                if (compose_only) {
+                    // The selftest exists to produce this frame; once it is on disk the run is done, so it must not sit
+                    // in the guest's run loop until the external timeout kills it.
+                    log("ui selftest: capture complete, exiting");
+                    std::fflush(nullptr);
+                    std::_Exit(0);
+                }
+            } else {
+                log("ui dump: cannot open %s", dump);
+            }
+            ++written;
+        }
     }
+    if (!win) return;
     gles::present_texture(tex, tw, th);
 }
 struct FontExt : Ext { std::string name = "Helvetica"; double size = 12; bool bold = false; };
@@ -691,24 +1498,129 @@ struct GRExt : Ext {
     id delegate = nullptr;
     long taps = 1, touches = 1, state = 0;
     bool enabled = true, cancels = true;
+    // continuous recognizers (pan / long press): armed at touch-down, driven by moves, ended at touch-up
+    bool pending = false;          // armed by a touch-down, waiting to transition to Began
+    bool fired = false;            // the Began action has been sent (Changed/Ended may follow)
+    CGPoint start{}, loc{};        // touch-down and current point, in guest screen points
+    double min_press = 0.5;        // UILongPressGestureRecognizer minimumPressDuration
+    long direction = 0;            // UISwipeGestureRecognizerDirection mask (0 = any)
+    uint64_t press_timer = 0;
 };
-static void recognizers_on_end(id touch) {
+static void gr_fire(GRExt* ge, id g) { for (auto& t : ge->targets) send<void>(t.target, t.action, g); }
+static void gr_reset(GRExt* ge) {
+    if (ge->press_timer) { timer_remove(ge->press_timer); ge->press_timer = 0; }
+    ge->pending = false;
+    ge->fired = false;
+    ge->state = 0;
+}
+static void recognizers_on_begin(id touch) {
     auto* te = ext_get<TouchExt>(touch);
-    double dx = te->loc.x - te->prev.x, dy = te->loc.y - te->prev.y;
-    (void)dx; (void)dy;
-    if (now_s() - te->began > 0.6) return;
+    if (!te) return;
     for (id v = te->view; v; v = vx(v) ? vx(v)->superview : nullptr) {
         ViewExt* e = vx(v);
         if (!e) break;
         for (id g : std::vector<id>(e->recognizers)) {
             auto* ge = ext_get<GRExt>(g);
-            if (!ge->enabled || !is_kind(g, C_UITapGR)) continue;
+            if (!ge || !ge->enabled) continue;
+            gr_reset(ge);
+            ge->start = ge->loc = te->loc;
+            ge->pending = true;
+            if (is_kind(g, C_ULongGR) && ge->min_press > 0) {
+                // fire the long press when the finger stays down long enough; a fresh timer per touch-down
+                if (ge->press_timer) timer_remove(ge->press_timer);
+                ge->press_timer = timer_add(ge->min_press, 0, [g] {
+                    auto* ge = ext_get<GRExt>(g);
+                    if (!ge || !ge->pending) return;
+                    ge->press_timer = 0;
+                    ge->pending = false;
+                    ge->fired = true;
+                    ge->state = 1;   // Began: the handler reads state, Changed/Ended follow on move/up
+                    gr_fire(ge, g);
+                });
+            }
+        }
+    }
+}
+static void recognizers_on_move(id touch) {
+    auto* te = ext_get<TouchExt>(touch);
+    if (!te) return;
+    for (id v = te->view; v; v = vx(v) ? vx(v)->superview : nullptr) {
+        ViewExt* e = vx(v);
+        if (!e) break;
+        for (id g : std::vector<id>(e->recognizers)) {
+            auto* ge = ext_get<GRExt>(g);
+            if (!ge || !ge->enabled) continue;
+            ge->loc = te->loc;
+            if (!ge->pending && ge->state == 0) continue;
+            if (is_kind(g, C_UIPanGR)) {
+                double dx = te->loc.x - ge->start.x, dy = te->loc.y - ge->start.y;
+                if (!ge->fired && std::hypot(dx, dy) > 10.0) {   // UIKit's slop before a pan becomes Began
+                    ge->fired = true;
+                    ge->pending = false;
+                    ge->state = 1;
+                    gr_fire(ge, g);
+                } else if (ge->fired) {
+                    ge->state = 2;   // Changed: fired once per move, which is how continuous handlers redraw
+                    gr_fire(ge, g);
+                }
+            } else if (is_kind(g, C_ULongGR) && ge->press_timer) {
+                if (std::hypot(te->loc.x - ge->start.x, te->loc.y - ge->start.y) > 10.0) {
+                    ge->press_timer = 0;
+                    gr_reset(ge);
+                    ge->state = 5;   // Failed
+                }
+            }
+        }
+    }
+}
+static void recognizers_on_cancel(id touch) {
+    auto* te = ext_get<TouchExt>(touch);
+    if (!te) return;
+    for (id v = te->view; v; v = vx(v) ? vx(v)->superview : nullptr) {
+        ViewExt* e = vx(v);
+        if (!e) break;
+        for (id g : std::vector<id>(e->recognizers)) {
+            auto* ge = ext_get<GRExt>(g);
+            if (ge && (ge->pending || ge->state)) gr_reset(ge);
+        }
+    }
+}
+static void recognizers_on_end(id touch) {
+    auto* te = ext_get<TouchExt>(touch);
+    double dt = te ? now_s() - te->began : 0;
+    for (id v = te ? te->view : nullptr; v; v = vx(v) ? vx(v)->superview : nullptr) {
+        ViewExt* e = vx(v);
+        if (!e) break;
+        for (id g : std::vector<id>(e->recognizers)) {
+            auto* ge = ext_get<GRExt>(g);
+            if (!ge || !ge->enabled) continue;
+            if (ge->state == 1 || ge->state == 2) {   // an active pan/long press ends where it is
+                ge->state = 3;   // Ended
+                gr_fire(ge, g);
+                gr_reset(ge);
+                continue;
+            }
+            gr_reset(ge);
+            if (is_kind(g, C_UISwipeGR)) {
+                double tx = te->loc.x - ge->start.x, ty = te->loc.y - ge->start.y;
+                double dist = std::hypot(tx, ty);
+                long dir = std::fabs(tx) > std::fabs(ty) ? (tx > 0 ? 1 : 2) : (ty < 0 ? 4 : 8);
+                if (dt <= 0.6 && dist >= 20.0 && (!ge->direction || (ge->direction & dir))) {
+                    if (responds(ge->delegate, sel("gestureRecognizerShouldBegin:")) && !send<bool>(ge->delegate, "gestureRecognizerShouldBegin:", g)) continue;
+                    ge->state = 3;
+                    gr_fire(ge, g);
+                    ge->state = 0;
+                } else ge->state = 5;
+                continue;
+            }
+            if (!is_kind(g, C_UITapGR)) continue;
+            if (dt > 0.6) continue;
             if (responds(ge->delegate, sel("gestureRecognizerShouldBegin:")) && !send<bool>(ge->delegate, "gestureRecognizerShouldBegin:", g)) continue;
             if (responds(ge->delegate, sel("gestureRecognizer:shouldReceiveTouch:")) && !send<bool>(ge->delegate, "gestureRecognizer:shouldReceiveTouch:", g, touch)) continue;
             ge->state = 3;
-            for (auto& t : ge->targets) send<void>(t.target, t.action, g);
+            gr_fire(ge, g);
             ge->state = 0;
-            return;
+            return;   // one tap recognizer wins
         }
     }
 }
@@ -724,6 +1636,8 @@ static void window_make_key(id w) {
     if (std::find(g_windows.begin(), g_windows.end(), w) == g_windows.end()) g_windows.push_back(retain(w));
 }
 
+static id g_child_parent_vc = nullptr;   // the last controller something was made a child of
+
 static void set_root(id w, id vc) {
     WindowExt* e = wx(w);
     if (!e) { log("setRootViewController: window %p carries no window extent", static_cast<void*>(w)); return; }
@@ -734,7 +1648,20 @@ static void set_root(id w, id vc) {
         if (ov) remove_from_superview(ov);
     }
     e->root = retain(vc);
+    // A window that is handed a root view controller is the app's main window; register it for composition the same way
+    // `makeKeyAndVisible` does. Without this a guest that relies on the app delegate's `window.rootViewController = vc`
+    // (and never sends makeKeyAndVisible) leaves g_windows empty, so the compositor returns before painting anything and
+    // the dump is never written. Registration only; no geometry, colour or visibility is altered here.
+    window_make_key(w);
     if (vc) {
+        // Ground truth for the class an object reports: the guest heap is mapped in this process, so the object's own
+        // words can be read directly. A stale or reused slot shows up here as a foreign first word.
+        const uintptr_t vp = reinterpret_cast<uintptr_t>(vc);
+        if (vp >= 0x40000000ull && vp < 0x60000000ull) {
+            const uint32_t* w = reinterpret_cast<const uint32_t*>(vp);
+            log("setRootViewController: vc=%p isa=0x%08lx words %08x %08x %08x %08x %08x %08x %08x %08x", static_cast<void*>(vc),
+                static_cast<unsigned long>(class_of(vc)), w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
+        }
         id v = send(vc, "view");
         log("setRootViewController: %s view=%p window=%p subviews-before=%zu", class_name(class_of(vc)),
             static_cast<void*>(v), static_cast<void*>(w), e->subviews.size());
@@ -899,19 +1826,83 @@ struct PendingGuestClass {
     uint32_t size = 8;
     uint32_t guest = 0;   // image class_t address
     std::vector<std::pair<std::string, uint64_t>> methods;
+    std::vector<std::pair<std::string, uint64_t>> meta_methods;
 };
 std::vector<PendingGuestClass> g_pending_classes;
 
+struct PendingForeignMethod {
+    std::string cls, sel;
+    uint64_t imp = 0;
+    bool meta = false;
+};
+std::vector<PendingForeignMethod> g_pending_foreign_methods;
+
 void flush_guest_classes() {
-    for (const PendingGuestClass& pc : g_pending_classes) {
-        const char* sup = class_named(pc.super.c_str()) ? pc.super.c_str() : "NSObject";
-        Class c = def_class(pc.name.c_str(), sup, pc.size);
+    // Deferral pass: a class's superclass may appear later in the pending list (the Swift core registers storage
+    // bases after their derived classes), so keep defining whichever classes have their superclass ready.
+    std::vector<PendingGuestClass> pending = std::move(g_pending_classes);
+    g_pending_classes.clear();
+    if (std::getenv("LOADER_RT_METHODS")) {
+        for (const PendingGuestClass& q : pending)
+            for (const auto& m : q.methods)
+                if (m.first == "loadView" || m.first == "viewDidLoad" || m.first == "viewWillLayoutSubviews" ||
+                    m.first == "viewDidLayoutSubviews")
+                    log("method %s -%s imp=0x%08x", q.name.c_str(), m.first.c_str(), static_cast<unsigned>(m.second));
+    }
+    std::vector<PendingGuestClass> deferred;
+    bool progress = true;
+    while (progress) {
+        progress = false;
+        deferred.clear();
+        for (PendingGuestClass& pc : pending) {
+            std::string super_name = pc.super;
+            // The guest's Swift runtime fills class_t.super as it initializes metadata; re-resolve from guest memory
+            // instead of trusting the load-time read (which was 0 for every Swift class with an imported superclass).
+            if (armv7bridge::guest_super && pc.guest) {
+                if (const char* s = armv7bridge::guest_super(pc.guest); s && *s) super_name = s;
+            }
+            if (!class_named(super_name.c_str()) && super_name != "NSObject") {
+                deferred.push_back(std::move(pc));   // superclass not defined yet; retry next round
+                continue;
+            }
+            const char* sup = class_named(super_name.c_str()) ? super_name.c_str() : "NSObject";
+        // Swift 2's native-NS adapters (_TtCSs19_SwiftNativeNSArray and friends) report the heap header (12 bytes)
+        // as their metadata instance size, yet their code stores the bridged Cocoa object at +0xc. Allocating exactly
+        // the metadata size put that store one dword past the end of the object ("transfer outside guest memory:
+        // <obj>+0xc" at UIApplicationMain). A Swift object header is 16 bytes on armv7, so never allocate less.
+        // Every guest class is Swift-backed here (the app is Swift 2 and so is libswiftFoundation, whose
+        // `_SwiftNativeNSStringBase`/`_SwiftNativeNSArrayBase` bridging classes are allocated from this table too),
+        // and one of those 12-byte records stores the bridged Cocoa object at +0xc. Over-allocating a few bytes is
+        // harmless; under-allocating traps the guest, so the floor applies to every guest class.
+        uint32_t size = pc.size;
+        if (size < 16) size = 16;
+        Class c = def_class(pc.name.c_str(), sup, size);
         set_guest_identity(c, pc.guest);
         for (const auto& m : pc.methods) def(c, m.first.c_str(), reinterpret_cast<IMP>(static_cast<uintptr_t>(m.second)));
-        fprintf(stderr, "[armv7] guest class registered: %s : %s (%zu methods)\n", pc.name.c_str(), sup,
-                pc.methods.size());
+        for (const auto& m : pc.meta_methods)
+            defc(c, m.first.c_str(), reinterpret_cast<IMP>(static_cast<uintptr_t>(m.second)));
+        fprintf(stderr, "[armv7] guest class registered: %s : %s (size %u, %zu methods) class=0x%08lx guest=0x%08x\n",
+                pc.name.c_str(), sup, pc.size, pc.methods.size(), static_cast<unsigned long>(c), pc.guest);
+            progress = true;
+        }
+        pending = std::move(deferred);
     }
-    g_pending_classes.clear();
+    for (const PendingGuestClass& pc : pending)
+        log("armv7: class %s dropped: superclass %s never registered", pc.name.c_str(), pc.super.c_str());
+    // Categories on host classes (UIColor/UIFont/UIView/...) were queued while only guest classes could be defined;
+    // the host classes exist now, so their methods can land on the real classes and metaclasses.
+    for (const auto& m : g_pending_foreign_methods) {
+        Class c = class_named(m.cls.c_str());
+        if (!c) {
+            static std::unordered_set<std::string> warned;
+            if (warned.insert(m.cls).second) log("armv7 category: host class %s not found", m.cls.c_str());
+            continue;
+        }
+        const IMP imp = reinterpret_cast<IMP>(static_cast<uintptr_t>(m.imp));
+        if (m.meta) defc(c, m.sel.c_str(), imp);
+        else def(c, m.sel.c_str(), imp);
+    }
+    g_pending_foreign_methods.clear();
 }
 }  // namespace
 
@@ -925,10 +1916,54 @@ extern "C" void app_armv7_register_class(const char* name, const char* super_nam
     pc.size = instance_size;
     pc.guest = guest_class;
     for (int i = 0; i < count; ++i) pc.methods.emplace_back(sels[i], imps[i]);
+    if (std::getenv("LOADER_TRACE_CLASS")) {
+        std::string list;
+        for (int i = 0; i < count; ++i) {
+            list += sels[i];
+            list += ' ';
+        }
+        log("guest class %s super=%s size=%u guest=0x%x methods(%d): %s", name, pc.super.c_str(), instance_size,
+            guest_class, count, list.c_str());
+    }
 }
+
+// Class (metaclass) methods for a guest class announced earlier via app_armv7_register_class.
+extern "C" void app_armv7_register_class_meta(const char* name, const char* const* sels, const uint64_t* imps,
+                                               int count) {
+    if (!name || !sels || !imps) return;
+    for (PendingGuestClass& pc : g_pending_classes) {
+        if (pc.name != name) continue;
+        for (int i = 0; i < count; ++i) {
+            // guest class methods are dispatched like instance methods, on the metaclass object
+            pc.meta_methods.emplace_back(sels[i], imps[i]);
+        }
+        return;
+    }
+    log("armv7: class methods for unknown guest class %s", name);
+}
+
+// A category on a host class (its classref bound to an _OBJC_CLASS_$_... import stub). Queued until the host
+// runtime is up; flush_guest_classes applies them with def/defc so the interpreter receives the calls.
+extern "C" void app_armv7_register_foreign_method(const char* cls, const char* sel, uint64_t imp,
+                                                   int is_class_method) {
+    if (!cls || !*cls || !sel || !*sel) return;
+    g_pending_foreign_methods.push_back(PendingForeignMethod{cls, sel, imp, is_class_method != 0});
+}
+// A guest reference resolves to the object the host actually holds before any dispatch: a handle minted for a host
+// object above 4 GB names that object, anything else already is the 32-bit pointer the runtime uses.
+static id host_reference(uint64_t r) {
+    return reinterpret_cast<id>(static_cast<uintptr_t>(r <= 0xFFFFFFFFull ? app::host_object_pointer(static_cast<uint32_t>(r)) : r));
+}
+// The answer has to be a value the guest can hold: identity for everything already below 4 GB, and a low-arena proxy for
+// a host object above it, never the low half of that object's address.
+static uint64_t host_answer(id r) { return static_cast<uint64_t>(app::host_object_handle(reinterpret_cast<uintptr_t>(r))); }
+static uint64_t host_argument(uint64_t w) {
+    return w && w <= 0xFFFFFFFFull ? static_cast<uint64_t>(app::host_object_pointer(static_cast<uint32_t>(w))) : w;
+}
+
 // armv7 uses 32-bit CGFloat, so struct results are converted from the host's double-precision ones.
 extern "C" void app_armv7_host_send_stret(uint64_t receiver, uint64_t selector, uint64_t buffer) {
-    id obj = reinterpret_cast<id>(static_cast<uintptr_t>(receiver));
+    id obj = host_reference(receiver);
     const char* name = reinterpret_cast<const char*>(static_cast<uintptr_t>(selector));
     void* out = reinterpret_cast<void*>(static_cast<uintptr_t>(buffer));
     if (!out) return;
@@ -939,6 +1974,8 @@ extern "C" void app_armv7_host_send_stret(uint64_t receiver, uint64_t selector, 
     const std::string sel(name);
     if (sel == "frame" || sel == "bounds") {
         const CGRect r = send<CGRect>(obj, name);
+        log("armv7 stret %s on %s -> %g,%g %gx%g", name, class_name(class_of(obj)), r.origin.x, r.origin.y, r.size.width,
+            r.size.height);
         const float f[4] = {static_cast<float>(r.origin.x), static_cast<float>(r.origin.y),
                             static_cast<float>(r.size.width), static_cast<float>(r.size.height)};
         std::memcpy(out, f, sizeof f);
@@ -961,35 +1998,71 @@ extern "C" void app_armv7_host_send_stret(uint64_t receiver, uint64_t selector, 
 }
 
 extern "C" uint64_t app_armv7_host_send(uint64_t receiver, uint64_t selector, const uint64_t* args, int nargs) {
-    id obj = reinterpret_cast<id>(static_cast<uintptr_t>(receiver));
+    id obj = host_reference(receiver);
     const char* name = reinterpret_cast<const char*>(static_cast<uintptr_t>(selector));
     if (!obj || !name || !*name) return 0;
-    auto a0 = reinterpret_cast<void*>(static_cast<uintptr_t>(args ? args[0] : 0));
-    auto a1 = reinterpret_cast<void*>(static_cast<uintptr_t>(args ? args[1] : 0));
+    // Print the raw argument words only: an argument can be an integer or a struct, and dereferencing it as an object to
+    // name its class faults the loader (it did, on setStatusBarStyle:'s integer argument).
+    if (std::getenv("LOADER_UI_TRACE"))
+        log("guest msgSend %s arg0=0x%llx arg1=0x%llx", name,
+            static_cast<unsigned long long>(args && nargs > 0 ? args[0] : 0),
+            static_cast<unsigned long long>(args && nargs > 1 ? args[1] : 0));
+    auto a0 = reinterpret_cast<void*>(static_cast<uintptr_t>(host_argument(args ? args[0] : 0)));
+    auto a1 = reinterpret_cast<void*>(static_cast<uintptr_t>(host_argument(args ? args[1] : 0)));
     id r = nargs >= 2 ? send<id>(obj, name, a0, a1) : (nargs == 1 ? send<id>(obj, name, a0) : send<id>(obj, name));
-    return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(r));
+    return host_answer(r);
 }
 
 // A guest `[super ...]` from the 32-bit loader: `from` is the class the message is written in, so the search starts at
 // its superclass. Only two register arguments are carried, which is what every super call in the launch path uses.
 extern "C" uint64_t app_armv7_host_send_super(uint64_t from_class, uint64_t receiver, uint64_t selector,
                                               const uint64_t* args, int nargs) {
-    id obj = reinterpret_cast<id>(static_cast<uintptr_t>(receiver));
+    id obj = host_reference(receiver);
     const char* name = reinterpret_cast<const char*>(static_cast<uintptr_t>(selector));
     Class from = reinterpret_cast<Class>(static_cast<uintptr_t>(from_class));
     if (!obj || !name || !*name) return 0;
-    auto a0 = reinterpret_cast<void*>(static_cast<uintptr_t>(args ? args[0] : 0));
-    auto a1 = reinterpret_cast<void*>(static_cast<uintptr_t>(args ? args[1] : 0));
+    if (std::getenv("LOADER_SUPER_TRACE")) {
+        // Name what the search actually resolved to: the class it starts above and the IMP it landed on, so a super
+        // call that comes back to the caller's own method is visible instead of looking like a plain loop.
+        IMP probed = lookup_super(from, sel(name));
+        const bool guest = probed && armv7bridge::is_imp && armv7bridge::is_imp(reinterpret_cast<uint64_t>(probed));
+        std::fprintf(stderr, "[super2] %-26s self=%p(%s) from=%p imp=%p guest=%d\n", name,
+                     reinterpret_cast<void*>(obj), class_name(obj ? obj->isa : 0), reinterpret_cast<void*>(from),
+                     reinterpret_cast<void*>(probed), guest ? 1 : 0);
+    }
+    auto a0 = reinterpret_cast<void*>(static_cast<uintptr_t>(host_argument(args ? args[0] : 0)));
+    auto a1 = reinterpret_cast<void*>(static_cast<uintptr_t>(host_argument(args ? args[1] : 0)));
     id r = nargs >= 2 ? send_super<id>(obj, from, name, a0, a1)
          : nargs == 1 ? send_super<id>(obj, from, name, a0)
                       : send_super<id>(obj, from, name);
-    return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(r));
+    return host_answer(r);
+}
+
+// The same for a `[super initWithFrame:]`/`[super setFrame:]`: the frame is a homogeneous float aggregate in s0-s3, so
+// routing it through the two-integer-register super path dropped the rectangle and subclasses ended up 0x0.
+extern "C" uint64_t app_armv7_host_send_super_rect(uint64_t from_class, uint64_t receiver, uint64_t selector,
+                                                   uint64_t w0, uint64_t w1, uint64_t w2, uint64_t w3) {
+    id obj = host_reference(receiver);
+    const char* name = reinterpret_cast<const char*>(static_cast<uintptr_t>(selector));
+    Class from = reinterpret_cast<Class>(static_cast<uintptr_t>(from_class));
+    if (!obj || !name || !*name) return 0;
+    const uint64_t words[4] = {w0, w1, w2, w3};
+    float f[4];
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t bits = static_cast<uint32_t>(words[i]);
+        std::memcpy(&f[i], &bits, 4);
+    }
+    const CGRect rect{{f[0], f[1]}, {f[2], f[3]}};
+    log("armv7 super %s on %p from %s -> frame %g,%g %gx%g", name, static_cast<void*>(obj),
+        from ? class_name(from) : "(none)", f[0], f[1], f[2], f[3]);
+    id r = from ? send_super<id>(obj, from, name, rect) : send<id>(obj, name, rect);
+    return host_answer(r);
 }
 
 // A CGRect argument arrives as four 32-bit floats: two words in r2/r3, two on the stack.
 extern "C" uint64_t app_armv7_host_send_rect(uint64_t receiver, uint64_t selector, uint64_t w0, uint64_t w1,
                                              uint64_t w2, uint64_t w3) {
-    id obj = reinterpret_cast<id>(static_cast<uintptr_t>(receiver));
+    id obj = host_reference(receiver);
     const char* name = reinterpret_cast<const char*>(static_cast<uintptr_t>(selector));
     if (!obj || !name) return 0;
     const uint64_t words[4] = {w0, w1, w2, w3};
@@ -1000,7 +2073,7 @@ extern "C" uint64_t app_armv7_host_send_rect(uint64_t receiver, uint64_t selecto
     }
     const CGRect rect{{f[0], f[1]}, {f[2], f[3]}};
     id r = send<id>(obj, name, rect);
-    return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(r));
+    return host_answer(r);
 }
 
 extern "C" uint64_t app_armv7_class_object(const char* name) {
@@ -1014,10 +2087,13 @@ extern "C" uint64_t app_armv7_class_object(const char* name) {
 static struct Armv7BridgeInit {
     Armv7BridgeInit() {
         armv7bridge::register_class = &app_armv7_register_class;
+        armv7bridge::register_class_meta = &app_armv7_register_class_meta;
+        armv7bridge::register_foreign_method = &app_armv7_register_foreign_method;
         armv7bridge::host_send = &app_armv7_host_send;
         armv7bridge::host_send_super = &app_armv7_host_send_super;
         armv7bridge::host_send_stret = &app_armv7_host_send_stret;
         armv7bridge::host_send_rect = &app_armv7_host_send_rect;
+        armv7bridge::host_send_super_rect = &app_armv7_host_send_super_rect;
         armv7bridge::class_object = &app_armv7_class_object;
     }
 } g_armv7_bridge_init;
@@ -1119,6 +2195,8 @@ extern "C" int app_UIApplicationMain_cstr(int argc, char** argv, const char* del
     return app_UIApplicationMain(argc, argv, nullptr, nullptr);
 }
 
+extern "C" void app_fake_calc_ui_install();   // app_scenekit.cpp (noreturn: enters the run loop)
+
 extern "C" int app_UIApplicationMain(int argc, char** argv, id principal, id delegate_name) {
     (void)argc; (void)argv;
     mark_main_thread();
@@ -1131,6 +2209,12 @@ extern "C" int app_UIApplicationMain(int argc, char** argv, id principal, id del
         init_uikit();
     }
     flush_guest_classes();
+    // LOADER_FAKE_CALC_UI: the loader drives the app's own view tree (PrimaryView/SCNView + keypad) and the run loop
+    // without running guest startup code, so the pixel milestone does not depend on RevenueCat/SwiftUI coming up.
+    if (getenv("LOADER_FAKE_CALC_UI")) {
+        log("UIApplicationMain: LOADER_FAKE_CALC_UI set, skipping storyboard/delegate guest startup");
+        app_fake_calc_ui_install();
+    }
     Class pc = principal ? class_named(utf8(principal).c_str()) : 0;
     if (!pc) { id p = dict_get(info_dictionary(), "NSPrincipalClass"); if (p) pc = class_named(utf8(p).c_str()); }
     if (!pc) pc = C_UIApplication;
@@ -1187,6 +2271,16 @@ extern "C" int app_UIApplicationMain(int argc, char** argv, id principal, id del
     post_note("UIApplicationDidFinishLaunchingNotification", g_app, nullptr);
     connect_scene();
     id w = responds(delegate, sel("window")) ? send(delegate, "window") : nullptr;
+    // A 32-bit guest launch can abort part-way through -application:didFinishLaunchingWithOptions: (a runtime call
+    // the interpreter cannot complete), leaving a window that never got its root view controller. The controller the
+    // app built is still a real one with its children, so adopting it keeps the app usable instead of blank.
+    if (w && !send<id>(w, "rootViewController") && g_child_parent_vc) {
+        id v = responds(g_child_parent_vc, sel("view")) ? send(g_child_parent_vc, "view") : nullptr;
+        if (v) {
+            log("adopting %s as the window's root view controller (launch left none)", class_name(class_of(g_child_parent_vc)));
+            send<void>(w, "setRootViewController:", g_child_parent_vc);
+        }
+    }
     if (w && !g_key_window) send<void>(w, "makeKeyAndVisible");
     if (responds(delegate, sel("applicationDidBecomeActive:"))) send<void>(delegate, "applicationDidBecomeActive:", g_app);
     post_note("UIApplicationDidBecomeActiveNotification", g_app, nullptr);
@@ -1249,8 +2343,19 @@ CGRect coder_rect(id coder, const char* key) {
 
 // Auto Layout anchor bookkeeping. Anchors and constraints are lightweight records; the GLES compositor places views
 // from their frames, so these only need stable identities and the constraint data callers read back.
-struct ALInfo { id owner = nullptr; int attr = 0; id first = nullptr; id second = nullptr; double constant = 0; int rel = 0; };
+struct ALInfo {
+    id owner = nullptr;
+    int attr = 0;
+    id first = nullptr;
+    id second = nullptr;
+    double constant = 0;
+    int rel = 0;
+    double mult = 1;
+};
 static std::unordered_map<void*, ALInfo>* g_al = new std::unordered_map<void*, ALInfo>();
+// Every constraint ever made, in creation order. The solver walks this list rather than the view tree, because a
+// constraint belongs to the common ancestor, not to either of the views it relates.
+static std::vector<id>* g_al_constraints = new std::vector<id>();
 static Class g_AL_X, g_AL_Y, g_AL_D, g_AL_C;
 static id al_make_anchor(Class c, id owner, int attr) {
     id a = alloc(c);
@@ -1269,14 +2374,120 @@ extern "C" void app_swift_empty_data(void* out, void*, void*, void*) {
     *static_cast<uint64_t*>(out) = 0;                 // empty Data: inline representation, no storage
     *(static_cast<uint64_t*>(out) + 1) = 0;
 }
-static id al_make_constraint(id first, id second, double constant, int rel) {
+static id al_make_constraint(id first, id second, double constant, int rel, double mult = 1) {
     id c = alloc(g_AL_C);
     ALInfo& i = (*g_al)[c];
     i.first = first;
     i.second = second;
     i.constant = constant;
     i.rel = rel;
-    return c;
+    i.mult = mult;
+    g_al_constraints->push_back(retain(c));
+    return c;   // +1, as before: callers keep the constraint without retaining it
+}
+
+// ---- Auto Layout solver ------------------------------------------------------------------------------------------
+// The anchors and constraints were recorded but never used, so a view built in code (this app's launch view, keypad and
+// readout) kept its 0x0 frame and the composed frame was one black root view. This is a passive single-pass solver for
+// the subset those layouts use: an item pinned to its superview (or to a safe-area guide, which is the superview's
+// bounds here) with a constant, an item with a constant size, and centre pins. Parents are solved before children, so a
+// child that references its superview sees the resolved bounds.
+static constexpr double kUnset = -1e308;
+
+static bool al_anchor(id a, int& attr, id& owner) {
+    auto it = g_al->find(a);
+    if (it == g_al->end()) return false;
+    attr = it->second.attr;
+    owner = it->second.owner;
+    return true;
+}
+
+// The coordinate an attribute names inside `r`.
+static double al_value(int attr, const CGRect& r) {
+    switch (attr) {
+        case 1: case 3: return r.origin.x;                       // leading / left
+        case 2: case 4: return r.origin.x + r.size.width;         // trailing / right
+        case 5: return r.origin.y;                               // top
+        case 6: return r.origin.y + r.size.height;                // bottom
+        case 9: return r.origin.x + r.size.width / 2;             // centerX
+        case 10: return r.origin.y + r.size.height / 2;           // centerY
+        case 7: return r.size.width;
+        case 8: return r.size.height;
+        default: return 0;
+    }
+}
+
+static void al_solve(id v, const CGRect& sb, int depth);
+
+static void al_solve_children(id v, const CGRect& bounds, int depth) {
+    ViewExt* e = ext_as<ViewExt>(v);
+    if (!e) return;
+    for (id s : e->subviews) al_solve(s, bounds, depth + 1);
+}
+
+static void al_solve(id v, const CGRect& sb, int depth) {
+    ViewExt* e = ext_as<ViewExt>(v);
+    if (!e || depth > 32) return;
+    CGRect f = view_frame(e);
+    double lead = kUnset, trail = kUnset, cx = kUnset, w = kUnset;
+    double top = kUnset, bot = kUnset, cy = kUnset, h = kUnset;
+    for (id c : *g_al_constraints) {
+        auto cit = g_al->find(c);
+        if (cit == g_al->end()) continue;
+        const ALInfo& ci = cit->second;
+        int attr = 0;
+        id owner = nullptr;
+        if (!ci.first || !al_anchor(ci.first, attr, owner) || owner != v) continue;
+        double rhs = ci.constant;
+        if (ci.second) {
+            int oattr = 0;
+            id o = nullptr;
+            if (!al_anchor(ci.second, oattr, o)) continue;
+            CGRect basis;
+            if (!o || o == e->superview) {
+                basis = sb;                                         // the superview, or a layout guide on it
+            } else if (ViewExt* oe = ext_as<ViewExt>(o)) {
+                basis = view_frame(oe);                             // a sibling frame is already in superview space
+            } else {
+                basis = sb;
+            }
+            rhs = al_value(oattr, basis) * ci.mult + ci.constant;
+        }
+        switch (attr) {
+            case 1: case 3: lead = rhs; break;
+            case 2: case 4: trail = rhs; break;
+            case 5: top = rhs; break;
+            case 6: bot = rhs; break;
+            case 7: w = rhs; break;
+            case 8: h = rhs; break;
+            case 9: cx = rhs; break;
+            case 10: cy = rhs; break;
+            default: break;
+        }
+    }
+    const bool any = lead != kUnset || trail != kUnset || cx != kUnset || w != kUnset || top != kUnset ||
+                     bot != kUnset || cy != kUnset || h != kUnset;
+    if (any) {
+        double nw = w, nh = h;
+        if (nw == kUnset) nw = (lead != kUnset && trail != kUnset) ? trail - lead : f.size.width;
+        if (nh == kUnset) nh = (top != kUnset && bot != kUnset) ? bot - top : f.size.height;
+        double nx = f.origin.x, ny = f.origin.y;
+        if (lead != kUnset) nx = lead;
+        else if (trail != kUnset) nx = trail - nw;
+        else if (cx != kUnset) nx = cx - nw / 2;
+        if (top != kUnset) ny = top;
+        else if (bot != kUnset) ny = bot - nh;
+        else if (cy != kUnset) ny = cy - nh / 2;
+        if (nw < 0) nw = 0;
+        if (nh < 0) nh = 0;
+        if (std::fabs(nx - f.origin.x) > 0.01 || std::fabs(ny - f.origin.y) > 0.01 ||
+            std::fabs(nw - f.size.width) > 0.01 || std::fabs(nh - f.size.height) > 0.01) {
+            CGRect nf{{nx, ny}, {nw, nh}};
+            send<void>(v, "setFrame:", nf);
+            f = nf;
+        }
+    }
+    al_solve_children(v, f, depth);
 }
 
 static void define_view_class() {
@@ -1450,11 +2661,16 @@ static void define_view_class() {
     def(V, "convertRect:fromView:", +[](id self, SEL, CGRect r, id v) -> CGRect {
         CGPoint w = v ? convert_from_view(v, r.origin) : r.origin; return {convert_to_view(self, w), r.size};
     });
-    for (const char* s : {"setNeedsDisplay", "setNeedsLayout", "layoutIfNeeded", "layoutSubviews", "didMoveToSuperview", "didMoveToWindow", "sizeToFit",
+    for (const char* s : {"setNeedsLayout", "layoutIfNeeded", "layoutSubviews", "didMoveToSuperview", "didMoveToWindow", "sizeToFit",
                           "setNeedsUpdateConstraints", "updateConstraintsIfNeeded", "removeConstraints:", "setTranslatesAutoresizingMaskIntoConstraints:"})
         def(V, s, +[](id, SEL) {});
-    def(V, "setNeedsDisplayInRect:", +[](id, SEL, CGRect) {});
+    // A repaint request invalidates the cached drawRect: pixels; the compositor rebuilds them on the next frame.
+    def(V, "setNeedsDisplay", +[](id self, SEL) { vx(self)->dirty++; });
+    def(V, "setNeedsDisplayInRect:", +[](id self, SEL, CGRect) { vx(self)->dirty++; });
+    def(V, "setContentMode:", +[](id self, SEL, long m) { ViewExt* e = vx(self); e->content_mode = m; e->dirty++; });
     def(V, "drawRect:", +[](id, SEL, CGRect) {});
+    // The base implementation is a no-op, so any IMP that differs belongs to a view that paints itself.
+    g_base_draw_rect = lookup_noforward(cls_obj(C_UIView), sel("drawRect:"));
     def(V, "willMoveToSuperview:", +[](id, SEL, id) {});
     def(V, "willMoveToWindow:", +[](id, SEL, id) {});
     def(V, "didAddSubview:", +[](id, SEL, id) {});
@@ -1510,7 +2726,8 @@ static void define_view_class() {
     def(LA, "constraintEqualToAnchor:constant:", +[](id self, SEL, id other, double k) -> id { return al_make_constraint(self, other, k, 0); });
     def(LA, "constraintGreaterThanOrEqualToAnchor:constant:", +[](id self, SEL, id other, double k) -> id { return al_make_constraint(self, other, k, 1); });
     def(LA, "constraintLessThanOrEqualToAnchor:constant:", +[](id self, SEL, id other, double k) -> id { return al_make_constraint(self, other, k, -1); });
-    def(LA, "constraintEqualToAnchor:multiplier:", +[](id self, SEL, id other, double) -> id { return al_make_constraint(self, other, 0, 0); });
+    def(LA, "constraintEqualToAnchor:multiplier:", +[](id self, SEL, id other, double m) -> id { return al_make_constraint(self, other, 0, 0, m); });
+    def(LA, "constraintEqualToAnchor:multiplier:constant:", +[](id self, SEL, id other, double m, double k) -> id { return al_make_constraint(self, other, k, 0, m); });
     def(g_AL_D, "constraintEqualToConstant:", +[](id self, SEL, double k) -> id { return al_make_constraint(self, nullptr, k, 0); });
     def(g_AL_D, "constraintGreaterThanOrEqualToConstant:", +[](id self, SEL, double k) -> id { return al_make_constraint(self, nullptr, k, 1); });
     def(g_AL_D, "constraintLessThanOrEqualToConstant:", +[](id self, SEL, double k) -> id { return al_make_constraint(self, nullptr, k, -1); });
@@ -1562,6 +2779,15 @@ static void set_prop(id view, const char* key, id v) {
     id old = p.count(key) ? p[key] : nullptr;
     p[key] = c;
     release(old);
+}
+
+// UIBezierPath's drawing style, kept beside the object: its one Ext slot holds the path geometry itself.
+struct BPState { id fill = nullptr, stroke = nullptr; double lw = 1; };
+static std::mutex g_bp_mu;
+static std::unordered_map<id, BPState> g_bp_map;
+static BPState& bps(id p) {
+    std::lock_guard<std::mutex> l(g_bp_mu);
+    return g_bp_map[p];
 }
 
 #define PROP_OBJ(CLS, GET, SET)                                                                     \
@@ -1666,18 +2892,18 @@ static void define_controls() {
     PROP_OBJ(L, "shadowColor", "setShadowColor:")
     PROP_OBJ(L, "highlightedTextColor", "setHighlightedTextColor:")
     PROP_OBJ(L, "attributedText", "setAttributedText:")
-    PROP_NOP_LONG(L, "setTextAlignment:")
+    def(L, "setTextAlignment:", +[](id self, SEL, long a) { vx(self)->text_align = a; });
     PROP_NOP_LONG(L, "setLineBreakMode:")
-    PROP_NOP_LONG(L, "setNumberOfLines:")
+    def(L, "setNumberOfLines:", +[](id self, SEL, long n) { vx(self)->num_lines = n; });
     PROP_NOP_LONG(L, "setAdjustsFontSizeToFitWidth:")
     PROP_NOP_LONG(L, "setBaselineAdjustment:")
     def(L, "setMinimumFontSize:", +[](id, SEL, double) {});
     def(L, "setMinimumScaleFactor:", +[](id, SEL, double) {});
     def(L, "setShadowOffset:", +[](id, SEL, CGSize) {});
     def(L, "shadowOffset", +[](id, SEL) -> CGSize { return {0, -1}; });
-    def(L, "textAlignment", +[](id, SEL) -> long { return 0; });
+    def(L, "textAlignment", +[](id self, SEL) -> long { return vx(self)->text_align; });
     def(L, "lineBreakMode", +[](id, SEL) -> long { return 4; });
-    def(L, "numberOfLines", +[](id, SEL) -> long { return 1; });
+    def(L, "numberOfLines", +[](id self, SEL) -> long { return vx(self)->num_lines; });
     def(L, "setHighlighted:", +[](id, SEL, bool) {});
     def(L, "isHighlighted", +[](id, SEL) -> bool { return false; });
     def(L, "setEnabled:", +[](id, SEL, bool) {});
@@ -1711,7 +2937,8 @@ static void define_controls() {
     def(B, "imageForState:", +[](id self, SEL, NSUInteger) -> id { return prop(self, "image"); });
     def(B, "setBackgroundImage:forState:", +[](id self, SEL, id i, NSUInteger) { set_prop(self, "backgroundImage", i); });
     def(B, "backgroundImageForState:", +[](id self, SEL, NSUInteger) -> id { return prop(self, "backgroundImage"); });
-    def(B, "setTitleColor:forState:", +[](id, SEL, id, NSUInteger) {});
+    def(B, "setTitleColor:forState:", +[](id self, SEL, id c, NSUInteger) { set_prop(self, "titleColor", c); });
+    def(B, "titleColorForState:", +[](id self, SEL, NSUInteger) -> id { return prop(self, "titleColor"); });
     def(B, "setTitleShadowColor:forState:", +[](id, SEL, id, NSUInteger) {});
     def(B, "setAttributedTitle:forState:", +[](id, SEL, id, NSUInteger) {});
     def(B, "titleLabel", +[](id self, SEL) -> id {
@@ -1927,25 +3154,87 @@ static void define_controls() {
     def(G, "setDelaysTouchesBegan:", +[](id, SEL, bool) {});
     def(G, "setDelaysTouchesEnded:", +[](id, SEL, bool) {});
     def(G, "requireGestureRecognizerToFail:", +[](id, SEL, id) {});
-    def(G, "locationInView:", +[](id, SEL, id) -> CGPoint { return {0, 0}; });
+    def(G, "locationInView:", +[](id self, SEL, id view) -> CGPoint {
+        // the recognizer's current point converted into the view's coordinates (windows sit at (0,0), so the sum of
+        // the view's ancestor origins is the whole conversion)
+        CGPoint p = ext_get<GRExt>(self)->loc;
+        if (!view) return p;
+        CGPoint o = origin_in_window(view);
+        return {p.x - o.x, p.y - o.y};
+    });
     def(G, "numberOfTouches", +[](id, SEL) -> NSUInteger { return 1; });
     C_UITapGR = def_class("UITapGestureRecognizer", "UIGestureRecognizer");
     def(C_UITapGR, "setNumberOfTapsRequired:", +[](id self, SEL, NSUInteger n) { ext_get<GRExt>(self)->taps = static_cast<long>(n); });
     def(C_UITapGR, "setNumberOfTouchesRequired:", +[](id self, SEL, NSUInteger n) { ext_get<GRExt>(self)->touches = static_cast<long>(n); });
     for (const char* n : {"UIPanGestureRecognizer", "UISwipeGestureRecognizer", "UIPinchGestureRecognizer", "UILongPressGestureRecognizer", "UIRotationGestureRecognizer"}) {
         Class c = def_class(n, "UIGestureRecognizer");
-        for (const char* s : {"setDirection:", "setMinimumPressDuration:", "setMaximumNumberOfTouches:", "setMinimumNumberOfTouches:"}) def(c, s, +[](id, SEL, long) {});
+        if (!std::strcmp(n, "UIPanGestureRecognizer")) C_UIPanGR = c;
+        if (!std::strcmp(n, "UILongPressGestureRecognizer")) C_ULongGR = c;
+        if (!std::strcmp(n, "UISwipeGestureRecognizer")) C_UISwipeGR = c;
+        for (const char* s : {"setMaximumNumberOfTouches:", "setMinimumNumberOfTouches:"}) def(c, s, +[](id, SEL, long) {});
     }
+    // the continuous recognizers answer their configuration for real, so a handler that reads them behaves
+    if (C_UISwipeGR) def(C_UISwipeGR, "setDirection:", +[](id self, SEL, long d) { ext_get<GRExt>(self)->direction = d; });
+    if (C_ULongGR) def(C_ULongGR, "setMinimumPressDuration:", +[](id self, SEL, double s) { ext_get<GRExt>(self)->min_press = s; });
 
+    // UIBezierPath carries real geometry and draws through the current UIGraphics context. Its drawing style lives
+    // beside the object (the object's one Ext slot holds the path geometry).
+    add_dealloc_hook(+[](id o) {
+        std::lock_guard<std::mutex> l(g_bp_mu);
+        auto it = g_bp_map.find(o);
+        if (it == g_bp_map.end()) return;
+        release(it->second.fill);
+        release(it->second.stroke);
+        g_bp_map.erase(it);
+    });
     Class BP = def_class("UIBezierPath", "NSObject");
     defc(BP, "bezierPath", +[](id self, SEL) -> id { return autorelease(alloc(reinterpret_cast<Class>(self))); });
-    defc(BP, "bezierPathWithRect:", +[](id self, SEL, CGRect) -> id { return autorelease(alloc(reinterpret_cast<Class>(self))); });
-    defc(BP, "bezierPathWithOvalInRect:", +[](id self, SEL, CGRect) -> id { return autorelease(alloc(reinterpret_cast<Class>(self))); });
-    defc(BP, "bezierPathWithRoundedRect:cornerRadius:", +[](id self, SEL, CGRect, double) -> id { return autorelease(alloc(reinterpret_cast<Class>(self))); });
-    for (const char* s : {"moveToPoint:", "addLineToPoint:"}) def(BP, s, +[](id, SEL, CGPoint) {});
-    for (const char* s : {"closePath", "fill", "stroke", "addClip", "removeAllPoints"}) def(BP, s, +[](id, SEL) {});
-    def(BP, "setLineWidth:", +[](id, SEL, double) {});
-    def(BP, "CGPath", +[](id, SEL) -> void* { return nullptr; });
+    defc(BP, "bezierPathWithRect:", +[](id self, SEL, CGRect r) -> id { id p = alloc(reinterpret_cast<Class>(self)); path_rect(p, r); return autorelease(p); });
+    defc(BP, "bezierPathWithOvalInRect:", +[](id self, SEL, CGRect r) -> id { id p = alloc(reinterpret_cast<Class>(self)); path_ellipse(p, r); return autorelease(p); });
+    defc(BP, "bezierPathWithRoundedRect:cornerRadius:", +[](id self, SEL, CGRect r, double rad) -> id { id p = alloc(reinterpret_cast<Class>(self)); path_round_rect(p, r, rad); return autorelease(p); });
+    defc(BP, "bezierPathWithArcCenter:radius:startAngle:endAngle:clockwise:",
+         +[](id self, SEL, CGPoint c, double rad, double a0, double a1, bool cw) -> id {
+             id p = alloc(reinterpret_cast<Class>(self));
+             path_arc(p, c.x, c.y, rad, a0, a1, cw);
+             return autorelease(p);
+         });
+    def(BP, "moveToPoint:", +[](id self, SEL, CGPoint p) { path_move(self, p); });
+    def(BP, "addLineToPoint:", +[](id self, SEL, CGPoint p) { path_line(self, p); });
+    def(BP, "addCurveToPoint:controlPoint1:controlPoint2:",
+        +[](id self, SEL, CGPoint to, CGPoint c1, CGPoint c2) { path_curve(self, c1, c2, to); });
+    def(BP, "addQuadCurveToPoint:controlPoint:", +[](id self, SEL, CGPoint to, CGPoint c) { path_quad(self, c, to); });
+    def(BP, "addArcWithCenter:radius:startAngle:endAngle:clockwise:",
+        +[](id self, SEL, CGPoint c, double rad, double a0, double a1, bool cw) { path_arc(self, c.x, c.y, rad, a0, a1, cw); });
+    def(BP, "closePath", +[](id self, SEL) { path_close(self); });
+    def(BP, "removeAllPoints", +[](id self, SEL) { path_clear(self); });
+    def(BP, "isEmpty", +[](id self, SEL) -> bool { return path_empty(self); });
+    def(BP, "CGPath", +[](id self, SEL) -> id { return self; });   // CGPathRef and UIBezierPath share the geometry
+    def(BP, "setLineWidth:", +[](id self, SEL, double w) { bps(self).lw = w; });
+    def(BP, "lineWidth", +[](id self, SEL) -> double { return bps(self).lw; });
+    def(BP, "setFillColor:", +[](id self, SEL, id c) { id o = bps(self).fill; bps(self).fill = retain(c); release(o); });
+    def(BP, "setStrokeColor:", +[](id self, SEL, id c) { id o = bps(self).stroke; bps(self).stroke = retain(c); release(o); });
+    def(BP, "fill", +[](id self, SEL) {
+        id ctx = uigraphics_current();
+        double c[4] = {0, 0, 0, 1};
+        any_color(bps(self).fill, c);
+        if (ctx) cg_fill_path_obj(ctx, self, false, c, 1);
+    });
+    def(BP, "fillWithBlendMode:alpha:", +[](id self, SEL, long, double a) {
+        id ctx = uigraphics_current();
+        double c[4] = {0, 0, 0, 1};
+        any_color(bps(self).fill, c);
+        if (ctx) cg_fill_path_obj(ctx, self, false, c, a);
+    });
+    def(BP, "stroke", +[](id self, SEL) {
+        id ctx = uigraphics_current();
+        double c[4] = {0, 0, 0, 1};
+        any_color(bps(self).stroke, c);
+        if (ctx) cg_stroke_path_obj(ctx, self, c, bps(self).lw, 1);
+    });
+    def(BP, "addClip", +[](id self, SEL) {
+        id ctx = uigraphics_current();
+        if (ctx) cg_clip_path_obj(ctx, self, false);
+    });
 
     Class PS = def_class("NSParagraphStyle", "NSObject");
     def_class("NSMutableParagraphStyle", "NSParagraphStyle");
@@ -2085,7 +3374,18 @@ static void define_window_vc_app() {
     C_UIViewController = def_class("UIViewController", "UIResponder");
     Class VC = C_UIViewController;
     def(VC, "init", +[](id self, SEL) -> id { return send(self, "initWithNibName:bundle:", static_cast<id>(nullptr), static_cast<id>(nullptr)); });
-    def(VC, "initWithNibName:bundle:", +[](id self, SEL, id nib, id) -> id { cx(self)->nib_name = retain(nib); return self; });
+    def(VC, "initWithNibName:bundle:", +[](id self, SEL, id nib, id) -> id {
+        cx(self)->nib_name = retain(nib);
+        // A controller initialiser hands its own instance back. Print the class and both handles so a caller that stores a
+        // different object can be traced to the initialiser that answered it.
+        static std::atomic<int> shown{0};
+        if (shown.fetch_add(1) < 20)
+            std::printf("[vc-init] %s self=0x%08x <- initWithNibName:%s bundle: -> 0x%08x\n",
+                        class_name(self->isa), static_cast<uint32_t>(reinterpret_cast<uintptr_t>(self)),
+                        nib && is_string(nib) ? utf8(nib).c_str() : "(nil)",
+                        static_cast<uint32_t>(reinterpret_cast<uintptr_t>(self)));
+        return self;
+    });
     def(VC, "initWithCoder:", +[](id self, SEL, id coder) -> id {
         auto* e = cx(self);
         id n = send(coder, "decodeObjectForKey:", str("UINibName"));
@@ -2097,6 +3397,9 @@ static void define_window_vc_app() {
         auto* e = cx(self);
         if (!e->view && !e->loading) {
             e->loading = true;
+            if (getenv("LOADER_TRACE_VC"))
+                log("view getter %s cls=0x%08lx loadView IMP %p", class_name(class_of(self)),
+                    static_cast<unsigned long>(class_of(self)), reinterpret_cast<void*>(method_imp(self, sel("loadView"))));
             send<void>(self, "loadView");
             if (!e->view) {
                 const Screen& s = screen();
@@ -2129,6 +3432,10 @@ static void define_window_vc_app() {
     def(VC, "loadView", +[](id self, SEL) {
         auto* e = cx(self);
         if (e->nib_name && nib_load_view(self)) return;
+        // A guest -loadView that builds its view first and then calls super.loadView() must keep that view: the base
+        // implementation only exists to create one when there is none, and overwriting it here detached the whole
+        // display/keypad subtree (DisplayViewController's view became an empty default UIView).
+        if (e->view) return;
         const Screen& s = screen();
         id v = send(send_cls(C_UIView, "alloc"), "initWithFrame:", CGRect{{0, 0}, {s.w_pt, s.h_pt}});
         send<void>(self, "setView:", v);
@@ -2218,7 +3525,11 @@ static void define_window_vc_app() {
         if (!p.count("navItem")) p["navItem"] = alloc(class_named("UINavigationItem"));
         return p["navItem"];
     });
-    def(VC, "addChildViewController:", +[](id self, SEL, id c) { cx(self)->children.push_back(retain(c)); cx(c)->parent = self; });
+    def(VC, "addChildViewController:", +[](id self, SEL, id c) {
+        cx(self)->children.push_back(retain(c));
+        cx(c)->parent = self;
+        g_child_parent_vc = retain(self);   // see launch: a launch that aborts leaves this controller unrooted
+    });
     def(VC, "childViewControllers", +[](id self, SEL) -> id { return arr(cx(self)->children); });
     def(VC, "didMoveToParentViewController:", +[](id, SEL, id) {});
     def(VC, "willMoveToParentViewController:", +[](id, SEL, id) {});
@@ -2331,6 +3642,7 @@ static void define_window_vc_app() {
     def(A, "delegate", +[](id self, SEL) -> id { return ext_get<AppExt>(self)->delegate; });
     def(A, "setDelegate:", +[](id self, SEL, id d) { ext_get<AppExt>(self)->delegate = d; });
     def(A, "keyWindow", +[](id, SEL) -> id { return g_key_window; });
+    defc(A, "shouldMakeUIForDefaultPNG", +[](id, SEL) -> bool { return false; });
     def(A, "windows", +[](id, SEL) -> id { return arr(g_windows); });
     def(A, "nextResponder", +[](id, SEL) -> id { return nullptr; });
     def(A, "statusBarOrientation", +[](id self, SEL) -> long { return ext_get<AppExt>(self)->orientation; });
@@ -2553,8 +3865,15 @@ static void define_layers() {
     def(L, "presentationLayer", +[](id self, SEL) -> id { return self; });
     def(L, "modelLayer", +[](id self, SEL) -> id { return self; });
     def(L, "renderInContext:", +[](id, SEL, void*) {});
-    for (const char* s : {"setBorderWidth:", "setShadowOpacity:", "setShadowRadius:", "setRasterizationScale:"}) def(L, s, +[](id, SEL, double) {});
-    for (const char* s : {"setBorderColor:", "setShadowColor:", "setBackgroundColor:", "setShadowPath:", "setMask:", "setName:", "setContentsGravity:",
+    // Borders and backgrounds are painted by the compositor, so they have to be stored.
+    def(L, "setBorderWidth:", +[](id self, SEL, double w) { lx(self)->border = w; });
+    def(L, "borderWidth", +[](id self, SEL) -> double { return lx(self)->border; });
+    def(L, "setBorderColor:", +[](id self, SEL, id c) { auto* e = lx(self); id o = e->border_color; e->border_color = retain(c); release(o); });
+    def(L, "borderColor", +[](id self, SEL) -> id { return lx(self)->border_color; });
+    def(L, "setBackgroundColor:", +[](id self, SEL, id c) { auto* e = lx(self); id o = e->background; e->background = retain(c); release(o); });
+    def(L, "backgroundColor", +[](id self, SEL) -> id { return lx(self)->background; });
+    for (const char* s : {"setShadowOpacity:", "setShadowRadius:", "setRasterizationScale:"}) def(L, s, +[](id, SEL, double) {});
+    for (const char* s : {"setShadowColor:", "setShadowPath:", "setMask:", "setName:", "setContentsGravity:",
                           "setMinificationFilter:", "setMagnificationFilter:", "setActions:", "setStyle:"})
         def(L, s, +[](id, SEL, void*) {});
     def(L, "setShadowOffset:", +[](id, SEL, CGSize) {});
@@ -2572,8 +3891,18 @@ static void define_layers() {
     def(C_CAEAGLLayer, "setDrawableProperties:", +[](id self, SEL, id d) { auto* e = lx(self); id o = e->drawable_props; e->drawable_props = send(d, "copy"); release(o); });
     def(C_CAEAGLLayer, "setPresentsWithTransaction:", +[](id, SEL, bool) {});
     def_class("CAMetalLayer", "CALayer");
-    def_class("CAGradientLayer", "CALayer");
-    def_class("CAShapeLayer", "CALayer");
+    Class GR = def_class("CAGradientLayer", "CALayer");
+    def(GR, "setColors:", +[](id self, SEL, id c) { auto* e = lx(self); id o = e->colors; e->colors = retain(c); release(o); });
+    def(GR, "colors", +[](id self, SEL) -> id { return lx(self)->colors; });
+    def(GR, "setLocations:", +[](id self, SEL, id c) { auto* e = lx(self); id o = e->locations; e->locations = retain(c); release(o); });
+    def(GR, "setStartPoint:", +[](id self, SEL, CGPoint p) { lx(self)->grad_start = p; });
+    def(GR, "setEndPoint:", +[](id self, SEL, CGPoint p) { lx(self)->grad_end = p; });
+    Class SH = def_class("CAShapeLayer", "CALayer");
+    def(SH, "setPath:", +[](id self, SEL, id p) { auto* e = lx(self); id o = e->shape_path; e->shape_path = retain(p); release(o); });
+    def(SH, "path", +[](id self, SEL) -> id { return lx(self)->shape_path; });
+    def(SH, "setFillColor:", +[](id self, SEL, id c) { auto* e = lx(self); id o = e->fill_color; e->fill_color = retain(c); release(o); });
+    def(SH, "setStrokeColor:", +[](id self, SEL, id c) { auto* e = lx(self); id o = e->stroke_color; e->stroke_color = retain(c); release(o); });
+    def(SH, "setLineWidth:", +[](id self, SEL, double w) { lx(self)->line_w = w; });
     def_class("CATextLayer", "CALayer");
     def_class("CAScrollLayer", "CALayer");
     def_class("CAEmitterLayer", "CALayer");
@@ -2663,7 +3992,15 @@ static void define_colors_fonts() {
         }
         return color(r, g, b, a);
     });
-    defc(C, "colorWithCGColor:", +[](id, SEL, id c) -> id { return c; });
+    defc(C, "colorWithCGColor:", +[](id, SEL, id c) -> id {
+        double v[4] = {0, 0, 0, 1};
+        using get_components = const double* (*)(id);
+        if (void* sym = app::resolve_symbol("_CGColorGetComponents")) {
+            const double* got = reinterpret_cast<get_components>(sym)(c);
+            if (got) for (int i = 0; i < 4; ++i) v[i] = got[i];
+        }
+        return color(v[0], v[1], v[2], v[3]);
+    });
     defc(C, "colorWithPatternImage:", +[](id, SEL, id img) -> id { id c = color(0.5, 0.5, 0.5, 1); ext_get<ColorExt>(c)->pattern = retain(img); return c; });
 #define NAMED_COLOR(name, r, g, b, a) defc(C, name, +[](id, SEL) -> id { return color(r, g, b, a); });
     NAMED_COLOR("blackColor", 0, 0, 0, 1)
@@ -2688,7 +4025,11 @@ static void define_colors_fonts() {
         auto* e = ext_get<ColorExt>(self); e->r = r; e->g = g; e->b = b; e->a = a; return self;
     });
     def(C, "initWithWhite:alpha:", +[](id self, SEL, double w, double a) -> id { auto* e = ext_get<ColorExt>(self); e->r = e->g = e->b = w; e->a = a; return self; });
-    def(C, "CGColor", +[](id self, SEL) -> id { return self; });
+    def(C, "CGColor", +[](id self, SEL) -> id {
+        double c[4] = {0, 0, 0, 1};
+        color_components(self, c);
+        return cg_color(c[0], c[1], c[2], c[3]);
+    });
     def(C, "colorWithAlphaComponent:", +[](id self, SEL, double a) -> id { auto* e = ext_get<ColorExt>(self); return color(e->r, e->g, e->b, a); });
     def(C, "getRed:green:blue:alpha:", +[](id self, SEL, double* r, double* g, double* b, double* a) -> bool {
         auto* e = ext_get<ColorExt>(self); if (r) *r = e->r; if (g) *g = e->g; if (b) *b = e->b; if (a) *a = e->a; return true;
@@ -2726,6 +4067,35 @@ static void define_colors_fonts() {
     def(F, "leading", +[](id, SEL) -> double { return 0; });
     def(F, "fontWithSize:", +[](id self, SEL, double s) -> id { auto* e = ext_get<FontExt>(self); return font(e->name, s, e->bold); });
     def(F, "copyWithZone:", +[](id self, SEL, void*) -> id { return retain(self); });
+    // UIFontDescriptor: the guest's keypad asks every label font for its descriptor (`-[UIFont fontDescriptor]`
+    // answered nil before, and the layout loop abandoned the remaining keys right after the second label was built),
+    // then rebuilds a scaled font from it. Both directions keep the name and weight, so the rebuilt font still has a
+    // point size the label can draw with.
+    C_UIFontDescriptor = def_class("UIFontDescriptor", "NSObject");
+    Class FD = C_UIFontDescriptor;
+    static auto descriptor_of = [](id src, double size_override) -> id {
+        FontExt* e = ext_as<FontExt>(src);
+        id d = alloc(C_UIFontDescriptor);
+        auto* de = ext_get<FontExt>(d);
+        de->name = e ? e->name : std::string("Helvetica");
+        de->size = size_override > 0 ? size_override : (e ? e->size : 12.0);
+        de->bold = e ? e->bold : false;
+        return autorelease(d);
+    };
+    def(F, "fontDescriptor", +[](id self, SEL) -> id { return descriptor_of(self, 0); });
+    defc(F, "fontWithDescriptor:size:", +[](id, SEL, id d, double s) -> id {
+        FontExt* e = ext_as<FontExt>(d);
+        if (!e) return font("Helvetica", s > 0 ? s : 12.0, false);
+        return font(e->name, s > 0 ? s : e->size, e->bold);
+    });
+    def(FD, "fontDescriptorWithSize:", +[](id self, SEL, double s) -> id { return descriptor_of(self, s); });
+    def(FD, "fontDescriptorWithSymbolicTraits:", +[](id self, SEL, uint32_t) -> id { return retain(self); });
+    def(FD, "pointSize", +[](id self, SEL) -> double { return ext_as<FontExt>(self) ? ext_as<FontExt>(self)->size : 12.0; });
+    def(FD, "fontAttributes", +[](id, SEL) -> id {
+        // Only the presence of the dictionary matters to this app; the name/size travel in the descriptor object.
+        return send_cls(class_named("NSMutableDictionary"), "dictionary");
+    });
+    def(FD, "copyWithZone:", +[](id self, SEL, void*) -> id { return retain(self); });
 
     // NSString (UIStringDrawing): sizes are estimates; drawing is not rendered
     Class S = class_named("NSString");
@@ -2753,7 +4123,148 @@ static void define_colors_fonts() {
     def(S, "drawInRect:withAttributes:", +[](id, SEL, CGRect, id) {});
 }
 
+namespace {
+// LOADER_UI_SELFTEST=<ppm>: build a small UIView tree with the ordinary runtime calls and compose it. Nothing here is
+// any app's UI — it exists so the compositor itself (frames, text, images, clipping, layer borders, CAShapeLayer,
+// CAGradientLayer, drawRect:) can be verified on a device where the target app does not reach its first screen yet.
+void ui_selftest(const char* path) {
+    // A guest app is running (run_emu.sh always sets LOADER_GAME_DIR): the point of the run is the app's own first
+    // screen, so arm the dump and skip this demo tree entirely. Otherwise the dump below fires before the app exists
+    // and the capture is host-drawn (the UIWindow 0x50010188 / SelftestDrawView tree), which cannot count as the
+    // app rendering anything.
+    if (std::getenv("LOADER_GAME_DIR")) {
+        g_ui_dump_path = path;
+        log("ui selftest: armed %s for the app's own window (demo tree skipped)", path);
+        return;
+    }
+    const Screen& s = screen();
+    const double W = std::min(480.0, s.w_pt), H = std::min(320.0, s.h_pt);
+    id win = send(send_cls(class_named("UIWindow"), "alloc"), "initWithFrame:", CGRect{{0, 0}, {W, H}});
+    if (!win) {
+        log("ui selftest: no UIWindow class");
+        return;
+    }
+    vx(win)->background = retain(color(0.93, 0.94, 0.97, 1));
+    send<void>(win, "makeKeyAndVisible");
+
+    auto view_at = [](CGRect f) -> id { return send(send_cls(class_named("UIView"), "alloc"), "initWithFrame:", f); };
+    auto label_at = +[](CGRect f, id txt, double size, id col, long align) -> id {
+        id l = send(send_cls(class_named("UILabel"), "alloc"), "initWithFrame:", f);
+        set_prop(l, "text", txt);
+        set_prop(l, "font", font("Helvetica", size, false));
+        set_prop(l, "textColor", col);
+        vx(l)->text_align = align;
+        return l;
+    };
+
+    // 1. rounded, bordered, clipping card with two labels and an overflowing child
+    id card = view_at(CGRect{{16, 14}, {W - 32, 108}});
+    send<void>(card, "setBackgroundColor:", color(1, 1, 1, 1));
+    send<void>(card, "setClipsToBounds:", true);
+    {
+        id lay = send(card, "layer");
+        send<void>(lay, "setCornerRadius:", 12.0);
+        send<void>(lay, "setBorderWidth:", 2.0);
+        send<void>(lay, "setBorderColor:", cg_color(0.22, 0.27, 0.36, 1));
+    }
+    send<void>(card, "addSubview:", label_at(CGRect{{14, 8}, {240, 26}}, str("UILabel 0123"), 19, color(0.08, 0.09, 0.12, 1), 0));
+    send<void>(card, "addSubview:", label_at(CGRect{{14, 40}, {W - 60, 22}}, str("centered text"), 15, color(0.16, 0.45, 0.9, 1), 1));
+    id spill = view_at(CGRect{{W - 60, 70}, {90, 70}});   // sticks out of the card: must be clipped away
+    send<void>(spill, "setBackgroundColor:", color(0.95, 0.3, 0.3, 1));
+    send<void>(card, "addSubview:", spill);
+    send<void>(win, "addSubview:", card);
+
+    // 2. a UIButton with a title, and an image view whose image came out of a CoreGraphics context
+    id btn = send(send_cls(class_named("UIButton"), "alloc"), "initWithFrame:", CGRect{{16, 134}, {120, 44}});
+    send<void>(btn, "setBackgroundColor:", color(0.12, 0.42, 0.86, 1));
+    send<void>(send(btn, "layer"), "setCornerRadius:", 8.0);
+    send<void>(btn, "setTitle:forState:", str("7"), 0);
+    set_prop(btn, "titleColor", color(1, 1, 1, 1));
+    set_prop(send(btn, "titleLabel"), "font", font("Helvetica", 24, true));
+    send<void>(win, "addSubview:", btn);
+
+    id ictx = cg_bitmap_context(48, 48, 1.0);
+    {
+        double bgc[4] = {0.2, 0.8, 0.9, 1};
+        id p = cg_path_new();
+        path_rect(p, CGRect{{0, 0}, {48, 48}});
+        cg_fill_path_obj(ictx, p, false, bgc, 1);
+        double fgc[4] = {1, 0.9, 0.2, 1};
+        id e = cg_path_new();
+        path_ellipse(e, CGRect{{10, 10}, {28, 28}});
+        cg_fill_path_obj(ictx, e, false, fgc, 1);
+    }
+    id img = send_cls(class_named("UIImage"), "imageWithCGImage:", cg_context_image(ictx));
+    id iv = send(send_cls(class_named("UIImageView"), "alloc"), "initWithFrame:", CGRect{{152, 134}, {100, 44}});
+    send<void>(iv, "setBackgroundColor:", color(0.85, 0.87, 0.9, 1));
+    set_prop(iv, "image", img);
+    vx(iv)->content_mode = 1;   // scaleAspectFit: the square image must letterbox inside the wide view
+    send<void>(win, "addSubview:", iv);
+
+    // 3. a view that paints itself in drawRect:
+    static Class C_draw = def_class("SelftestDrawView", "UIView");
+    if (C_draw) {
+        def(C_draw, "drawRect:", +[](id, SEL, CGRect r) {
+            id ctx = uigraphics_current();
+            if (!ctx) return;
+            double blue[4] = {0.15, 0.6, 0.95, 1};
+            id bar = cg_path_new();
+            path_rect(bar, CGRect{{8, 8}, {r.size.width - 16, 26}});
+            cg_fill_path_obj(ctx, bar, false, blue, 1);
+            double orange[4] = {0.95, 0.4, 0.2, 1};
+            id dot = cg_path_new();
+            path_ellipse(dot, CGRect{{12, 44}, {44, 44}});
+            cg_fill_path_obj(ctx, dot, false, orange, 1);
+            double dark[4] = {0.1, 0.1, 0.16, 1};
+            id zig = cg_path_new();
+            path_move(zig, {72, 40});
+            path_line(zig, {r.size.width - 24, 40});
+            path_line(zig, {r.size.width - 24, 80});
+            cg_stroke_path_obj(ctx, zig, dark, 3, 1);
+        });
+        id dv = send(send_cls(C_draw, "alloc"), "initWithFrame:", CGRect{{16, 186}, {W - 32, 88}});
+        send<void>(dv, "setBackgroundColor:", color(1, 1, 1, 1));
+        send<void>(win, "addSubview:", dv);
+    }
+
+    // 4. CAShapeLayer and CAGradientLayer as a view's backing layer
+    static Class C_shape = def_class("SelftestShapeView", "UIView");
+    defc(C_shape, "layerClass", +[](id, SEL) -> id { return reinterpret_cast<id>(class_named("CAShapeLayer")); });
+    id sv = send(send_cls(C_shape, "alloc"), "initWithFrame:", CGRect{{16, 262}, {48, 48}});
+    {
+        id sl = send(sv, "layer");
+        id sp = cg_path_new();
+        path_ellipse(sp, CGRect{{4, 4}, {40, 40}});
+        send<void>(sl, "setPath:", sp);
+        send<void>(sl, "setFillColor:", cg_color(0.85, 0.75, 1, 0.6));
+        send<void>(sl, "setStrokeColor:", cg_color(0.45, 0.2, 0.8, 1));
+        send<void>(sl, "setLineWidth:", 5.0);
+    }
+    send<void>(win, "addSubview:", sv);
+
+    static Class C_grad = def_class("SelftestGradientView", "UIView");
+    defc(C_grad, "layerClass", +[](id, SEL) -> id { return reinterpret_cast<id>(class_named("CAGradientLayer")); });
+    id gv = send(send_cls(C_grad, "alloc"), "initWithFrame:", CGRect{{76, 262}, {W - 92, 48}});
+    {
+        id gl = send(gv, "layer");
+        std::vector<id> cs = {cg_color(0.1, 0.25, 0.85, 1), cg_color(0.95, 0.9, 0.25, 1)};
+        send<void>(gl, "setColors:", arr(cs));
+        send<void>(gl, "setStartPoint:", CGPoint{0, 0.5});
+        send<void>(gl, "setEndPoint:", CGPoint{1, 0.5});
+    }
+    send<void>(win, "addSubview:", gv);
+
+    log("ui selftest: window %gx%g with %zu subviews", W, H, vx(win)->subviews.size());
+    g_ui_dump_path = path;
+    ui_present();
+}
+}  // namespace
+
 void init_uikit() {
+    // Close the selftest capture gate before the first run-loop pass: the frame hook presents at the top of every pass,
+    // and that very first present is what preempts the app's own view construction (runs 134-141 sized the keypad zero
+    // times, against once in run 130 where no present ran before the guest's layout).
+    if (std::getenv("LOADER_UI_SELFTEST")) g_capture_gate = false;
     define_view_class();
     define_controls();
     define_window_vc_app();
@@ -2761,6 +4272,7 @@ void init_uikit() {
     define_touch_event();
     define_layers();
     define_colors_fonts();
+    init_scenekit();   // app_scenekit.cpp: SCNView/SceneKit stand-ins, before any guest class import binds
     Class SB = def_class("UIStoryboard", "NSObject");
     struct SbExt : Ext { std::string name; };
     defc(SB, "storyboardWithName:bundle:", +[](id, SEL, id n, id) -> id { id s = alloc(class_named("UIStoryboard")); ext_get<SbExt>(s)->name = utf8(n); return autorelease(s); });
@@ -2809,6 +4321,7 @@ void init_uikit() {
     def(PB, "dataForPasteboardType:", +[](id, SEL, id) -> id { return nullptr; });
     def(PB, "setData:forPasteboardType:", +[](id, SEL, id, id) {});
     def(PB, "items", +[](id, SEL) -> id { return arr({}); });
+    if (const char* st = getenv("LOADER_UI_SELFTEST")) ui_selftest(st);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -3076,9 +4589,48 @@ const StrAnswer kStrings[] = {
 
 // Returns true when the call was answered. `regs` is the guest's register file (x0..x7), `x8` holds the sret pointer for
 // a struct too big to come back in registers.
+static bool app_string_guts_bytes(uint64_t w0, uint64_t w1, std::string& out);   // reads a guest String either encoding
+
 bool swift_value_answer(const char* sym, uint64_t* regs, uint64_t* ret0, uint64_t* ret1) {
     using namespace app_swift_values;
     if (!sym) return false;
+    // `Foundation.URL` is one word wrapping a CFURL. `URL(string:)` returns `URL?` (nil when the string is not a URL)
+    // and `absoluteString` returns the text back; both answer a legal value here, because RevenueCat builds its
+    // configuration URL from a suite-name string and then logs it. Answering the generic zero stub instead left the
+    // caller's `URL` buffer untouched, and the async `main` continued into its formatting path on garbage.
+    if (has(sym, "3URLV6stringACSgSSh_tcfC")) {
+        std::string text;
+        app_string_guts_bytes(regs[0], regs[1], text);
+        static id url_obj = 0;
+        url_obj = str_new(text);   // one call in practice; the previous wrapper is left to the fake allocator
+        *ret0 = reinterpret_cast<uint64_t>(url_obj);
+        *ret1 = 0;
+        return true;
+    }
+    if (has(sym, "3URLV14absoluteStringSSvg")) {
+        std::string text;
+        if (regs[0]) text = utf8(reinterpret_cast<id>(regs[0]));
+        uint64_t w[2];
+        app_dict::make_string_ref(w, text);
+        *ret0 = w[0];
+        *ret1 = w[1];
+        return true;
+    }
+    // `Locale.region` answers `Region?`, another one-word wrapper: the same object the `current` answer uses.
+    if (has(sym, "6LocaleV6regionAC6RegionVSgvg") || has(sym, "6LocaleV6RegionV10identifierSSvg")) {
+        if (ends_with(sym, "10identifierSSvg")) {
+            uint64_t w[2];
+            app_dict::make_string_ref(w, "US");
+            *ret0 = w[0];
+            *ret1 = w[1];
+            return true;
+        }
+        static id region_obj = 0;
+        if (!region_obj) region_obj = str_new("US");
+        *ret0 = reinterpret_cast<uint64_t>(region_obj);
+        *ret1 = 0;
+        return true;
+    }
     for (const auto& a : kStrings) {
         if (!has(sym, a.frag)) continue;
         if (!a.value) return false;
@@ -3289,6 +4841,10 @@ uint64_t type_meta(const char* sym) { return type_meta_impl(sym); }
 
 }  // namespace app_dictstorage
 
+// Validated Key/Value metadata for the loader's synthesized records (see app_swift_struct_metadata).
+extern "C" void* app_bridge_key_metadata() { return reinterpret_cast<void*>(app_dictstorage::string_meta()); }
+extern "C" void* app_bridge_value_metadata() { return reinterpret_cast<void*>(app_dictstorage::any_meta()); }
+
 // The storage class's own metadata accessor: the generic arguments arrive as the two metadata arguments, so the block
 // carries the real Key/Value metadata the caller asked for whenever it is usable.
 struct MetaPair {
@@ -3322,6 +4878,9 @@ extern "C" void* app_dict_resize_entry(void* original, void* capacity, void* mov
     if (auto* p = reinterpret_cast<void*>(app_dict_resize_generic(original, cap))) return p;
     // Nothing sensible could be derived from the original storage: hand the call to the runtime after all.
     const uint64_t fixed = app_dictstorage::sanitize_class_meta(reinterpret_cast<uint64_t>(key_meta));
+    if (getenv("LOADER_TRACE_DICT"))
+        log("resize: original %p capacity %ld key_meta %p -> %#llx val_meta %p; forwarding to the runtime", original, cap,
+            key_meta, static_cast<unsigned long long>(fixed), val_meta);
     return app_dict_resize_forward(original, capacity, moving, reinterpret_cast<void*>(fixed), val_meta);
 }
 
@@ -3389,8 +4948,9 @@ extern "C" void* app_dict_resize_generic(void* original, long capacity) {
     g_dict_vals = reinterpret_cast<uint64_t>(vals);
     g_dict_count = n;
     g_dict_capacity = buckets / 4 * 3;
-    log("bridge: resized dictionary to %zu buckets x %llu/%llu bytes (%zu entries)", buckets,
-        static_cast<unsigned long long>(key_size), static_cast<unsigned long long>(val_size), n);
+    log("bridge: resized dictionary to %zu buckets x %llu/%llu bytes (%zu entries) obj %p isa %#llx", buckets,
+        static_cast<unsigned long long>(key_size), static_cast<unsigned long long>(val_size), n,
+        static_cast<void*>(obj), static_cast<unsigned long long>(isa));
     return obj;
 }
 
@@ -3506,6 +5066,117 @@ static bool mapped(uintptr_t a, size_t len) {
 }  // namespace app_strmap
 
 static bool app_mapping_ok(uintptr_t a, size_t n) { return app_strmap::mapped(a, n); }
+
+// ---- String.append(_:) -------------------------------------------------------------------------------------------
+// `String.append(_:)` is the one String mutator the launch path imports, and it cannot be forwarded to the side-loaded
+// runtime: Android's build of the stdlib keeps Swift's small/large discriminator in byte 6 (`#if os(Android) &&
+// arch(arm64)`, because Android 11+ reserves the top byte for memory tagging), while this Darwin-built guest and its
+// literals use byte 7. Handing a Darwin string to the Android code makes it read 8 bytes of text as a count and abort
+// with "failed to allocate N bytes of memory". The two encodings are decoded here (the same readers the rest of the
+// bridge uses) and the result is written back in the guest's own encoding, so both sides agree on the bytes.
+static bool app_string_guts_bytes(uint64_t w0, uint64_t w1, std::string& out);
+
+namespace app_dict {
+void make_string_ref(uint64_t out[2], const std::string& s);
+}
+
+// ---- swift_arrayDestroy -------------------------------------------------------------------------------------------
+// The element metadata an array destroy is handed can be one of the loader's synthesized records, whose value-witness
+// slot is not a table (the `/Ma/` fallback answers unknown metadata accessors with one shared 8-byte struct metadata,
+// and a resize or a copy can leave a raw 8 there). The stdlib dereferences that slot immediately, so validate it and
+// skip the destroy when it is unusable: leaking the elements is better than aborting the process.
+extern "C" uint64_t g_array_destroy_impl = 0;
+
+extern "C" void app_array_destroy(void* array, long count, void* metadata) {
+    uint64_t vwt = 0, kind = 0, field = 0;
+    const uintptr_t m = reinterpret_cast<uintptr_t>(metadata);
+    if (m > 0x10000 && app_mapping_ok(m - 8, 0x10)) {
+        vwt = *reinterpret_cast<uint64_t*>(m - 8);
+        kind = *reinterpret_cast<uint64_t*>(m);
+        field = *reinterpret_cast<uint64_t*>(m + 8);
+    }
+    // A struct/tuple metadata (kind 0x200..0x204) carries a pointer at +8 that swift_arrayDestroy dereferences; on the
+    // loader's synthesized records that word is a size, not an address.
+    const bool struct_kind = kind >= 0x200 && kind <= 0x204;
+    const bool known_kind = kind == 0x1F || struct_kind || (kind >= 0x300 && kind <= 0x304);
+    const bool bad = !known_kind || vwt < 0x10000 || !app_mapping_ok(static_cast<uintptr_t>(vwt), 0x60) ||
+                     (struct_kind && field && field < 0x10000);
+    if (getenv("LOADER_TRACE_ARRAY")) {
+        static int said = 0;
+        if (said++ < 20)
+            log("swift_arrayDestroy: %p count %ld, element metadata %p (kind %#llx, +8 %#llx, vwt %#llx)%s",
+                array, count, metadata, static_cast<unsigned long long>(kind), static_cast<unsigned long long>(field),
+                static_cast<unsigned long long>(vwt), bad ? " skipped" : "");
+    }
+    if (bad) return;
+    reinterpret_cast<void (*)(void*, long, void*)>(g_array_destroy_impl)(array, count, metadata);
+}
+
+extern "C" void app_string_append_do(uint64_t* self, uint64_t w0, uint64_t w1) {
+    std::string other;
+    app_string_guts_bytes(w0, w1, other);
+    if (other.empty()) return;                       // appending nothing changes nothing
+    std::string acc;
+    app_string_guts_bytes(self[0], self[1], acc);
+    acc += other;
+    app_dict::make_string_ref(self, acc);            // Darwin immortal form, the layout the guest's own literals use
+    if (getenv("LOADER_TRACE_APPEND")) log("string append -> \"%s\"", acc.c_str());
+}
+
+// ---- String.joined(separator:) -----------------------------------------------------------------------------------
+// `[String].joined(separator:)` is the other stdlib entry the launch path reaches (RevenueCat builds each log line as
+// an array of strings). It runs the same discriminators, so it is answered here: the array is a single storage pointer
+// (`Array` is one word) whose element count sits at +0x10 and whose String elements start at +0x20, stride 16.
+struct AppStringPair {
+    uint64_t lo, hi;
+};
+
+extern "C" AppStringPair app_string_joined(uint64_t sep_lo, uint64_t sep_hi, void*, void*, uint64_t* self_ptr) {
+    std::string sep, out;
+    app_string_guts_bytes(sep_lo, sep_hi, sep);
+    const uint64_t storage = self_ptr ? *self_ptr : 0;
+    uint64_t count = 0;
+    bool ok = storage > 0x10000 && app_mapping_ok(storage + 0x10, 0x20);
+    if (ok) {
+        count = *reinterpret_cast<uint64_t*>(storage + 0x10);
+        ok = count < (1u << 20) && app_mapping_ok(storage + 0x20, static_cast<size_t>(count) * 16 + 16);
+    }
+    for (uint64_t i = 0; ok && i < count; ++i) {
+        const uint64_t* e = reinterpret_cast<const uint64_t*>(storage + 0x20 + i * 16);
+        std::string s;
+        app_string_guts_bytes(e[0], e[1], s);
+        if (i) out += sep;
+        out += s;
+    }
+    AppStringPair r{};
+    app_dict::make_string_ref(reinterpret_cast<uint64_t*>(&r), out);
+    if (getenv("LOADER_TRACE_APPEND")) log("string joined: %llu elements -> \"%s\"", static_cast<unsigned long long>(count), out.c_str());
+    return r;
+}
+
+// swiftcall: the destination String's address is in x20, the appended String's two words are in x0/x1.
+// swiftcall: separator in x0/x1, self (the Array) via x20; the other two argument registers are passed through.
+extern "C" __attribute__((naked)) void app_string_joined_thunk() {
+    __asm__ volatile(
+        "stp x29, x30, [sp, #-16]!\n\t"
+        "mov x29, sp\n\t"
+        "mov x4, x20\n\t"
+        "bl app_string_joined\n\t"
+        "ldp x29, x30, [sp], #16\n\t"
+        "ret\n\t");
+}
+
+extern "C" __attribute__((naked)) void app_string_append() {
+    __asm__ volatile(
+        "stp x29, x30, [sp, #-16]!\n\t"
+        "mov x29, sp\n\t"
+        "mov x2, x1\n\t"
+        "mov x1, x0\n\t"
+        "mov x0, x20\n\t"
+        "bl app_string_append_do\n\t"
+        "ldp x29, x30, [sp], #16\n\t"
+        "ret\n\t");
+}
 
 static bool app_string_guts_bytes(uint64_t w0, uint64_t w1, std::string& out) {
     out.clear();
@@ -3644,6 +5315,10 @@ void register_uikit_symbols(std::unordered_map<std::string, void*>& m) {
         reinterpret_cast<void*>(&app_string_compare_smol);
     m["_$ss18_DictionaryStorageC6resize8original8capacity4moveAByxq_Gs05__RawaB0C_SiSbtFZ"] =
         reinterpret_cast<void*>(&app_dict_storage_resize);
+    m["_$sSS6appendyySSF"] = reinterpret_cast<void*>(&app_string_append);
+    m["_$sSKsSS7ElementRtzrlE6joined9separatorS2S_tF"] = reinterpret_cast<void*>(&app_string_joined_thunk);
+    m["_swift_arrayDestroy"] = reinterpret_cast<void*>(&app_array_destroy);
+    g_array_destroy_impl = reinterpret_cast<uint64_t>(app::swift_runtime_symbol("swift_arrayDestroy"));
     g_dict_real_resize = reinterpret_cast<uint64_t>(
         app::swift_runtime_symbol("$ss18_DictionaryStorageC6resize8original8capacity4moveAByxq_Gs05__RawaB0C_SiSbtFZ"));
     log("bridge: resize passthrough = %#llx", static_cast<unsigned long long>(g_dict_real_resize));

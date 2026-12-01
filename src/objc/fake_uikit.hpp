@@ -443,6 +443,23 @@ inline bool container_message(CallFrame& frame, FakeObjcObj* o, const std::strin
         if (sel == "objectForKey:" || sel == "objectForKeyedSubscript:" || sel == "valueForKey:") {
             long i = find_key(o, frame.x[2]);
             frame.ret_x0 = i < 0 ? 0 : o->values[i];
+            // LOADER_DICT_LOG=1: a lookup that finds nothing, or a string value that is empty, is how a missing
+            // parameter reaches the guest as an empty fragment ("failed to parse value ... json had" and then NaN).
+            static const bool dict_log = getenv("LOADER_DICT_LOG") != nullptr;
+            if (dict_log) {
+                std::string key;
+                objc_string_value(frame.x[2], key);
+                std::string val;
+                const bool has = i >= 0;
+                const bool str = has && objc_string_value(o->values[i], val);
+                const bool missing = !has || (str && val.empty());
+                if (missing) {
+                    static std::atomic<int> said{0};
+                    if (said.fetch_add(1) < 300)
+                        std::fprintf(stderr, "[DICT] %s size=%zu key=\"%s\" -> %s\n", c.c_str(), o->items.size(), key.c_str(),
+                                     has ? (str ? "empty string" : "present non-string") : "missing");
+                }
+            }
             return true;
         }
         if (sel == "setObject:forKey:" || sel == "setObject:forKeyedSubscript:" || sel == "setValue:forKey:") {
@@ -809,6 +826,21 @@ inline bool misc_message(CallFrame& frame, FakeObjcObj* st, const std::string& s
         if (sel == "prepare") return true;
     }
     if (c == "UITouch") {
+        // Unity's input reads the phase of every touch it is handed: unanswered, a touch looks stuck in Began, the
+        // touched control keeps its pressed look and the tap never completes.
+        // LOADER_TOUCH_LOG=1 also lists what the engine reads off a touch, so a tap that never completes can be traced
+        // to the property the engine did not get.
+        if (getenv("LOADER_TOUCH_LOG")) {
+            static std::atomic<int> asked{0};
+            if (asked++ < 60)
+                fprintf(stderr, "[TOUCHQ] sel=%s phase=%llu\n", sel.c_str(), static_cast<unsigned long long>(getp(st, "phase")));
+        }
+        if (sel == "phase") { frame.ret_x0 = getp(st, "phase"); return true; }
+        if (sel == "tapCount") { const uint64_t n = getp(st, "tapCount"); frame.ret_x0 = n ? n : 1; return true; }
+        if (sel == "view") { frame.ret_x0 = getp(st, "view"); return true; }
+        if (sel == "window") { frame.ret_x0 = getp(st, "window"); return true; }
+        if (sel == "type") { frame.ret_x0 = 0; return true; }   // UITouchTypeDirect
+        if (sel == "gestureRecognizers") { frame.ret_x0 = 0; return true; }
         if (sel == "locationInView:" || sel == "preciseLocationInView:") { objc_ret_rect(getd(st, "x", 0), getd(st, "y", 0), 0, 0); return true; }
         if (sel == "previousLocationInView:" || sel == "precisePreviousLocationInView:") {
             objc_ret_rect(getd(st, "px", 0), getd(st, "py", 0), 0, 0);
@@ -1637,6 +1669,20 @@ static void send_touch(uint64_t touch, int phase, double x, double y) {
     uint64_t root = ks ? getp(ks, "rootViewController") : 0;
     uint64_t view = root ? send(root, "view") : 0;
     FakeObjcObj* ts = fake_lookup(touch);
+    // LOADER_TOUCH_LOG=1: every delivered phase with the view it went to and whether the guest implements that phase,
+    // so a title that ignores taps can be told apart from a touch that never reached the engine.
+    static const bool tlog = getenv("LOADER_TOUCH_LOG") != nullptr;
+    if (tlog) {
+        static std::atomic<int> said{0};
+        if (said++ < 40)
+            fprintf(stderr, "[TOUCH] phase %d at %.1f,%.1f keywin=%#llx root=%#llx view=%#llx class=%s began=%d moved=%d ended=%d\n", phase, x, y,
+                    static_cast<unsigned long long>(g_key_window), static_cast<unsigned long long>(root),
+                    static_cast<unsigned long long>(view), view ? audit_chain(view).c_str() : "(none)",
+                    view ? static_cast<int>(guest_implements(view, "touchesBegan:withEvent:")) : 0,
+                    view ? static_cast<int>(guest_implements(view, "touchesMoved:withEvent:")) : 0,
+                    view ? static_cast<int>(guest_implements(view, "touchesEnded:withEvent:")) : 0);
+        fflush(stderr);
+    }
     if (!view || !ts) return;
     if (phase == 0) { setd(ts, "px", x); setd(ts, "py", y); }
     else { setd(ts, "px", getd(ts, "x", x)); setd(ts, "py", getd(ts, "y", y)); }
@@ -1657,6 +1703,11 @@ static void send_touch(uint64_t touch, int phase, double x, double y) {
     static const char* const sels[] = {"touchesBegan:withEvent:", "touchesMoved:withEvent:", "touchesMoved:withEvent:",
                                        "touchesEnded:withEvent:", "touchesCancelled:withEvent:"};
     send(view, sels[phase >= 0 && phase <= 4 ? phase : 4], set, ev);
+    // UIKit reports a touch that did not move on the next dispatch as Stationary, not as Began again: a touch left in
+    // Began is a press the engine never sees held, so hold-to-act controls never engage.
+    if (phase == 0 || phase == 1) {
+        if (FakeObjcObj* again = fake_lookup(touch)) again->props["phase"] = 2;
+    }
 }
 
 static void deliver_scripted_touches(std::vector<ScriptedTap>& taps, int f) {
@@ -1691,8 +1742,23 @@ static void deliver_host_touches() {
         std::lock_guard<std::mutex> l(g_host_touch_mu);
         batch.swap(g_host_touches);
     }
+    // A tap is a few tens of milliseconds, and a title that renders one frame every half second receives its down and
+    // its up inside the same tick: the guest processes input once per frame, so it never sees a finger down and every
+    // press is swallowed (buttons highlight, nothing activates). Hold such a release back by one tick.
+    static std::vector<HostTouch> held;
+    if (!held.empty()) {
+        std::vector<HostTouch> again;
+        again.swap(held);
+        batch.insert(batch.begin(), again.begin(), again.end());
+    }
     static std::unordered_map<int, uint64_t> live;   // pointer id -> UITouch
+    std::vector<int> begun;                          // pointers whose down was already sent in this batch
     for (const HostTouch& t : batch) {
+        if (t.phase >= 3 && std::find(begun.begin(), begun.end(), t.id) != begun.end()) {
+            if (held.size() < 8) held.push_back(t);
+            continue;
+        }
+        if (t.phase == 0) begun.push_back(t.id);
         uint64_t& touch = live[t.id];
         if (t.phase == 0 || !touch) touch = fake_make(8, "UITouch");
         send_touch(touch, t.phase, t.x * fakeui::kScreenW, t.y * screen::g_height);
@@ -1752,9 +1818,11 @@ static void fakeui_run_application(int frames) {
         }
         deliver_scripted_touches(taps, f);
         deliver_host_touches();
+        fake_set_loop_thread();
         uint64_t pool = fake_pool_push();
         fakeui_run_loop_once();
         fake_pool_pop(pool);
+        fake_drain_metal_pool();
         // LOADER_MANAGED_QUERY=<frame>: ask the guest's managed side what its world contains (scene names, root
         // counts, object/renderer/camera counts) from between ticks, on the thread already attached to the domain.
         // A scene whose VideoPlayer can never prepare (no video backend on the host) would block the player forever.
@@ -1766,8 +1834,12 @@ static void fakeui_run_application(int frames) {
         static const char* const no_video_skip = getenv("LOADER_NO_VIDEO_SKIP");
         static const bool video_skip_enabled = !(no_video_skip && no_video_skip[0] && no_video_skip[0] != '0');
         static const int video_skip_frame = getenv("LOADER_VIDEO_SKIP_FRAME") ? atoi(getenv("LOADER_VIDEO_SKIP_FRAME")) : 150;
+        // Budget for these moves: the splash scenes need two, and a cutscene the player's own event cannot finish needs
+        // one more. A fixed 3 ran out before the intro, so keep it configurable; scene jumps are the last resort now that
+        // VideoPlayer.loopPointReached is delivered instead.
+        static const int video_skip_max = getenv("LOADER_VIDEO_SKIP_MAX") ? atoi(getenv("LOADER_VIDEO_SKIP_MAX")) : 12;
         static int video_skips = 0;
-        if (video_skip_enabled && video_skips < 3 && f + 1 >= video_skip_frame && (f % 30) == 0) {
+        if (video_skip_enabled && video_skips < video_skip_max && f + 1 >= video_skip_frame && (f % 30) == 0) {
             const char* game_dir = getenv("LOADER_GAME_DIR");
             if (game_dir && g_loaded_image_base) {
                 static std::vector<std::string> build_scenes = unity_scene_list(game_dir);
@@ -1777,8 +1849,12 @@ static void fakeui_run_application(int frames) {
                     // Prefer the player's own video-completed callback: the rest of startup then runs exactly as it would
                     // on a device that could decode the clip. Only fall back to the next build scene when no such
                     // callback exists.
-                    if (il2cpp_video_complete_callback(reinterpret_cast<uint64_t>(g_loaded_image_base), binary.c_str())) {
-                        ++video_skips;
+                    bool delivered = false;
+                    if (il2cpp_video_complete_callback(reinterpret_cast<uint64_t>(g_loaded_image_base), binary.c_str(),
+                                                       &delivered)) {
+                        // Only a clip that actually ended spends budget: the poll keeps seeing the same unprepared
+                        // video afterward, and counting those would exhaust the budget without moving the game.
+                        if (delivered) ++video_skips;
                     } else if (il2cpp_skip_stuck_video(reinterpret_cast<uint64_t>(g_loaded_image_base), binary.c_str(),
                                                        game_dir, build_scenes)) {
                         ++video_skips;
@@ -1787,22 +1863,96 @@ static void fakeui_run_application(int frames) {
             }
         }
 
-        // LOADER_MANAGED_CALL="<frame>:<Type>::<Method>" invokes one parameterless method on a live instance.
-        static const char* managed_call = getenv("LOADER_MANAGED_CALL");
-        static bool managed_call_done = false;
-        if (managed_call && !managed_call_done) {
-            const char* colon = strchr(managed_call, ':');
-            const int call_frame = colon ? atoi(std::string(managed_call, colon).c_str()) : 0;
-            if (colon && f + 1 >= call_frame) {
-                managed_call_done = true;
-                const std::string spec = colon + 1;
-                const size_t sep = spec.find("::");
+        // LOADER_MANAGED_CALL="<frame>:<Type>::<Method>[;<frame>:<Type>::<Method>...]" invokes one parameterless method
+        // on a live instance of that type at each listed frame, so a single run can drive a whole menu flow.
+        struct ManagedCall {
+            int frame;
+            std::string spec;
+            bool done = false;
+        };
+        static std::vector<ManagedCall> managed_calls = [] {
+            std::vector<ManagedCall> out;
+            const char* s = getenv("LOADER_MANAGED_CALL");
+            while (s && *s) {
+                const char* semi = strchr(s, ';');
+                const std::string item = semi ? std::string(s, semi) : std::string(s);
+                const size_t colon = item.find(':');
+                if (colon != std::string::npos)
+                    out.push_back({atoi(item.substr(0, colon).c_str()), item.substr(colon + 1), false});
+                s = semi ? semi + 1 : nullptr;
+            }
+            return out;
+        }();
+        for (ManagedCall& mc : managed_calls) {
+            if (mc.done || f + 1 < mc.frame) continue;
+            mc.done = true;
+            const size_t sep = mc.spec.find("::");
+            if (sep == std::string::npos || !g_loaded_image_base) continue;
+            const std::string binary = guest_unity_binary(getenv("LOADER_GAME_DIR"));
+            il2cpp_invoke_first(reinterpret_cast<uint64_t>(g_loaded_image_base), binary.c_str(),
+                                mc.spec.substr(0, sep).c_str(), mc.spec.substr(sep + 2).c_str());
+        }
+
+        // Offline compatibility: the save-file provider that boot installs is FileHelperProvider_iCloud and it can never
+        // finish a CloudKit sync on the host, which leaves the game on its "not synched" retry loop with no save. Turn
+        // that provider's remote storage off once it exists; right after LOADER_MANAGED_CALL has driven the boot step is
+        // the first frame it can be there. LOADER_NO_CLOUD_OFF=1 keeps the provider as the game built it.
+        static const bool cloud_off_enabled = getenv("LOADER_NO_CLOUD_OFF") == nullptr;
+        // Not from the very first tick: the managed domain is not ready then and reaching into it aborts the process.
+        // Wait for the player to report a scene, which means the engine is up, then poll every 30 frames.
+        static const int cloud_off_frame = getenv("LOADER_CLOUD_OFF_FRAME") ? atoi(getenv("LOADER_CLOUD_OFF_FRAME")) : 300;
+        // Re-applied on a timer rather than once: the provider's own sync check moves its state back, and every file
+        // operation refuses to run while the state is not "synchronized".
+        if (cloud_off_enabled && f + 1 >= cloud_off_frame && (f % 30) == 0 && g_loaded_image_base) {
+            const char* game_dir = getenv("LOADER_GAME_DIR");
+            Il2CppApi cloud_api = il2cpp_api(reinterpret_cast<uint64_t>(g_loaded_image_base));
+            const std::string cloud_scene = cloud_api.ok ? il2cpp_active_scene(cloud_api) : std::string();
+            if (game_dir && !cloud_scene.empty()) {
+                const std::string binary = guest_unity_binary(game_dir);
+                il2cpp_disable_cloud_storage(reinterpret_cast<uint64_t>(g_loaded_image_base), binary.c_str());
+            }
+        }
+
+        // Debug hook: dump what the game's FileHelper says about candidate save paths at one frame.
+        if (const char* probe_frame = getenv("LOADER_SAVE_PROBE")) {
+            static bool probed = false;
+            if (!probed && f >= atol(probe_frame) && g_loaded_image_base) {
                 const char* game_dir = getenv("LOADER_GAME_DIR");
-                const std::string binary =
-                    guest_unity_binary(game_dir);
-                if (sep != std::string::npos && g_loaded_image_base)
-                    il2cpp_invoke_first(reinterpret_cast<uint64_t>(g_loaded_image_base), binary.c_str(),
-                                        spec.substr(0, sep).c_str(), spec.substr(sep + 2).c_str());
+                const std::string binary = game_dir ? guest_unity_binary(game_dir) : std::string();
+                il2cpp_save_probe(reinterpret_cast<uint64_t>(g_loaded_image_base), binary.c_str());
+                probed = true;
+            }
+        }
+
+        // Boot recovery, off by default. It was what got past the boot scene while the save provider still reported
+        // "not synchronized": every file operation failed, the game could not tell whether a save existed, and it held
+        // the boot card forever. With the provider switched to local storage (see below) the game boots by itself
+        // ("has at least 1 save, loading and heading to menus"), and calling the step again on top of that flow starts a
+        // second boot that dies. LOADER_BOOT_STEP=1 re-enables it for a build that really does hang in "boot".
+        static const bool boot_step_enabled = getenv("LOADER_NO_BOOT_STEP") == nullptr;
+        static const long boot_step_frames =
+            getenv("LOADER_BOOT_STEP_FRAMES") ? atol(getenv("LOADER_BOOT_STEP_FRAMES")) : 900;
+        static std::string boot_step_scene;
+        static long boot_step_since = -1;
+        static bool boot_step_done = false;
+        if (boot_step_enabled && !boot_step_done && g_loaded_image_base && (f % 30) == 0) {
+            Il2CppApi boot_api = il2cpp_api(reinterpret_cast<uint64_t>(g_loaded_image_base));
+            const std::string here = boot_api.ok ? il2cpp_active_scene(boot_api) : std::string();
+            if (here != boot_step_scene) {
+                boot_step_scene = here;
+                boot_step_since = f;
+            } else if (here == "boot" && boot_step_since >= 0 && f - boot_step_since > boot_step_frames) {
+                const char* game_dir = getenv("LOADER_GAME_DIR");
+                if (game_dir) {
+                    const std::string binary = guest_unity_binary(game_dir);
+                    // Only when the game really is stuck: with a save on disk it installs a provider, decides whether a
+                    // save exists and leaves this scene by itself, and a step-two call on top of that starts a second boot
+                    // that dies. No provider means the boot card is waiting for one that will never come.
+                    if (il2cpp_save_provider_missing(reinterpret_cast<uint64_t>(g_loaded_image_base), binary.c_str()) &&
+                        il2cpp_invoke_first(reinterpret_cast<uint64_t>(g_loaded_image_base), binary.c_str(), "Bootup",
+                                            "_bootupStepTwo"))
+                        boot_step_done = true;
+                }
             }
         }
 
@@ -1811,7 +1961,7 @@ static void fakeui_run_application(int frames) {
         static const bool stall_advance_enabled = getenv("LOADER_STALL_ADVANCE") == nullptr ||
                                                   atoi(getenv("LOADER_STALL_ADVANCE")) != 0;
         static const long stall_frames = static_cast<long>(60) *
-                                         (getenv("LOADER_STALL_SECONDS") ? atol(getenv("LOADER_STALL_SECONDS")) : 15);
+                                         (getenv("LOADER_STALL_SECONDS") ? atol(getenv("LOADER_STALL_SECONDS")) : 25);
         static std::string stall_scene;
         static long stall_since = -1;
         static int stall_moves = 0;
@@ -1867,6 +2017,16 @@ static void fakeui_run_application(int frames) {
                 if (g_loaded_image_base)
                     il2cpp_static_report(reinterpret_cast<uint64_t>(g_loaded_image_base), binary.c_str(), colon + 1);
             }
+        }
+
+        // LOADER_MEM_LOG=1: RSS and Unity's GC heap every 120 frames, to attribute a growing process.
+        static const bool mem_log = getenv("LOADER_MEM_LOG") != nullptr;
+        if (mem_log && g_loaded_image_base && f > 0 && (f % 120) == 0) {
+            il2cpp_mem_report(reinterpret_cast<uint64_t>(g_loaded_image_base));
+            std::fprintf(stderr, "[MEM] live fake objc objects=%zu\n", fake_object_count());
+            std::fflush(stderr);
+            fake_dump_make_counts();
+            fake_dump_live_counts();
         }
 
         // LOADER_MANAGED_INSPECT="<frame>:<Namespace.Type>" dumps the fields of one live managed object.

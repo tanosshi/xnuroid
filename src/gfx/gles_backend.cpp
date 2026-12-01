@@ -33,6 +33,27 @@ std::string g_extensions;
 thread_local EGLContext t_context = EGL_NO_CONTEXT;
 thread_local EGLSurface t_surface = EGL_NO_SURFACE;
 
+// Some EGL implementations (the emulator's included) only expose ES 3.0/3.1 for a config that eglChooseConfig
+// accepted as EGL_OPENGL_ES3_BIT_KHR, and then eglCreateContext(ES 3.2) fails with EGL_BAD_CONFIG (0x3005). Try the
+// versions in descending order and keep the first context the driver hands out.
+EGLContext create_ctx_locked(EGLConfig cfg, EGLContext share) {
+    static const EGLint v32[] = {EGL_CONTEXT_MAJOR_VERSION, 3, EGL_CONTEXT_MINOR_VERSION, 2, EGL_NONE};
+    static const EGLint v31[] = {EGL_CONTEXT_MAJOR_VERSION, 3, EGL_CONTEXT_MINOR_VERSION, 1, EGL_NONE};
+    static const EGLint v30[] = {EGL_CONTEXT_MAJOR_VERSION, 3, EGL_CONTEXT_MINOR_VERSION, 0, EGL_NONE};
+    static const EGLint vany[] = {EGL_NONE};
+    const struct { const EGLint* attrs; const char* name; } tries[] = {
+        {v32, "3.2"}, {v31, "3.1"}, {v30, "3.0"}, {vany, "default"}};
+    for (const auto& t : tries) {
+        EGLContext c = eglCreateContext(g_display, cfg, share, t.attrs);
+        if (c != EGL_NO_CONTEXT) {
+            if (t.attrs != v32) fprintf(stderr, "[GLES] ES 3.2 unavailable (0x%x), created an ES %s context\n", eglGetError(), t.name);
+            return c;
+        }
+    }
+    fprintf(stderr, "[GLES] eglCreateContext failed for every ES3 version: 0x%x\n", eglGetError());
+    return EGL_NO_CONTEXT;
+}
+
 bool init_display_locked() {
     if (g_root != EGL_NO_CONTEXT) return true;
     if (g_failed) return false;
@@ -51,12 +72,8 @@ bool init_display_locked() {
         fprintf(stderr, "[GLES] no ES3 pbuffer config\n");
         return false;
     }
-    const EGLint ctx_attrs[] = {EGL_CONTEXT_MAJOR_VERSION, 3, EGL_CONTEXT_MINOR_VERSION, 2, EGL_NONE};
-    g_root = eglCreateContext(g_display, g_config, EGL_NO_CONTEXT, ctx_attrs);
-    if (g_root == EGL_NO_CONTEXT) {
-        fprintf(stderr, "[GLES] eglCreateContext (ES 3.2) failed: 0x%x\n", eglGetError());
-        return false;
-    }
+    g_root = create_ctx_locked(g_config, EGL_NO_CONTEXT);
+    if (g_root == EGL_NO_CONTEXT) return false;
     g_failed = false;
     return true;
 }
@@ -69,8 +86,7 @@ bool ensure_context() {
     {
         std::lock_guard<std::mutex> l(g_mu);
         if (!init_display_locked()) return false;
-        const EGLint ctx_attrs[] = {EGL_CONTEXT_MAJOR_VERSION, 3, EGL_CONTEXT_MINOR_VERSION, 2, EGL_NONE};
-        ctx = eglCreateContext(g_display, g_config, g_root, ctx_attrs);
+        ctx = create_ctx_locked(g_config, g_root);
     }
     if (ctx == EGL_NO_CONTEXT) {
         fprintf(stderr, "[GLES] shared context creation failed: 0x%x\n", eglGetError());
@@ -105,6 +121,18 @@ const std::vector<uint8_t>& window_columns() { return g_window_columns; }
 
 bool present_texture(unsigned tex, int w, int h) {
     ANativeWindow* win = host_window ? host_window() : nullptr;
+    // LOADER_PRESENT_LOG=1: the first presents of each thread, so a window that stays black can be told apart from a
+    // present that never ran, a surface that came back 0x0, or a present that went to the wrong surface.
+    static const bool present_log = getenv("LOADER_PRESENT_LOG") != nullptr;
+    if (present_log) {
+        static std::atomic<int> said{0};
+        int k = said.fetch_add(1);
+        if (k < 12) {
+            fprintf(stderr, "[GLES] present #%d tex=%u %dx%d win=%p bound_win=%p ctx=%p surf=%p win_surf=%p\n", k, tex, w, h,
+                    static_cast<void*>(win), static_cast<void*>(t_window), static_cast<void*>(t_context),
+                    reinterpret_cast<void*>(t_surface), reinterpret_cast<void*>(t_window_surface));
+        }
+    }
     if (win != t_window) {   // window created, replaced or gone: rebind this thread's surface
         eglMakeCurrent(g_display, t_surface, t_surface, t_context);
         if (t_window_surface != EGL_NO_SURFACE) eglDestroySurface(g_display, t_window_surface);
@@ -121,10 +149,16 @@ bool present_texture(unsigned tex, int w, int h) {
             }
         }
     }
-    if (t_window_surface == EGL_NO_SURFACE) return false;
+    if (t_window_surface == EGL_NO_SURFACE) {
+        static bool said = false;
+        if (!said) { said = true; fprintf(stderr, "[GLES] no window surface (err 0x%x)\n", eglGetError()); }
+        return false;
+    }
     EGLint ww = 0, wh = 0;
     eglQuerySurface(g_display, t_window_surface, EGL_WIDTH, &ww);
     eglQuerySurface(g_display, t_window_surface, EGL_HEIGHT, &wh);
+    static int said_size = -1;
+    if (said_size != ww * 10000 + wh) { said_size = ww * 10000 + wh; fprintf(stderr, "[GLES] presenting %dx%d texture to %dx%d surface\n", w, h, ww, wh); }
     if (!t_present_fbo) glGenFramebuffers(1, &t_present_fbo);
     GLint prev_read = 0, prev_draw = 0;
     glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prev_read);

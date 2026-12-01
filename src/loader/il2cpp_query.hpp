@@ -12,11 +12,14 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <map>
 #include <string>
+#include <sys/stat.h>
 #include <utility>
+#include <cerrno>
 #include <vector>
 
 #include "guest_symtab.hpp"
@@ -47,6 +50,8 @@ struct Il2CppApi {
     void* (*method_get_param)(void*, uint32_t);
     int (*type_get_type)(void*);
     void* (*thread_attach)(void*);
+    void* (*object_new)(void*);
+    void (*field_static_set_value)(void*, void*);
     bool ok = false;
 };
 
@@ -82,6 +87,8 @@ static Il2CppApi il2cpp_api(uint64_t image_base) {
     il2cpp_resolve(api.method_get_param, image_base, "il2cpp_method_get_param");
     il2cpp_resolve(api.type_get_type, image_base, "il2cpp_type_get_type");
     il2cpp_resolve(api.thread_attach, image_base, "il2cpp_thread_attach");
+    il2cpp_resolve(api.object_new, image_base, "il2cpp_object_new");
+    il2cpp_resolve(api.field_static_set_value, image_base, "il2cpp_field_static_set_value");
     api.ok = api.domain_get && api.domain_get_assemblies && api.assembly_get_image && api.class_from_name &&
              api.class_get_method_from_name && api.runtime_invoke && api.class_get_type && api.type_get_object &&
              api.array_length;
@@ -100,6 +107,321 @@ static void* il2cpp_class(Il2CppApi& api, const char* ns, const char* name) {
         if (void* klass = api.class_from_name(image, ns, name)) return klass;
     }
     return nullptr;
+}
+
+// True while the game has no save-file provider installed, which is the state boot hangs in on a first run: the boot
+// card cannot decide whether a save exists until a provider answers, and the provider is installed by a later boot step.
+static bool il2cpp_save_provider_missing(uint64_t image_base, const char* binary_path) {
+    if (!guest_symtab_load(binary_path)) return false;
+    Il2CppApi api = il2cpp_api(image_base);
+    if (!api.ok) return false;
+    void* helper = il2cpp_class(api, "", "FileHelper");
+    void* get_provider = helper ? api.class_get_method_from_name(helper, "get_provider", 0) : nullptr;
+    if (!get_provider) return false;
+    void* domain = api.domain_get();
+    if (api.thread_attach && domain) api.thread_attach(domain);
+    void* exc = nullptr;
+    return api.runtime_invoke(get_provider, nullptr, nullptr, &exc) == nullptr || exc != nullptr;
+}
+
+// JellyCar installs FileHelperProvider_iCloud as its save-file provider during boot. The provider's synchronization
+// goes through Apple's CloudKit C library, which does not exist off an Apple device, so get_IsSynchronized stays false
+// and AlwaysAround::_maybeSyncCloudProvider retries "not synched! will try again in N" forever: no save is created and
+// Menu_SaveSelect cannot start a slot. The provider has its own local-only switch (set_AllowRemoteStorage, the property
+// AddLocalOnlyFolder belongs to); turning it off makes the provider behave like an offline device. Returns 1 when the
+// provider was found (switch applied or already a local provider) and 0 while boot has not installed it yet.
+static bool il2cpp_static_string0(Il2CppApi& api, void* klass, const char* method, std::string& out);
+
+// Text of a managed System.String (header, then length at +0x10 and UTF-16 data at +0x14); non-ASCII becomes '?'.
+static std::string il2cpp_managed_string(const void* text) {
+    std::string out;
+    if (!text) return out;
+    const int32_t len = *reinterpret_cast<const int32_t*>(reinterpret_cast<const char*>(text) + 16);
+    if (len <= 0 || len > 4096) return out;
+    const char16_t* chars = reinterpret_cast<const char16_t*>(reinterpret_cast<const char*>(text) + 20);
+    for (int32_t i = 0; i < len; ++i) out += chars[i] < 0x80 ? static_cast<char>(chars[i]) : '?';
+    return out;
+}
+
+static int il2cpp_disable_cloud_storage(uint64_t image_base, const char* binary_path) {
+    static int state = -1;  // -1 unknown, 0 local provider, 1 switch turned off
+    if (!guest_symtab_load(binary_path)) return 0;
+    Il2CppApi api = il2cpp_api(image_base);
+    if (!api.ok) return 0;
+    void* exc = nullptr;
+    void* helper = il2cpp_class(api, "", "FileHelper");
+    void* get_provider = helper ? api.class_get_method_from_name(helper, "get_provider", 0) : nullptr;
+    if (!get_provider) return 0;
+    void* domain = api.domain_get();
+    if (api.thread_attach && domain) api.thread_attach(domain);
+    void* provider = api.runtime_invoke(get_provider, nullptr, nullptr, &exc);
+    if (!provider || exc) return 0;
+    void* klass = api.object_get_class ? api.object_get_class(provider) : nullptr;
+    const char* name = (klass && api.class_get_name) ? api.class_get_name(klass) : "?";
+    if (!klass || std::strcmp(name, "FileHelperProvider_iCloud") != 0) {
+        if (state != 0) std::fprintf(stderr, "[MANAGED] save provider is %s; no cloud switch needed\n", name);
+        state = 0;
+        return 1;
+    }
+    void* setter = api.class_get_method_from_name(klass, "set_AllowRemoteStorage", 1);
+    if (!setter) {
+        std::fprintf(stderr, "[MANAGED] %s has no set_AllowRemoteStorage\n", name);
+        return 0;
+    }
+    // Called on a timer, so the switch is set once and the state write below simply repeats: the provider's own sync
+    // check can move the state back and every file operation refuses to run while it is not "synchronized".
+    static bool switched = false;
+    uint8_t off = 0;
+    void* args[1] = {&off};
+    exc = nullptr;
+    if (!switched) {
+        api.runtime_invoke(setter, provider, args, &exc);
+        switched = true;
+    }
+    // The provider tracks its synchronization as an enum in one int field: get_IsSynchronized is `field == 3`,
+    // get_SynchFailed `field == 2`, get_IsSynchingNow `field == 1`. Nothing on this host can ever advance it (the
+    // CloudKit library that would is absent), and _checkSynch only starts a coroutine that waits for it again, so with
+    // remote storage already off record the provider as synchronized and let the game use its local files.
+    if (getenv("LOADER_NO_FAKE_SYNC") == nullptr) {
+        bool written = false;
+        for (void* owner = klass; owner && !written; owner = api.class_get_parent ? api.class_get_parent(owner) : nullptr) {
+            void* iter = nullptr;
+            while (void* field = api.class_get_fields ? api.class_get_fields(owner, &iter) : nullptr) {
+                const char* field_name = api.field_get_name ? api.field_get_name(field) : nullptr;
+                if (!field_name || !std::strstr(field_name, "ynch")) continue;
+                void* field_type = api.field_get_type ? api.field_get_type(field) : nullptr;
+                if (field_type && api.type_get_type(field_type) != 0x08) continue;  // IL2CPP_TYPE_I4
+                const size_t field_off = api.field_get_offset ? api.field_get_offset(field) : 0;
+                if (field_off == 0) continue;
+                *reinterpret_cast<int32_t*>(reinterpret_cast<char*>(provider) + field_off) = 3;
+                std::fprintf(stderr, "[MANAGED] %s.%s (+0x%zx) = 3 (synchronized)\n", name, field_name, field_off);
+                written = true;
+                break;
+            }
+        }
+        if (!written) {
+            // No named field matched (the state may be declared elsewhere): get_IsSynchronized of this build compares
+            // the int at +0x28 with 3, so use that offset.
+            *reinterpret_cast<int32_t*>(reinterpret_cast<char*>(provider) + 0x28) = 3;
+            std::fprintf(stderr, "[MANAGED] %s sync state (+0x28) = 3 (synchronized, offset from getter)\n", name);
+        }
+    }
+    void* get_sync = api.class_get_method_from_name(klass, "get_IsSynchronized", 0);
+    exc = nullptr;
+    void* sync = get_sync ? api.runtime_invoke(get_sync, provider, nullptr, &exc) : nullptr;
+    // a bool return is boxed: Il2CppObject header (klass, monitor) then the value byte
+    const int value = (sync && !exc) ? static_cast<int>(*reinterpret_cast<uint8_t*>(reinterpret_cast<char*>(sync) + 16)) : -1;
+    if (state != 1)
+        std::fprintf(stderr, "[MANAGED] %s AllowRemoteStorage=false -> IsSynchronized=%d exc=%p\n", name, value, exc);
+    if (state != 1) std::fflush(stderr);
+    state = 1;
+    // Replace it with the game's own filesystem provider. The iCloud provider answers every load with
+    // FileResult.NoHandler until CloudKit hands it a file index, so a save that is sitting in Documents is invisible,
+    // every slot shows "No save data!", and choosing one starts nothing. FileHelperProvider_Filesystem reads the same
+    // Documents folder directly, through the file APIs the host does implement. LOADER_NO_LOCAL_PROVIDER=1 keeps the
+    // iCloud provider (with the state set above).
+    static bool swapped = false;
+    if (!swapped && getenv("LOADER_NO_LOCAL_PROVIDER") == nullptr) {
+        void* fs_class = il2cpp_class(api, "", "FileHelperProvider_Filesystem");
+        void* set_provider = api.class_get_method_from_name(helper, "set_provider", 1);
+        // Best case, and the only one that needs no knowledge of this game at all: the provider the game installed keeps
+        // the filesystem provider it already set up (base path resolved, folders created) in one of its own fields —
+        // FileHelperProvider_iCloud._localProvider here. Any object field that answers get_basePath with an existing
+        // path is that provider, so install it instead of building a lookalike.
+        void* reused = nullptr;
+        std::string reused_base;
+        if (set_provider && api.class_get_fields && api.field_get_offset && api.object_get_class && api.type_get_type) {
+            for (void* owner = klass; owner && !reused;
+                 owner = api.class_get_parent ? api.class_get_parent(owner) : nullptr) {
+                void* iter = nullptr;
+                while (void* field = api.class_get_fields(owner, &iter)) {
+                    void* field_type = api.field_get_type ? api.field_get_type(field) : nullptr;
+                    if (!field_type || api.type_get_type(field_type) != 0x12) continue;  // IL2CPP_TYPE_CLASS
+                    // Offset 0 marks a static field: its value does not live at that offset in the instance, and reading
+                    // it would hand back the object header (a class pointer) instead of an object.
+                    const size_t off = api.field_get_offset(field);
+                    if (off == 0) continue;
+                    void* candidate = *reinterpret_cast<void**>(reinterpret_cast<char*>(provider) + off);
+                    if (!candidate || candidate == provider) continue;
+                    void* candidate_class = api.object_get_class(candidate);
+                    void* base_getter = candidate_class
+                                            ? api.class_get_method_from_name(candidate_class, "get_basePath", 0)
+                                            : nullptr;
+                    if (!base_getter) continue;
+                    void* exc_probe = nullptr;
+                    const std::string text =
+                        il2cpp_managed_string(api.runtime_invoke(base_getter, candidate, nullptr, &exc_probe));
+                    if (text.empty()) continue;
+                    reused = candidate;
+                    reused_base = text;
+                    std::fprintf(stderr, "[MANAGED] %s.%s is the game's own local provider (%s, basePath=\"%s\")\n",
+                                 api.class_get_name ? api.class_get_name(owner) : "?",
+                                 api.field_get_name ? api.field_get_name(field) : "?",
+                                 api.class_get_name ? api.class_get_name(candidate_class) : "?", text.c_str());
+                    break;
+                }
+            }
+        }
+        if (reused) {
+            void* set_args[1] = {reused};
+            void* exc_set = nullptr;
+            api.runtime_invoke(set_provider, nullptr, set_args, &exc_set);
+            bool installed = exc_set == nullptr;
+            if (!installed) {
+                // Fallback: FileHelper.set_provider is only a static field store plus a write barrier, so store it
+                // ourselves when the setter refuses.
+                void* provider_field = nullptr;
+                if (api.class_get_fields && api.field_get_name) {
+                    for (void* owner = helper; owner && !provider_field;
+                         owner = api.class_get_parent ? api.class_get_parent(owner) : nullptr) {
+                        void* iter = nullptr;
+                        while (void* field = api.class_get_fields(owner, &iter)) {
+                            const char* field_name = api.field_get_name(field);
+                            if (!field_name) continue;
+                            const std::string field_text = field_name;
+                            if (field_text.find("provider") == std::string::npos) continue;
+                            if (api.field_get_type && api.type_get_type &&
+                                api.type_get_type(api.field_get_type(field)) != 0x12)
+                                continue;
+                            provider_field = field;
+                            break;
+                        }
+                    }
+                }
+                if (provider_field && api.field_static_set_value) {
+                    api.field_static_set_value(provider_field, &reused);
+                    installed = true;
+                }
+                std::fprintf(stderr, "[MANAGED] set_provider exc=%p; static field %p\n", exc_set, provider_field);
+            }
+            std::fprintf(stderr, "[MANAGED] save provider -> reused local provider %p basePath=\"%s\" installed=%d\n",
+                         reused, reused_base.c_str(), installed ? 1 : 0);
+            // The provider was built before the game had decided where its own folders go, so the folders it only ever
+            // reads (level/import/screenshot folders beside the saves) may still be missing: a read of one throws and
+            // the caller aborts. Run the provider's own folder setup, the same method the constructed branch calls.
+            if (installed) {
+                void* reused_class = api.object_get_class ? api.object_get_class(reused) : nullptr;
+                void* ensure = reused_class ? api.class_get_method_from_name(reused_class, "_ensureFoldersExist", 0) : nullptr;
+                if (ensure) {
+                    void* exc_ensure = nullptr;
+                    api.runtime_invoke(ensure, reused, nullptr, &exc_ensure);
+                    std::fprintf(stderr, "[MANAGED] %s::_ensureFoldersExist() exc=%p\n",
+                                 api.class_get_name ? api.class_get_name(reused_class) : "?", exc_ensure);
+                }
+            }
+            std::fflush(stderr);
+            swapped = installed;
+        } else if (fs_class && set_provider && api.object_new) {
+            void* local = api.object_new(fs_class);
+            void* ctor = api.class_get_method_from_name(fs_class, ".ctor", 0);
+            void* init = api.class_get_method_from_name(fs_class, "Initialize", 0);
+            void* ensure = api.class_get_method_from_name(fs_class, "_ensureFoldersExist", 0);
+            void* exc_ctor = nullptr, *exc_init = nullptr, *exc_set = nullptr, *exc_ensure = nullptr;
+            if (local && ctor) api.runtime_invoke(ctor, local, nullptr, &exc_ctor);
+            if (local) {
+                // Install it first and only then let it initialise: the provider works out its base path from the helper
+                // it is registered with, so an Initialize() that runs before set_provider leaves basePath null and every
+                // LoadFile dies in Path.Combine(basePath, name) — which is what kept Menu_SaveSelect on "Loading data"
+                // forever with an ArgumentNullException (path1) behind it. _ensureFoldersExist is the provider's own
+                // folder setup; skipping it leaves directories the game only ever reads missing, and the read throws.
+                void* set_args[1] = {local};
+                api.runtime_invoke(set_provider, nullptr, set_args, &exc_set);
+                if (init) api.runtime_invoke(init, local, nullptr, &exc_init);
+                if (ensure) api.runtime_invoke(ensure, local, nullptr, &exc_ensure);
+                void* get_base = api.class_get_method_from_name(fs_class, "get_basePath", 0);
+                void* exc_base = nullptr;
+                void* base = get_base ? api.runtime_invoke(get_base, local, nullptr, &exc_base) : nullptr;
+                std::string base_text = il2cpp_managed_string(base);
+                // The property is a plain backing field; its offset lets both fallbacks below store a value.
+                size_t dest = 0;
+                if (api.class_get_fields && api.field_get_name && api.field_get_offset) {
+                    for (void* owner = fs_class; owner && !dest; owner = api.class_get_parent ? api.class_get_parent(owner) : nullptr) {
+                        void* iter = nullptr;
+                        while (void* field = api.class_get_fields(owner, &iter)) {
+                            const char* field_name = api.field_get_name(field);
+                            void* field_type = api.field_get_type ? api.field_get_type(field) : nullptr;
+                            if (!field_name || !std::strstr(field_name, "asePath")) continue;
+                            if (!field_type || api.type_get_type(field_type) != 0x0E) continue;
+                            dest = api.field_get_offset(field);
+                            break;
+                        }
+                    }
+                }
+                // Generic fallback for the base path: the provider the game installed itself already resolved one, so
+                // copy whichever of its string fields names an existing directory. No path or folder name is assumed.
+                if (base_text.empty() && dest) {
+                    {
+                        for (void* owner = klass; owner && base_text.empty();
+                             owner = api.class_get_parent ? api.class_get_parent(owner) : nullptr) {
+                            void* iter = nullptr;
+                            while (void* field = api.class_get_fields(owner, &iter)) {
+                                void* field_type = api.field_get_type ? api.field_get_type(field) : nullptr;
+                                if (!field_type || api.type_get_type(field_type) != 0x0E) continue;
+                                void* value = *reinterpret_cast<void**>(reinterpret_cast<char*>(provider) +
+                                                                        api.field_get_offset(field));
+                                std::string text = il2cpp_managed_string(value);
+                                struct stat st;
+                                if (text.empty() || text[0] != '/' || ::stat(text.c_str(), &st) != 0 || !S_ISDIR(st.st_mode))
+                                    continue;
+                                *reinterpret_cast<void**>(reinterpret_cast<char*>(local) + dest) = value;
+                                base = value;
+                                base_text = text;
+                                break;
+                            }
+                        }
+                    }
+                }
+                // Last resort: the app's own data directory. Existing directories only, so the provider never ends up
+                // rooted at a path that does not exist.
+                if (base_text.empty() && dest && api.string_new) {
+                    void* app = il2cpp_class(api, "UnityEngine", "Application");
+                    std::string root;
+                    struct stat st;
+                    if (il2cpp_static_string0(api, app, "get_persistentDataPath", root) && !root.empty() &&
+                        ::stat(root.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+                        void* text = api.string_new(root.c_str());
+                        if (text) {
+                            *reinterpret_cast<void**>(reinterpret_cast<char*>(local) + dest) = text;
+                            base = text;
+                            base_text = root;
+                        }
+                    }
+                }
+                std::fprintf(stderr,
+                             "[MANAGED] save provider -> %s %p ctor_exc=%p init_exc=%p set_exc=%p ensure_exc=%p "
+                             "basePath=\"%s\" exc=%p\n",
+                             api.class_get_name ? api.class_get_name(fs_class) : "?", local, exc_ctor, exc_init,
+                             exc_set, exc_ensure, base_text.c_str(), exc_base);
+                if (getenv("LOADER_FIELD_DUMP")) {
+                    for (void* cls : {fs_class, klass}) {
+                        for (void* owner = cls; owner; owner = api.class_get_parent ? api.class_get_parent(owner) : nullptr) {
+                            const char* owner_name = api.class_get_name ? api.class_get_name(owner) : "?";
+                            void* instance = cls == klass ? provider : local;
+                            void* iter = nullptr;
+                            while (void* field = api.class_get_fields(owner, &iter)) {
+                                void* field_type = api.field_get_type ? api.field_get_type(field) : nullptr;
+                                const int type = field_type && api.type_get_type ? api.type_get_type(field_type) : -1;
+                                const size_t off = api.field_get_offset(field);
+                                const void* value = *reinterpret_cast<void**>(reinterpret_cast<char*>(instance) + off);
+                                if (type == 0x0E)
+                                    std::fprintf(stderr, "[MANAGED]   %s.%s string=\"%s\"\n", owner_name,
+                                                 api.field_get_name(field), il2cpp_managed_string(value).c_str());
+                                else
+                                    std::fprintf(stderr, "[MANAGED]   %s.%s type=%d off=0x%zx value=%p\n", owner_name,
+                                                 api.field_get_name(field), type, off, value);
+                            }
+                        }
+                    }
+                    std::fflush(stderr);
+                }
+                std::fflush(stderr);
+                swapped = true;
+            }
+        } else if (state == 1) {
+            std::fprintf(stderr, "[MANAGED] no filesystem save provider available\n");
+        }
+    }
+    return 1;
 }
 
 // Invokes a static method taking no arguments and returns its boxed int32 value.
@@ -298,6 +620,39 @@ static void il2cpp_trace_hits(uint64_t image_base, const char* binary_path, cons
     std::fflush(stderr);
 }
 
+// LOADER_SAVE_PROBE=<frame>: ask the game's own FileHelper whether some candidate save paths exist, so a "DoesNotExist"
+// log line can be traced to the path the game looks for rather than guessed at.
+static void il2cpp_save_probe(uint64_t image_base, const char* binary_path) {
+    if (!guest_symtab_load(binary_path)) return;
+    Il2CppApi api = il2cpp_api(image_base);
+    if (!api.ok) return;
+    void* helper = il2cpp_class(api, "", "FileHelper");
+    void* exists = helper ? api.class_get_method_from_name(helper, "FileExists", 1) : nullptr;
+    void* get_provider = helper ? api.class_get_method_from_name(helper, "get_provider", 0) : nullptr;
+    void* domain = api.domain_get();
+    if (api.thread_attach && domain) api.thread_attach(domain);
+    void* exc = nullptr;
+    void* provider = get_provider ? api.runtime_invoke(get_provider, nullptr, nullptr, &exc) : nullptr;
+    void* klass = provider && api.object_get_class ? api.object_get_class(provider) : nullptr;
+    void* get_base = klass ? api.class_get_method_from_name(klass, "get_basePath", 0) : nullptr;
+    exc = nullptr;
+    void* base = get_base ? api.runtime_invoke(get_base, provider, nullptr, &exc) : nullptr;
+    std::fprintf(stderr, "[PROBE] provider=%s basePath=\"%s\"\n",
+                 klass && api.class_get_name ? api.class_get_name(klass) : "?",
+                 il2cpp_managed_string(base).c_str());
+    const std::string abs_path = il2cpp_managed_string(base) + "/save1/save.dat";
+    for (const std::string& name : {std::string("GameData/save1/save.dat"), std::string("save1/save.dat"),
+                                    std::string("save.dat"), std::string("save1"), abs_path}) {
+        void* arg = api.string_new ? api.string_new(name.c_str()) : nullptr;
+        void* args[1] = {arg};
+        void* reason = nullptr;
+        void* ret = exists ? api.runtime_invoke(exists, nullptr, args, &reason) : nullptr;
+        const bool boxed = ret && !reason && *reinterpret_cast<uint8_t*>(reinterpret_cast<char*>(ret) + 16) != 0;
+        std::fprintf(stderr, "[PROBE] FileExists(\"%s\") = %d exc=%p\n", name.c_str(), boxed ? 1 : 0, reason);
+    }
+    std::fflush(stderr);
+}
+
 // Value of a parameterless static method returning a managed string, e.g. Application.get_persistentDataPath.
 static bool il2cpp_static_string0(Il2CppApi& api, void* klass, const char* method, std::string& out) {
     void* mi = klass && api.class_get_method_from_name ? api.class_get_method_from_name(klass, method, 0) : nullptr;
@@ -305,9 +660,7 @@ static bool il2cpp_static_string0(Il2CppApi& api, void* klass, const char* metho
     void* exc = nullptr;
     void* ret = api.runtime_invoke(mi, nullptr, nullptr, &exc);
     if (exc || !ret) return false;
-    const int32_t len = *reinterpret_cast<int32_t*>(reinterpret_cast<char*>(ret) + 16);
-    const char16_t* chars = reinterpret_cast<const char16_t*>(reinterpret_cast<char*>(ret) + 20);
-    for (int32_t i = 0; i < len && i < 512; ++i) out += chars[i] < 0x80 ? static_cast<char>(chars[i]) : '?';
+    out += il2cpp_managed_string(ret);
     return true;
 }
 
@@ -425,10 +778,91 @@ static bool il2cpp_invoke_first(uint64_t image_base, const char* binary_path, co
     return !exc;
 }
 
+// End a clip through the VideoPlayer's own completion event. JellyCar's splash scenes and its cutscenes (newgame,
+// vignette, ...) do not use a MonoBehaviour with an `OnVideoCompleted` method: they subscribe to VideoPlayer's
+// `loopPointReached` UnityEvent (the vignette's VideoPlayer and VignetteSequencer/VideoFlipbook components show this).
+// With no video backend the clip never prepares and that event never fires, so the sequencer waits forever; invoking the
+// event is the same signal the player would get from a finished clip and carries every cutscene forward.
+static bool il2cpp_video_completion_event(Il2CppApi& api, void* player, void* video_class) {
+    if (!player || !video_class || !api.class_get_fields) return false;
+    for (void* owner = video_class; owner; owner = api.class_get_parent ? api.class_get_parent(owner) : nullptr) {
+        void* iter = nullptr;
+        while (void* field = api.class_get_fields(owner, &iter)) {
+            const char* field_name = api.field_get_name ? api.field_get_name(field) : nullptr;
+            if (!field_name || std::strcmp(field_name, "loopPointReached") != 0) continue;
+            const size_t field_off = api.field_get_offset ? api.field_get_offset(field) : 0;
+            if (field_off == 0) continue;
+            void* event = *reinterpret_cast<void**>(reinterpret_cast<char*>(player) + field_off);
+            if (!event) {
+                std::fprintf(stderr, "[MANAGED] VideoPlayer.loopPointReached has no event object\n");
+                return false;
+            }
+            void* event_class = api.object_get_class(event);
+            void* invoke = event_class ? api.class_get_method_from_name(event_class, "Invoke", 0) : nullptr;
+            void* invoke1 = (!invoke && event_class) ? api.class_get_method_from_name(event_class, "Invoke", 1) : nullptr;
+            if (!invoke && !invoke1) {
+                std::fprintf(stderr, "[MANAGED] %s has no Invoke\n", il2cpp_object_class_name(api, event).c_str());
+                return false;
+            }
+            void* domain = api.domain_get();
+            if (api.thread_attach && domain) api.thread_attach(domain);
+            void* exc = nullptr;
+            void* args[1] = {player};
+            api.runtime_invoke(invoke ? invoke : invoke1, event, invoke ? nullptr : args, &exc);
+            std::fprintf(stderr, "[MANAGED] VideoPlayer.loopPointReached.%s() -> exc=%p\n",
+                         invoke ? "Invoke" : "Invoke(player)", exc);
+            std::fflush(stderr);
+            return !exc;
+        }
+    }
+    return false;
+}
+
+// LOADER_MEM_LOG=1: report where the process's memory is going. A host that outgrows its budget has to be attributed
+// before anything is changed, and the split between plain RSS and Unity's own GC heap does that: a managed heap that
+// keeps growing points at the guest's managed side, a flat GC heap with growing RSS points at native allocations.
+static void il2cpp_mem_report(uint64_t image_base) {
+    long size_pages = 0, rss_pages = 0;
+    if (FILE* f = std::fopen("/proc/self/statm", "r")) {
+        if (std::fscanf(f, "%ld %ld", &size_pages, &rss_pages) != 2) rss_pages = 0;
+        std::fclose(f);
+    }
+    Il2CppApi api = il2cpp_api(image_base);
+    void* domain = api.ok && api.domain_get ? api.domain_get() : nullptr;
+    if (api.thread_attach && domain) api.thread_attach(domain);
+    auto gc_heap = reinterpret_cast<size_t (*)()>(guest_sym_addr(image_base, "il2cpp_gc_get_heap_size"));
+    auto gc_used = reinterpret_cast<size_t (*)()>(guest_sym_addr(image_base, "il2cpp_gc_get_used_size"));
+    std::fprintf(stderr, "[MEM] rss=%ldkB vsz=%ldkB gc_heap=%ldkB gc_used=%ldkB\n", rss_pages * 4, size_pages * 4,
+                 gc_heap ? static_cast<long>(gc_heap() / 1024) : -1L,
+                 gc_used ? static_cast<long>(gc_used() / 1024) : -1L);
+    std::fflush(stderr);
+}
+
+// The clip a live VideoPlayer holds, or null. Used to tell one cutscene from the next: the host has no decoder, so the
+// player keeps reporting "unprepared" after its completion event and a poll would otherwise fire that event forever.
+static void* il2cpp_video_player_clip(Il2CppApi& api, void* player, void* video_class) {
+    if (!player || !video_class || !api.class_get_fields) return nullptr;
+    for (void* owner = video_class; owner; owner = api.class_get_parent ? api.class_get_parent(owner) : nullptr) {
+        void* iter = nullptr;
+        while (void* field = api.class_get_fields(owner, &iter)) {
+            const char* field_name = api.field_get_name ? api.field_get_name(field) : nullptr;
+            if (!field_name || std::strcmp(field_name, "clip") != 0) continue;
+            const size_t field_off = api.field_get_offset ? api.field_get_offset(field) : 0;
+            if (field_off == 0) continue;
+            return *reinterpret_cast<void**>(reinterpret_cast<char*>(player) + field_off);
+        }
+    }
+    return nullptr;
+}
+
 // Deliver the video-completed callback to whichever live component declares it. Splash scenes on iOS end their video
 // through such a callback; with no video backend the clip never ends, so the host reports completion instead and the
 // player's own startup flow continues unchanged.
-static bool il2cpp_video_complete_callback(uint64_t image_base, const char* binary_path) {
+//
+// `delivered` says whether this call really ended a clip, so the caller only spends a skip on real progress and never
+// mistakes "already delivered" for a fresh failure to deliver.
+static bool il2cpp_video_complete_callback(uint64_t image_base, const char* binary_path, bool* delivered) {
+    if (delivered) *delivered = false;
     if (!guest_symtab_load(binary_path)) return false;
     Il2CppApi api = il2cpp_api(image_base);
     if (!api.ok) return false;
@@ -449,6 +883,18 @@ static bool il2cpp_video_complete_callback(uint64_t image_base, const char* bina
         void* videos = video_type ? api.runtime_invoke(find, nullptr, (void*[]){video_type}, &exc_v) : nullptr;
         if (videos && !exc_v && api.array_length(videos) > 0) player = il2cpp_array_at(videos, 0);
     }
+    // One completion per (scene, clip). Re-entering the same completion while the game is in the middle of the
+    // transition it started runs its sequencing code a second time on half-initialised state (JellyCar throws a
+    // NullReferenceException from FlipbookTransition::OnComplete and stays on the transition's black frame).
+    static std::string delivered_scene;
+    static void* delivered_clip = nullptr;
+    static bool have_delivery = false;
+    const std::string scene_now = il2cpp_active_scene(api);
+    void* clip_now = il2cpp_video_player_clip(api, player, video_class);
+    if (have_delivery && scene_now == delivered_scene && clip_now == delivered_clip) return true;
+    have_delivery = true;
+    delivered_scene = scene_now;
+    delivered_clip = clip_now;
     const int count = api.array_length(components);
     for (int i = 0; i < count; ++i) {
         void* obj = il2cpp_array_at(components, i);
@@ -469,7 +915,13 @@ static bool il2cpp_video_complete_callback(uint64_t image_base, const char* bina
         std::fprintf(stderr, "[MANAGED] %s::OnVideoCompleted(player=%p) -> %p exc=%p\n",
                      il2cpp_object_class_name(api, obj).c_str(), player, ret, call_exc);
         std::fflush(stderr);
+        if (!call_exc && delivered) *delivered = true;
         return !call_exc;
+    }
+    // No component method to deliver: use the VideoPlayer's own loopPointReached event, which is what these scenes wait on.
+    if (il2cpp_video_completion_event(api, player, video_class)) {
+        if (delivered) *delivered = true;
+        return true;
     }
     std::fprintf(stderr, "[MANAGED] no live OnVideoCompleted component (%d behaviours)\n", count);
     std::fflush(stderr);
@@ -513,6 +965,9 @@ static bool il2cpp_skip_stuck_video(uint64_t image_base, const char* binary_path
     if (!api.ok) return false;
     if (il2cpp_video_state(api) != 1) return false;
     const std::string current = il2cpp_active_scene(api);
+    // A scene gets exactly one jump: the poll runs every few frames and the scene stays the same until it unloads.
+    static std::string last_skipped_scene;
+    if (!current.empty() && current == last_skipped_scene) return false;
     std::string next;
     for (size_t i = 0; i + 1 < scenes.size(); ++i)
         if (scenes[i] == current) {
@@ -533,6 +988,7 @@ static bool il2cpp_skip_stuck_video(uint64_t image_base, const char* binary_path
     void* mi = scene_manager ? il2cpp_find_load_scene(api, scene_manager, 0x0e) : nullptr;
     void* str = mi && api.string_new ? api.string_new(next.c_str()) : nullptr;
     if (!str) return false;
+    last_skipped_scene = current;
     int mode = 0;
     void* args[2] = {str, &mode};
     void* exc = nullptr;

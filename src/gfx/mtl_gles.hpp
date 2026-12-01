@@ -223,6 +223,7 @@ struct PassTrace {
     int draws = 0, rejected = 0, draw_extra = 0, reject_extra = 0;
     std::vector<std::pair<std::string, int>> drawlog, rejects;
     Tex* sampled = nullptr;           // first texture the fragment stage sampled on an accepted draw
+    Tex* color0 = nullptr;            // first colour attachment (the pass's own render target)
     std::string last_vs, last_fs;     // pipeline of the last accepted draw
 };
 
@@ -235,6 +236,7 @@ struct Encoder {
     uint64_t cull = 0, winding = 0;
     double depth_bias = 0, slope = 0;
     int rt_w = 0, rt_h = 0;
+    int colors = 0;                          // colour attachments in this pass (per-attachment state only matters above 1)
     GLuint targets[9] = {};                  // attachment texture ids (feedback check)
     int scissor[4] = {}, viewport[4] = {};   // last rects set (draw-sequence profile)
     bool valid = false;
@@ -809,7 +811,7 @@ inline Pipeline* make_pipeline(FakeObjcObj* desc) {
     p->vs = msl::translate(vsrc, macros_of(vo), clip_control(), vf->s);
     bool have_fs = source_of(ff, fsrc, fo);
     if (have_fs) p->fs = msl::translate(fsrc, macros_of(fo), clip_control(), ff->s);
-    else p->fs.ok = true, p->fs.glsl = "#version 320 es\nvoid main() {}\n";
+    else p->fs.ok = true, p->fs.glsl = std::string(msl::gl_version_line()) + "void main() {}\n";
     if (!p->vs.ok) { dump_failed_shader("vertex translation", vsrc, "", p->vs.error); return p; }
     if (!p->fs.ok) { dump_failed_shader("fragment translation", fsrc, "", p->fs.error); return p; }
     if (getenv("LOADER_GL_SOLID")) {   // geometry debug: every fragment writes magenta, so coverage is visible
@@ -1177,13 +1179,18 @@ inline std::string pass_draw_indexed_text(uint64_t prim, uint64_t count, uint64_
 }
 inline void pass_trace_end(Encoder* e) {
     if (!e || !e->pass.id || !pass_tracing()) return;
+    // LOADER_PASS_TRACE_AT=<frame>: skip the boot passes, which say nothing about the level. A value above 1 turns the
+    // trace into a full picture of that one frame (every pass, with its own render target dumped beside the text).
+    static const uint64_t trace_at = getenv("LOADER_PASS_TRACE_AT") ? strtoull(getenv("LOADER_PASS_TRACE_AT"), nullptr, 10) : 1;
+    if (trace_at > 1 && g_frame_no + 1 != trace_at) return;
+    static const char* dump_dir = trace_at > 1 ? getenv("LOADER_FRAME_DIR") : nullptr;
     static std::mutex mu;
     static int printed = 0;
     std::string out;
     {
         std::lock_guard<std::mutex> l(mu);
-        if (printed >= 12) {
-            if (printed == 12) {
+        if (printed >= (trace_at > 1 ? 200 : 12)) {
+            if (printed == (trace_at > 1 ? 200 : 12)) {
                 fprintf(stderr, "[PASSTRACE] 12 passes traced; no more (LOADER_PASS_TRACE is bounded)\n");
                 printed = 13;
             }
@@ -1270,10 +1277,68 @@ inline void pass_trace_end(Encoder* e) {
             add("[PASSTRACE]   rejected %d: %s\n", p.rejected, r.c_str());
         }
         add("[PASSTRACE] end pass %d: %dx%d draws=%d rejected=%d\n", p.id, p.w, p.h, p.draws, p.rejected);
+        if (dump_dir && p.color0) {   // the pass's own target: what a later pass samples as its scene texture
+            std::vector<uint8_t> px;
+            if (read_rgba(p.color0, px) && !px.empty()) {
+                size_t nonblack = 0, opaque = 0, partial = 0;
+                for (size_t i = 0; i + 3 < px.size(); i += 4) {
+                    if (px[i] | px[i + 1] | px[i + 2]) ++nonblack;
+                    if (px[i + 3]) ++partial;
+                    if (px[i + 3] == 255) ++opaque;
+                }
+                const double area = static_cast<double>(p.w) * p.h;
+                char path[512];
+                snprintf(path, sizeof path, "%s/pass_%d_%dx%d_d%d_draws%d.png", dump_dir, p.id, p.w, p.h, p.depth ? 1 : 0, p.draws);
+                gles::write_png(path, p.w, p.h, px.data());
+                add("[PASSTRACE]   target tex %u non-black %.1f%% alpha>0 %.1f%% opaque %.1f%% -> %s\n", p.color0->id,
+                    100.0 * static_cast<double>(nonblack) / area, 100.0 * static_cast<double>(partial) / area,
+                    100.0 * static_cast<double>(opaque) / area, path);
+            }
+        }
     }
     fputs(out.c_str(), stderr);
     fflush(stderr);
 }
+// LOADER_TEX_DUMP_AT=<frame>: dump every live colour texture of at least 320x160 with a coverage figure. The presented
+// frame can be black while the camera's own target holds the world (or the reverse), and this says which texture has
+// pixels, without guessing which one the composite samples.
+inline void dump_large_textures(uint64_t frame) {
+    static const uint64_t want = getenv("LOADER_TEX_DUMP_AT") ? strtoull(getenv("LOADER_TEX_DUMP_AT"), nullptr, 10) : 0;
+    static bool done = false;
+    static const char* dir = getenv("LOADER_FRAME_DIR");
+    if (!want || done || !dir || frame != want) return;
+    done = true;
+    std::vector<std::pair<unsigned, Tex*>> texes;
+    {
+        std::lock_guard<std::mutex> l(g_fake_mu);
+        for (auto& kv : g_fake_objc) {
+            FakeObjcObj* o = kv.second;
+            if (o->gltype != kGlTexture) continue;
+            Tex* t = reinterpret_cast<Tex*>(prop(o, "#gl", 0));
+            if (!t || t->w < 320 || t->h < 160) continue;
+            texes.push_back({t->id, t});
+        }
+    }
+    std::sort(texes.begin(), texes.end(), [](const auto& a, const auto& b) {
+        return static_cast<uint64_t>(a.second->w) * a.second->h > static_cast<uint64_t>(b.second->w) * b.second->h;
+    });
+    int n = 0;
+    for (auto& [id, t] : texes) {
+        if (n++ >= 12) break;
+        std::vector<uint8_t> px;
+        if (!t || !read_rgba(t, px) || px.empty()) continue;
+        size_t nonblack = 0;
+        for (size_t i = 0; i + 3 < px.size(); i += 4)
+            if (px[i] | px[i + 1] | px[i + 2]) ++nonblack;
+        char path[512];
+        snprintf(path, sizeof path, "%s/tex_%u_%dx%d.png", dir, id, t->w, t->h);
+        gles::write_png(path, t->w, t->h, px.data());
+        fprintf(stderr, "[TEXDUMP] tex %u %dx%d pf %llu non-black %.1f%% -> %s\n", id, t->w, t->h,
+                static_cast<unsigned long long>(t->pf), 100.0 * static_cast<double>(nonblack) / (t->w * t->h), path);
+    }
+    fflush(stderr);
+}
+
 // LOADER_PASS_TEX_DUMP=<frame>: at that frame, dump the texture the 1080x2340 no-depth pass (the guest's own
 // vertex/fragment pipeline over the screen target) samples, and print its colour histogram.
 inline void pass_tex_dump(Encoder* e) {
@@ -1409,6 +1474,7 @@ inline void begin_pass(Encoder* e, FakeObjcObj* pass) {
     if (!w) { w = static_cast<int>(prop(pass, "renderTargetWidth", 1)); h = static_cast<int>(prop(pass, "renderTargetHeight", 1)); }
     e->rt_w = w;
     e->rt_h = h;
+    e->colors = nbufs;
     GLenum status = glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER);
     e->valid = status == GL_FRAMEBUFFER_COMPLETE;
     if (pass_observe()) {
@@ -1419,6 +1485,7 @@ inline void begin_pass(Encoder* e, FakeObjcObj* pass) {
         e->pass.colors = nbufs;
         e->pass.depth = dt != nullptr;
         e->pass.valid = e->valid;
+        e->pass.color0 = nbufs ? texture(fake_lookup(prop(child(pass, "colorAttachments", 0), "texture", 0))) : nullptr;
     }
     static std::atomic<int> pass_logged{0};
     if (pass_logged++ < 24) {
@@ -1463,7 +1530,10 @@ inline void begin_pass(Encoder* e, FakeObjcObj* pass) {
     }
     glDisable(GL_SCISSOR_TEST);
     for (const Clear& c : clears) {
-        glColorMaski(c.i, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        // glColorMaski/glEnablei are ES 3.2 (GL_EXT_draw_buffers_indexed) but the emulator gives us an ES 3.1 context,
+        // where they can silently do nothing: use the core calls whenever only colour attachment 0 is in play.
+        if (nbufs > 1) glColorMaski(c.i, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        else glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
         if (c.integer) {
             GLuint u[4] = {static_cast<GLuint>(c.c[0]), static_cast<GLuint>(c.c[1]), static_cast<GLuint>(c.c[2]), static_cast<GLuint>(c.c[3])};
             glClearBufferuiv(GL_COLOR, c.i, u);
@@ -1543,16 +1613,34 @@ inline void end_pass(Encoder* e) {
 
 inline void apply_state(Encoder* e) {
     Pipeline* p = e->pipe;
-    for (int i = 0; i < tgl().max_draw_buffers; ++i) {
-        const Blend& b = p->blend[i];
-        if (b.enabled) {
-            glEnablei(GL_BLEND, i);
-            glBlendFuncSeparatei(i, b.src_rgb, b.dst_rgb, b.src_a, b.dst_a);
-            glBlendEquationSeparatei(i, b.op_rgb, b.op_a);
-        } else {
-            glDisablei(GL_BLEND, i);
+    auto color_mask = [](const Blend& b) {
+        glColorMask((b.mask & 8) != 0, (b.mask & 4) != 0, (b.mask & 2) != 0, (b.mask & 1) != 0);
+    };
+    if (e->colors > 1) {
+        for (int i = 0; i < tgl().max_draw_buffers; ++i) {
+            const Blend& b = p->blend[i];
+            if (b.enabled) {
+                glEnablei(GL_BLEND, i);
+                glBlendFuncSeparatei(i, b.src_rgb, b.dst_rgb, b.src_a, b.dst_a);
+                glBlendEquationSeparatei(i, b.op_rgb, b.op_a);
+            } else {
+                glDisablei(GL_BLEND, i);
+            }
+            glColorMaski(i, (b.mask & 8) != 0, (b.mask & 4) != 0, (b.mask & 2) != 0, (b.mask & 1) != 0);
         }
-        glColorMaski(i, (b.mask & 8) != 0, (b.mask & 4) != 0, (b.mask & 2) != 0, (b.mask & 1) != 0);
+    } else {
+        // Single colour target: the indexed entry points above are no-ops on an ES 3.1 context, and a pipeline that asks
+        // for Metal's MTLColorWriteMaskNone (a masked-out fullscreen clear, for instance) then wipes the frame instead
+        // of leaving it alone. The core state calls are the same thing for one attachment and work everywhere.
+        const Blend& b = p->blend[0];
+        if (b.enabled) {
+            glEnable(GL_BLEND);
+            glBlendFuncSeparate(b.src_rgb, b.dst_rgb, b.src_a, b.dst_a);
+            glBlendEquationSeparate(b.op_rgb, b.op_a);
+        } else {
+            glDisable(GL_BLEND);
+        }
+        color_mask(b);
     }
     if (p->alpha_to_coverage) glEnable(GL_SAMPLE_ALPHA_TO_COVERAGE); else glDisable(GL_SAMPLE_ALPHA_TO_COVERAGE);
     DepthStencil def;
@@ -1948,22 +2036,29 @@ inline bool read_columns(Tex* t, int x, std::vector<uint8_t>& out) {
     return true;
 }
 
+// The texture that holds the presented image for a drawable. The presenter is not always the buffer the last pass
+// rendered into (Unity presents the previous frame's drawable), so fall back to whatever full-size texture the
+// render passes actually wrote.
+inline Tex* presented_texture(uint64_t drawable) {
+    Tex* t = texture(fake_lookup(prop(fake_lookup(drawable), "texture", 0)));
+    if (Tex* lt = texture(fake_lookup(g_last_big_target_obj.load())))
+        if (lt != t && lt->w > 100 && lt->h > 100) t = lt;
+    return t;
+}
+
 // Command buffer commit: flush, then save presented drawables (LOADER_FRAME_DIR, every LOADER_FRAME_EVERY).
 // [CAMetalDrawable present] is the pre-iOS-13 presenting call: it arrives *after* the command buffer is committed,
-// so there is no #present property to hang the frame on. The drawable is queued here and saved on the next commit,
-// by which time its GL work has been flushed.
+// so there is no #present property to hang the frame on. The drawable is queued here, saved on the next commit
+// (by which time its GL work has been flushed) and blitted to the window by commit().
 inline void dump_presented(uint64_t drawable) {
     static const char* dir = getenv("LOADER_FRAME_DIR");
     static const uint64_t every = getenv("LOADER_FRAME_EVERY") ? strtoull(getenv("LOADER_FRAME_EVERY"), nullptr, 10) : 60;
     static uint64_t seen = 0;
     const uint64_t n = ++seen;
     g_frame_no = n;   // so LOADER_GL_TRACE_AT / LOADER_TEX_PROFILE see the same frame numbers on this presenting path
+    dump_large_textures(n);
     if (!dir || !every || n % every) return;
-    Tex* t = texture(fake_lookup(prop(fake_lookup(drawable), "texture", 0)));
-    // The presenter is not always the buffer the last pass rendered into (Unity presents the previous frame's
-    // drawable), so fall back to whatever full-size texture the render passes actually wrote.
-    if (Tex* lt = texture(fake_lookup(g_last_big_target_obj.load())))
-        if (lt != t && lt->w > 100 && lt->h > 100) t = lt;
+    Tex* t = presented_texture(drawable);
     std::vector<uint8_t> px;
     if (!read_rgba(t, px)) {
         static std::atomic<int> missed{0};
@@ -2003,8 +2098,12 @@ inline void dump_presented(uint64_t drawable) {
 }
 
 inline void commit(FakeObjcObj* cb) {
+    uint64_t legacy_drawable = 0;
     if (tgl().init) {
-        if (uint64_t d = g_presented_drawable.exchange(0)) dump_presented(d);
+        if (uint64_t d = g_presented_drawable.exchange(0)) {
+            dump_presented(d);
+            legacy_drawable = d;
+        }
     }
     if (!tgl().init) {
         // No GL context on this thread: nothing can be drawn or presented, so say so once per thread instead of
@@ -2018,9 +2117,31 @@ inline void commit(FakeObjcObj* cb) {
     }
     if (tex_profiling()) tex_profile_check_reads(g_frame_no);
     uint64_t drawable = prop(cb, "#present", 0);
+    static const bool commit_log = getenv("LOADER_PRESENT_LOG") != nullptr;
+    if (commit_log) {
+        static std::atomic<int> said{0};
+        const int k = said.fetch_add(1);
+        if (k < 8)
+            fprintf(stderr, "[MTLGL] commit #%d cb=%p present=%#llx legacy_pending=%#llx win=%p tid=%d\n", k,
+                    static_cast<void*>(cb), static_cast<unsigned long long>(drawable),
+                    static_cast<unsigned long long>(g_presented_drawable.load()), static_cast<void*>(nullptr), gettid());
+    }
     if (!drawable) {
         // Legacy `[CAMetalDrawable present]` path: no presentDrawable: was issued, so the frame counter and the [MEM]
         // block further down are never reached, and a title on this path would report no memory telemetry at all.
+        // This is also the only place this path can reach the window: without the blit nothing is ever presented and
+        // the Android window keeps whatever was drawn before the engine started (a flat clear colour, i.e. a black
+        // screen, for the whole run).
+        //
+        // It is still a presented frame: advancing the counter and reaping here is what frees the stand-in objects the
+        // renderer has released and what drains their autoreleased queue. Skipping it on this path kept every object the
+        // renderer ever made alive (measured: ~19,000 objects and ~40 MB a minute, the whole process starved of memory).
+        ++g_present_count;
+        fake_reap_graves();
+        fake_drain_metal_pool();
+        if (legacy_drawable) {
+            if (Tex* t = presented_texture(legacy_drawable)) gles::present_texture(t->id, t->w, t->h);
+        }
         glFlush();
         static const bool mem_stats_legacy = getenv("LOADER_MEM_STATS") != nullptr;
         static uint64_t legacy_frames = 0;
@@ -2139,6 +2260,7 @@ inline void commit(FakeObjcObj* cb) {
             fflush(stdout);
         }
     }
+    dump_large_textures(n);
     // LOADER_PRESENT_CTL=<file> (debug): re-read every 30 frames. 0 default, 1 glFinish before presenting, 2 also after the
     // swap, 3..8 sets the drawable pool size, 9 runs the band detectors on the drawable and the window.
     static const char* present_ctl = getenv("LOADER_PRESENT_CTL");
@@ -2163,6 +2285,9 @@ inline void commit(FakeObjcObj* cb) {
         static std::vector<uint8_t> cols;
         if (read_columns(shown, 20, cols)) drawable_bands.feed(cols, shown->h, n);
     }
+    if (commit_log && n < 8)
+        fprintf(stderr, "[MTLGL] commit frame %llu shown=%p %dx%d\n", static_cast<unsigned long long>(n),
+                static_cast<void*>(shown), shown ? shown->w : 0, shown ? shown->h : 0);
     if (shown) gles::present_texture(shown->id, shown->w, shown->h);
     if (present_mode == 9) {
         const std::vector<uint8_t>& wc = gles::window_columns();

@@ -2,6 +2,7 @@
 // (through a decoder over each object's keys), then wired by the archived outlet and action connections.
 #include "app.hpp"
 
+#include <setjmp.h>
 #include <sys/stat.h>
 
 #include <map>
@@ -543,11 +544,23 @@ static id load_nib_impl(const std::string& name, id owner, const std::string& ex
 }
 
 // Nib loading runs inside UIApplicationMain, where an escaping C++ exception reaches std::terminate and aborts the
-// whole process. A malformed or unexpected archived value must only cost us that nib, not the launch.
+// whole process. A malformed or unexpected archived value must only cost us that nib, not the launch. With
+// LOADER_KEEP_ALIVE a fault (signal or terminate) inside the nib returns here too, so the storyboard is skipped
+// instead of taking the app down.
 id load_nib(const std::string& name, id owner, const std::string& extra_dir) {
-    try { return load_nib_impl(name, owner, extra_dir); }
-    catch (const std::exception& e) { log("nib %s: C++ exception %s", name.c_str(), e.what()); return nullptr; }
-    catch (...) { log("nib %s: unknown C++ exception", name.c_str()); return nullptr; }
+    sigjmp_buf jb;
+    const bool guarded = fault_guard_arm(&jb);
+    if (guarded && sigsetjmp(jb, 1) != 0) {
+        fault_guard_disarm();
+        log("nib %s: faulted while instantiating; continuing without it", name.c_str());
+        return nullptr;
+    }
+    id result = nullptr;
+    try { result = load_nib_impl(name, owner, extra_dir); }
+    catch (const std::exception& e) { log("nib %s: C++ exception %s", name.c_str(), e.what()); }
+    catch (...) { log("nib %s: unknown C++ exception", name.c_str()); }
+    if (guarded) fault_guard_disarm();
+    return result;
 }
 
 }  // namespace

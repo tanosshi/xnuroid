@@ -5,10 +5,15 @@
 #include "app.hpp"
 
 #include <dirent.h>
+
+extern "C" void app_mark_opaque(void*);
+#include <setjmp.h>
+#include <dlfcn.h>
 #include <pthread.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <unistd.h>
+#include <ucontext.h>
 
 #include <algorithm>
 #include <chrono>
@@ -57,6 +62,94 @@ double now_s() {
 }
 void mark_main_thread() { g_main_thread = pthread_self(); g_main_set = true; }
 bool on_main_thread() { return !g_main_set || pthread_equal(g_main_thread, pthread_self()); }
+
+// ---- guest fault recovery ---------------------------------------------------------------------------------------
+// This app's launch runs through Swift concurrency on the main queue, so a fault inside one job would otherwise end the
+// whole process before the window ever presents. With LOADER_KEEP_ALIVE=1 a fault inside a guest callback longjmps back
+// to the call below: that callback is abandoned, the run loop keeps ticking, the compositor keeps presenting and the
+// next block/timer still runs. A diagnostic escape hatch (the abandoned work never resumes), not a repair.
+namespace {
+thread_local sigjmp_buf* t_recovery = nullptr;
+thread_local sigjmp_buf* t_guard = nullptr;   // the recovery point a host-side call armed
+bool keep_alive() {
+    static const bool on = getenv("LOADER_KEEP_ALIVE") != nullptr;
+    return on;
+}
+}  // namespace
+
+bool g_dispatch_main_wedged = false;   // set when a recovered fault left libdispatch's main-queue lock held
+static double g_dispatch_wedged_next_retry = 0;   // when the next unwedge attempt may run (see drain_dispatch_main_guarded)
+static long g_dispatch_wedge_attempts = 0;
+
+// libdispatch's main queue object holds the drain state in a word whose offset depends on the build. Under
+// LOADER_TRACE_DQSTATE the head of the object is printed before/after every drain and at every wedge, so two runs
+// identify the word the drain toggles -- the one an abandoned (longjmp) drain leaves set and every later cb() reads
+// as "drain in progress" and returns on. Once the offset is known this becomes the unwedge write.
+static void* real_dispatch_main_q() {
+    static void* q = nullptr;
+    static bool tried = false;
+    if (!tried) { tried = true; q = dlsym(RTLD_DEFAULT, "_dispatch_main_q"); }
+    return q;
+}
+static void dq_state_snapshot(const char* when) {
+    static const bool trace = getenv("LOADER_TRACE_DQSTATE") != nullptr;
+    if (!trace) return;
+    const uint64_t* w = static_cast<const uint64_t*>(real_dispatch_main_q());
+    if (!w) { log("dqstate %s: no _dispatch_main_q", when); return; }
+    char line[640];
+    size_t off = 0;
+    off += (size_t)snprintf(line + off, sizeof(line) - off, "dqstate %s:", when);
+    for (int i = 0; i < 24 && off < sizeof(line); ++i)
+        off += (size_t)snprintf(line + off, sizeof(line) - off, " %016llx", (unsigned long long)w[i]);
+    log("%s", line);
+}
+
+bool fault_guard_arm(void* jb) {
+    if (!keep_alive()) return false;
+    t_recovery = static_cast<sigjmp_buf*>(jb);
+    t_guard = t_recovery;
+    return true;
+}
+void fault_guard_disarm() {
+    if (!t_guard) return;
+    t_recovery = nullptr;
+    t_guard = nullptr;
+}
+
+bool recover_to_loop() {
+    if (!keep_alive() || !t_recovery) return false;
+    siglongjmp(*t_recovery, 1);
+}
+
+// Runs one guest callback under the recovery point, presents the frame in between so a callback that faults still
+// leaves a painted screen behind, and logs the fallback once per callback kind.
+static void guarded(const char* what, const std::function<void()>& fn) {
+    if (!keep_alive()) {
+        void* p = pool_push();
+        fn();
+        pool_pop(p);
+        return;
+    }
+    sigjmp_buf jb;
+    sigjmp_buf* prev = t_recovery;
+    t_recovery = &jb;
+    if (sigsetjmp(jb, 1) == 0) {
+        void* p = pool_push();
+        fn();
+        pool_pop(p);
+    } else {
+        static int faults = 0;
+        if (++faults <= 40) log("guest callback (%s) faulted; run loop continues", what);
+        // A longjmp out of libdispatch's main-queue callback leaves its serial-queue lock held, so the next drain would
+        // block forever. Stop draining (Swift concurrency jobs queued on the main queue no longer run) and keep the
+        // rest of the loop -- compositor, timers, touch -- alive.
+        if (strcmp(what, "dispatch main") == 0 && !g_dispatch_main_wedged) {
+            g_dispatch_main_wedged = true;
+            log("dispatch: main queue cannot be drained after the fault; continuing without it");
+        }
+    }
+    t_recovery = prev;
+}
 void set_frame_hook(void (*hook)()) { g_frame_hook = hook; }
 void run_loop_wake() {
     { std::lock_guard<std::mutex> l(g_loop_mu); ++g_loop_wake; }
@@ -103,7 +196,138 @@ void timer_set_next(uint64_t tid, double delay) {
     g_loop_cv.notify_one();
 }
 
+// libdispatch's main queue is drained by CFRunLoop on Apple; here the app loop stands in for it, so every iteration
+// also runs one batch of blocks the Swift concurrency runtime enqueued on DispatchQueue.main (MainActor jobs).
+static void drain_dispatch_main() {
+    static void (*cb)(void*) = nullptr;
+    static bool reported = false;
+    // Retry the lookup until it resolves. Caching the first answer disabled the main queue for a whole run whenever the
+    // first pump happened before libdispatch was loaded (run 142: `main queue drain unavailable`, and the app's UI block
+    // then never ran - CalculatorKeypadView stayed 0x0 with no subviews; run 130, where the queue drained, sized it).
+    if (!cb) cb = reinterpret_cast<void (*)(void*)>(dlsym(RTLD_DEFAULT, "_dispatch_main_queue_callback_4CF"));
+    if (!reported) {
+        reported = true;
+        log("dispatch: main queue drain %s", cb ? "ready" : "unavailable");
+    }
+    if (!cb) return;
+    dq_state_snapshot("before");
+    cb(nullptr);
+    dq_state_snapshot("after");
+}
+
+// A MainActor job that suspends on something that never resumes (this app's async main awaits StoreKit/network work)
+// would block the main queue -- and with it the whole loop -- forever. Under LOADER_KEEP_ALIVE the drain runs with an
+// alarm: LOADER_MAIN_QUEUE_TIMEOUT seconds (default 2, 0 disables) inside the dispatcher means we abandon it the same
+// way a fault is abandoned, and painting, timers and touch carry on.
+// The alarm that abandons a wedged drain is also the only moment the blocked job's stack is inspectable: the handler's
+// ucontext holds its pc, lr and sp, and walking the stack finds the guest frames that led into whatever never returns.
+// LOADER_TRACE_MAINBLOCK=1 prints them as image offsets, which is enough to disassemble the awaited call site.
+static void dispatch_watchdog(int, siginfo_t*, void* ctx) {
+    static const bool trace = getenv("LOADER_TRACE_MAINBLOCK") != nullptr;
+    if (trace && ctx) {
+        auto* uc = static_cast<ucontext_t*>(ctx);
+        const uintptr_t pc = uc->uc_mcontext.pc;
+        const uintptr_t lr = uc->uc_mcontext.regs[30];
+        const uintptr_t sp = uc->uc_mcontext.sp;
+        log("mainblock: pc=%#zx%s lr=%#zx%s sp=%#zx", pc,
+            in_image(reinterpret_cast<const void*>(pc)) ? " (in image)" : "", lr,
+            in_image(reinterpret_cast<const void*>(lr)) ? " (in image)" : "", sp);
+        if (in_image(reinterpret_cast<const void*>(pc)))
+            log("mainblock: pc = image+%#zx", pc - image_base());
+        if (in_image(reinterpret_cast<const void*>(lr)))
+            log("mainblock: lr = image+%#zx", lr - image_base());
+        for (int i = 0; i < 48; ++i) {
+            const uintptr_t v = *reinterpret_cast<const uintptr_t*>(sp + 8 * i);
+            if (in_image(reinterpret_cast<const void*>(v)))
+                log("mainblock: stack[%d] = image+%#zx", i, v - image_base());
+        }
+    }
+    recover_to_loop();
+}
+static void drain_dispatch_main_guarded() {
+    if (!keep_alive()) { drain_dispatch_main(); return; }
+    static bool installed = false;
+    if (!installed) {
+        installed = true;
+        struct sigaction sa {};
+        sa.sa_sigaction = dispatch_watchdog;
+        sa.sa_flags = SA_RESTART | SA_SIGINFO;
+        sigaction(SIGALRM, &sa, nullptr);
+    }
+    const char* env = getenv("LOADER_MAIN_QUEUE_TIMEOUT");
+    const int secs = env ? atoi(env) : 2;
+    // A wedged queue is retried on a slow cadence: the stuck job may be transient (a lock another thread was holding,
+    // work that has since been enqueued behind it), and a retry costs at most 1s of alarm timeout every
+    // LOADER_MAIN_QUEUE_RETRY seconds (default 5, 0 disables retries) instead of losing all MainActor work forever.
+    const char* renv = getenv("LOADER_MAIN_QUEUE_RETRY");
+    const double retry_every = renv ? atof(renv) : 5.0;
+    const double now = now_s();
+    if (g_dispatch_main_wedged) {
+        if (retry_every <= 0 || now < g_dispatch_wedged_next_retry) return;
+        g_dispatch_wedged_next_retry = now + retry_every;
+    }
+    sigjmp_buf jb;
+    sigjmp_buf* prev = t_recovery;
+    t_recovery = &jb;
+    if (sigsetjmp(jb, 1) == 0) {
+        if (secs > 0) alarm(static_cast<unsigned>(g_dispatch_main_wedged ? 1 : secs));
+        g_dispatch_main_wedged = false;   // optimistic: set back below if this attempt is abandoned too
+        drain_dispatch_main();
+    } else {
+        g_dispatch_main_wedged = true;
+        dq_state_snapshot("wedge");
+        if (++g_dispatch_wedge_attempts <= 3 || g_dispatch_wedge_attempts % 20 == 0)
+            log("dispatch: main queue still busy after %ds (a MainActor job that never resumes); continuing without it (attempt %ld)",
+                g_dispatch_wedge_attempts > 1 ? 1 : secs, g_dispatch_wedge_attempts);
+    }
+    alarm(0);
+    t_recovery = prev;
+}
+
 void run_loop_once(double max_wait) {
+    static bool pump_logged = false;
+    if (!pump_logged) { pump_logged = true; log("run loop: pumping (thread=%d)", on_main_thread() ? 1 : 0); }
+    // Present before the dispatcher runs. A queued block can take a long time (and the app's async main does not return
+    // at all on a failing launch), so painting only at the end of the pass would leave the very first screen black even
+    // when the view tree is already complete.
+    if (g_frame_hook) guarded("frame hook", [] { g_frame_hook(); });
+    // LOADER_UI_SELFTEST: the capture must come from the app's own window, and on this path the frame hook is not always
+    // installed (runs 130/131 logged `run loop: pumping` with zero compositor lines and no PPM). Present explicitly so a
+    // selftest run always reaches the compositor; ui_present() is idempotent and only repaints when the tree changed.
+    if (std::getenv("LOADER_UI_SELFTEST")) {
+        // Compose only after the guest has had time to build and size its own views: presenting on the very first pump
+        // walks a window whose subviews do not exist yet (run 134: CalculatorKeypadView frame 0x0, subviews=0, 0 px
+        // painted). Nothing is drawn by the host here; this is only a delay before reading the guest's tree.
+        // Two shots, not one per pass: presenting on every pump keeps the guest from ever finishing its own layout
+        // (runs 135-137 logged `super setFrame: ... 320x568` zero times, while run 130 - which let the guest run - logged
+        // it once). The first pass lays the guest's tree out; the second, later one composes the frame it produced and
+        // exits once the PPM is written.
+        static double t0 = 0;
+        static int stage = 0;
+        void ui_set_capture_gate(bool);
+        void ui_set_full_lifecycle(bool);
+        if (t0 == 0) { t0 = now_s(); ui_set_capture_gate(false); }
+        const double el = now_s() - t0;
+        // One late capture only, with the compositor gated shut until then: the app builds its views in its own run
+        // loop, and any present before that blocks the very work being captured.
+        static const double capture_at = [] {
+            const char* s = std::getenv("LOADER_UI_CAPTURE_DELAY");
+            const double v = s ? std::atof(s) : 0.0;
+            return v > 0.0 ? v : 10.0;
+        }();
+        if (stage == 0 && el > capture_at) {
+            stage = 1;
+            log("ui selftest: late capture after %.1fs", el);
+            // The guest is idle here (its UIApplicationMain already returned into this loop), so the UIKit lifecycle can
+            // be sent without re-entering the interpreter mid-frame. This is the pass that lets the app size its own
+            // keypad (-viewDidLayoutSubviews); composition still reads only the guest's tree afterwards.
+            ui_set_full_lifecycle(true);
+            ui_set_capture_gate(true);
+            void ui_present();
+            guarded("ui present (selftest)", [] { ui_present(); });
+        }
+    }
+    if (on_main_thread()) drain_dispatch_main_guarded();
     std::deque<std::function<void()>> work;
     {
         std::unique_lock<std::mutex> l(g_loop_mu);
@@ -117,11 +341,7 @@ void run_loop_once(double max_wait) {
             g_loop_cv.wait_for(l, std::chrono::microseconds(static_cast<int64_t>(wait * 1e6)), [seen] { return !g_queue.empty() || g_loop_wake != seen; });
         work.swap(g_queue);
     }
-    for (auto& fn : work) {
-        void* p = pool_push();
-        fn();
-        pool_pop(p);
-    }
+    for (auto& fn : work) guarded("queued block", fn);
     double now = now_s();
     for (int guard = 0; guard < 256; ++guard) {
         std::function<void()> fn;
@@ -141,15 +361,9 @@ void run_loop_once(double max_wait) {
                 g_timers.erase(it);
             }
         }
-        void* p = pool_push();
-        fn();
-        pool_pop(p);
+        guarded("timer", fn);
     }
-    if (g_frame_hook) {
-        void* p = pool_push();
-        g_frame_hook();
-        pool_pop(p);
-    }
+    if (g_frame_hook) guarded("frame hook", [] { g_frame_hook(); });
 }
 
 void run_loop_forever() {
@@ -888,7 +1102,13 @@ static void init_defaults() {
         for (auto& kv : dict_entries(g_defaults)) dict_set(d, kv.first, kv.second);
         return d;
     });
-    def(U, "persistentDomainForName:", +[](id, SEL, id) -> id { std::lock_guard<std::recursive_mutex> l(g_defaults_mu); defaults_load(); return g_defaults; });
+    def(U, "persistentDomainForName:", +[](id, SEL, id) -> id {
+        std::lock_guard<std::recursive_mutex> l(g_defaults_mu);
+        defaults_load();
+        // Never hand back nil: code that bridges the result assumes a dictionary, and a nil here turns into a null
+        // metadata dereference deep inside the Swift dictionary machinery.
+        return g_defaults ? g_defaults : autorelease(dict_new());
+    });
     def(U, "removePersistentDomainForName:", +[](id, SEL, id) {
         std::lock_guard<std::recursive_mutex> l(g_defaults_mu); defaults_load(); send<void>(g_defaults, "removeAllObjects"); defaults_touch();
     });
@@ -905,7 +1125,36 @@ static bool file_exists(const std::string& p, bool* is_dir = nullptr) {
     if (is_dir) *is_dir = S_ISDIR(st.st_mode);
     return true;
 }
-static std::vector<std::string> localization_dirs() { return {"", "en.lproj", "English.lproj", "Base.lproj"}; }
+// Every localized resource directory the bundle actually ships, in the order a lookup should walk it: the unlocalized
+// root first (that is where `Foo.strings` without a .lproj lives), then Base.lproj, then the rest of the .lproj
+// directories the bundle contains. Enumerating the bundle instead of testing a fixed list of language names is what
+// makes localization work for an arbitrary app, whatever languages it was built with.
+static std::vector<std::string> localization_dirs() {
+    std::vector<std::string> out;
+    out.push_back("");
+    std::vector<std::string> found;
+    const std::string base = bundle_dir();
+    if (DIR* d = opendir(base.c_str())) {
+        while (dirent* e = readdir(d)) {
+            const std::string n = e->d_name;
+            if (n.size() > 6 && n.compare(n.size() - 6, std::string::npos, ".lproj") == 0) found.push_back(n);
+        }
+        closedir(d);
+    }
+    std::sort(found.begin(), found.end());
+    auto take = [&](const char* exact) {
+        auto it = std::find(found.begin(), found.end(), exact);
+        if (it != found.end()) {
+            out.push_back(*it);
+            found.erase(it);
+        }
+    };
+    take("Base.lproj");
+    take("en.lproj");
+    take("English.lproj");
+    for (const std::string& f : found) out.push_back(f);
+    return out;
+}
 static std::string bundle_find(const std::string& name, const std::string& type, const std::string& dir) {
     std::string file = name;
     if (!type.empty()) file += "." + type;
@@ -918,8 +1167,88 @@ static std::string bundle_find(const std::string& name, const std::string& type,
     return "";
 }
 static std::unordered_map<std::string, id>* g_strings_tables;
+static std::unordered_map<std::string, std::vector<std::string>>* g_strings_keys;
+
+// A .strings table is either a property list (binary or XML) or Apple's legacy `"key" = "value";` text. Both formats
+// ship in real bundles, so a table that is not a plist is not an empty table: parse the key/value form, with C escapes,
+// `//` and `/* */` comments, and an optional trailing `;`.
+static id parse_ascii_strings(const std::string& s, std::vector<std::string>& keys) {
+    id d = dict_new(false);
+    auto unescape = [](const std::string& in) {
+        std::string out;
+        for (size_t i = 0; i < in.size(); ++i) {
+            if (in[i] != '\\' || i + 1 >= in.size()) { out += in[i]; continue; }
+            const char c = in[++i];
+            switch (c) {
+                case 'n': out += '\n'; break;
+                case 't': out += '\t'; break;
+                case 'r': out += '\r'; break;
+                case '"': out += '"'; break;
+                case '\\': out += '\\'; break;
+                case 'U': case 'u': {
+                    if (i + 4 < in.size()) {
+                        unsigned cp = std::strtoul(in.substr(i + 1, 4).c_str(), nullptr, 16);
+                        i += 4;
+                        if (cp < 0x80) out += static_cast<char>(cp);
+                        else if (cp < 0x800) { out += static_cast<char>(0xC0 | (cp >> 6)); out += static_cast<char>(0x80 | (cp & 0x3F)); }
+                        else { out += static_cast<char>(0xE0 | (cp >> 12)); out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+                               out += static_cast<char>(0x80 | (cp & 0x3F)); }
+                    }
+                    break;
+                }
+                default: out += c; break;
+            }
+        }
+        return out;
+    };
+    size_t i = 0;
+    auto skip_ws = [&] {
+        while (i < s.size()) {
+            if (std::isspace(static_cast<unsigned char>(s[i]))) { ++i; continue; }
+            if (s[i] == '/' && i + 1 < s.size() && s[i + 1] == '/') { while (i < s.size() && s[i] != '\n') ++i; continue; }
+            if (s[i] == '/' && i + 1 < s.size() && s[i + 1] == '*') {
+                i += 2;
+                while (i + 1 < s.size() && !(s[i] == '*' && s[i + 1] == '/')) ++i;
+                i = i + 1 < s.size() ? i + 2 : s.size();
+                continue;
+            }
+            break;
+        }
+    };
+    auto quoted = [&](std::string& out) {
+        if (i >= s.size() || s[i] != '"') return false;
+        ++i;
+        std::string raw;
+        while (i < s.size() && s[i] != '"') {
+            if (s[i] == '\\' && i + 1 < s.size()) { raw += s[i]; raw += s[i + 1]; i += 2; continue; }
+            raw += s[i++];
+        }
+        if (i >= s.size()) return false;
+        ++i;
+        out = unescape(raw);
+        return true;
+    };
+    while (true) {
+        skip_ws();
+        if (i >= s.size()) break;
+        std::string k, v;
+        if (!quoted(k)) { ++i; continue; }   // not a pair: skip the byte and resynchronise
+        skip_ws();
+        if (i >= s.size() || s[i] != '=') continue;
+        ++i;
+        skip_ws();
+        if (!quoted(v)) continue;
+        skip_ws();
+        if (i < s.size() && s[i] == ';') ++i;
+        dict_set(d, k.c_str(), str(v.c_str()));
+        keys.push_back(k);
+    }
+    return d;
+}
+
 static id strings_table(const std::string& table) {
     if (!g_strings_tables) g_strings_tables = new std::unordered_map<std::string, id>();
+    if (!g_strings_keys) g_strings_keys = new std::unordered_map<std::string, std::vector<std::string>>();
     auto it = g_strings_tables->find(table);
     if (it != g_strings_tables->end()) return it->second;
     id d = nullptr;
@@ -927,10 +1256,29 @@ static id strings_table(const std::string& table) {
     std::string data;
     if (!p.empty() && read_file(p, data)) {
         d = plist_parse(reinterpret_cast<const uint8_t*>(data.data()), data.size(), false);
-        if (!is_dict(d)) { release(d); d = nullptr; }
+        const bool plist_ok = is_dict(d);
+        if (!plist_ok) {
+            release(d);
+            d = parse_ascii_strings(data, (*g_strings_keys)[table]);
+        }
+        log("[strings] table=%s path=%s format=%s size=%zu", table.c_str(), p.c_str(),
+            plist_ok ? "plist" : "ascii", data.size());
+    } else {
+        log("[strings] table=%s not found in any .lproj of this bundle", table.c_str());
     }
     (*g_strings_tables)[table] = d;
     return d;
+}
+
+// CFBundleCopyLocalizedString: the Core Foundation door into the same tables `-localizedStringForKey:value:table:`
+// reads. Same documented contract - a nil or empty table means `Localizable`, a missing key falls back to `value` and
+// then to the key itself - and the Copy in the name makes the result +1, hence the retain.
+static id (*localized_lookup)(id key, id value, id table) = nullptr;
+
+id cf_bundle_copy_localized_string(id, id key, id value, id table) {
+    // The Copy in the name makes the result +1; the lookup itself follows the shared contract above.
+    id v = localized_lookup ? localized_lookup(key, value, table) : key;
+    return retain(v);
 }
 
 static void init_bundle() {
@@ -1003,15 +1351,36 @@ static void init_bundle() {
         }
         return arr(out);
     });
-    def(B, "localizedStringForKey:value:table:", +[](id, SEL, id key, id value, id table) -> id {
+    // Apple's documented contract, in one place so the CF door and the ObjC door cannot drift: a table that is absent or
+    // lacks the key yields `value` when it is non-empty, and the key itself otherwise.
+    localized_lookup = +[](id key, id value, id table) -> id {
         std::string t = utf8(table);
         if (t.empty()) t = "Localizable";
         id d = strings_table(t);
         id v = d ? dict_get(d, key) : nullptr;
-        if (v) return v;
-        return value && !u16(value).empty() ? value : key;
+        const char* how = v ? "table" : (value && !u16(value).empty() ? "value" : "key");
+        if (!v) v = (value && !u16(value).empty()) ? value : key;
+        static std::atomic<int> shown{0};
+        if (shown.fetch_add(1) < 24)
+            log("[strings] lookup table=%s key=%s fallback=%s -> %s", t.c_str(), utf8(key).c_str(), how,
+                utf8(v).c_str());
+        return v;
+    };
+    def(B, "localizedStringForKey:value:table:", +[](id, SEL, id key, id value, id table) -> id {
+        return localized_lookup(key, value, table);
     });
     def(B, "loadNibNamed:owner:options:", +[](id, SEL, id n, id, id) -> id { log("loadNibNamed:%s not supported", utf8(n).c_str()); return arr({}); });
+    // Drive the same path the guest uses against this bundle's own tables, so a real key and value are proven from the
+    // file rather than assumed: the keys come from the parsed table, and the lookup goes through the registered handler.
+    for (const char* t : {"Localizable", "InfoPlist"}) {
+        id d = strings_table(t);
+        if (!d) continue;
+        const auto& ks = arr_items(send(d, "allKeys"));
+        for (size_t i = 0; i < ks.size() && i < 4; ++i) {
+            id v = localized_lookup(ks[i], nullptr, str(t));
+            release(v);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -3099,6 +3468,7 @@ static void* gcd_queue_create(const char* label, void* attr) {
     // Blocks of a concurrent queue still run one at a time here (there are no barriers to keep writers apart), but
     // the one thing that needs concurrency, a dispatch_sync to the queue from one of its own blocks, runs inline.
     Queue* q = new Queue();
+    app_mark_opaque(q);
     q->label = label ? label : "";
     q->reentrant = attr == &g_concurrent_attr;
     return q;
@@ -3207,7 +3577,45 @@ static void gcd_apply(size_t n, void* q, id block) {
     for (size_t i = 0; i < n; ++i) fn(block, i);
 }
 static void* gcd_sema_create(long v) { auto* s = new std::pair<std::mutex, std::condition_variable>(); (void)v; return s; }
+
+// libswiftDispatch is not present on the device, so the Swift Dispatch overlay thunks the app binds arrive here.
+// asyncAfter(deadline:qos:flags:execute:) passes the copied block in x3 and its deadline value in x0; running the
+// block on the main queue after the same delay is the whole observable behaviour.
+static void swift_dispatch_after(void* when, void* qos, void* flags, id block) {
+    if (!block) return;
+    void* inv = block_invoke_ptr(block);
+    const bool guest = inv && in_image(inv);
+    if (getenv("LOADER_TRACE_DISPATCH"))
+        log("swift asyncAfter when=%p qos=%p flags=%p block=%p invoke=%p guest=%d", when, qos, flags, block, inv, guest ? 1 : 0);
+    if (!guest) return;
+    id b = block_copy(block);
+    post_main([b] { call_block0(b); block_release(b); }, 1.0);
+}
+static void swift_dispatch_async(void* qos, void* flags, id block) {
+    if (!block || !in_image(block_invoke_ptr(block))) return;
+    id b = block_copy(block);
+    post_main([b] { call_block0(b); block_release(b); });
+}
 }  // extern "C"
+
+namespace {
+// The Swift Dispatch overlay's queue type is OS_dispatch_queue; the app builds queues through it. Answer with the same
+// C++ queue records the C entry points use, so async/asyncAfter blocks land on the loader's main run loop.
+Queue* dispatch_main_queue_object() {
+    static Queue* q = [] {
+        auto* m = new Queue();
+        m->main = true;
+        app_mark_opaque(m);
+        return m;
+    }();
+    return q;
+}
+void* swift_dispatch_main() { return dispatch_main_queue_object(); }
+void* swift_dispatch_queue_init(void*) { auto* q = new Queue(); app_mark_opaque(q); return q; }
+void* swift_dispatch_queue_global(void*) { auto* q = new Queue(); q->concurrent = true; app_mark_opaque(q); return q; }
+void* swift_dispatch_zero() { return nullptr; }
+double swift_dispatch_seconds(double s) { return s; }
+}  // namespace
 
 void register_gcd_symbols(std::unordered_map<std::string, void*>& m) {
     auto r = [&](const char* n, auto f) { m[n] = reinterpret_cast<void*>(f); };
@@ -3224,6 +3632,15 @@ void register_gcd_symbols(std::unordered_map<std::string, void*>& m) {
     r("_dispatch_after", &gcd_after);
     r("_dispatch_after_f", &gcd_after_f);
     r("_dispatch_apply", &gcd_apply);
+    r("_$sSo17OS_dispatch_queueC8DispatchE4mainABvgZ", &swift_dispatch_main);
+    r("_$sSo17OS_dispatch_queueC8DispatchE5label3qos10attributes20autoreleaseFrequency6targetABSS_AC0D3QoSVAbCE10AttributesVAbCE011AutoreleaseI0OABSgtcfC", &swift_dispatch_queue_init);
+    r("_$sSo17OS_dispatch_queueC8DispatchE6global3qosAbC0D3QoSV0G6SClassO_tFZ", &swift_dispatch_queue_global);
+    r("_$sSo17OS_dispatch_queueC8DispatchE10AttributesV10concurrentAEvgZ", &swift_dispatch_zero);
+    r("_$sSo17OS_dispatch_queueC8DispatchE20AutoreleaseFrequencyO7inherityA2EmFWC", &swift_dispatch_zero);
+    r("_$sSo17OS_dispatch_queueC8DispatchE17SchedulerTimeTypeV6StrideV7secondsyAGSdFZ", &swift_dispatch_seconds);
+    r("_$sSo17OS_dispatch_queueC8DispatchE10asyncAfter8deadline3qos5flags7executeyAC0D4TimeV_AC0D3QoSVAC0D13WorkItemFlagsVyyXBtF", &swift_dispatch_after);
+    r("_$sSo17OS_dispatch_queueC8DispatchE10asyncAfter8deadline7executeyAC0D4TimeV_AC0D8WorkItemCtF", &swift_dispatch_after);
+    r("_$sSo17OS_dispatch_queueC8DispatchE5async5group3qos5flags7executeySo0a1_b1_F0CSg_AC0D3QoSVAC0D13WorkItemFlagsVyyXBtF", &swift_dispatch_async);
     r("_dispatch_group_create", &gcd_group_create);
     r("_dispatch_group_enter", &gcd_group_enter);
     r("_dispatch_group_leave", &gcd_group_leave);

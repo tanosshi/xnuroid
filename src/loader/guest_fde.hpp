@@ -16,6 +16,7 @@
 #include <dlfcn.h>
 #include <sys/mman.h>
 #include <time.h>
+#include <unwind.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -24,6 +25,40 @@
 #include <vector>
 
 namespace guest_fde {
+
+// LOADER_FDE_PERS_LOG=1: route every guest personality call through a wrapper that logs the IP, the unwind action and
+// the personality's answer. An exception that reaches libc++abi's terminate can then be told apart from one whose
+// handler was never matched: the wrapper shows whether the frames that carry the catch were visited at all.
+extern "C" _Unwind_Reason_Code __gxx_personality_v0(int, _Unwind_Action, uint64_t, struct _Unwind_Exception*,
+                                                    struct _Unwind_Context*);
+
+extern "C" _Unwind_Reason_Code fde_personality_logged(int version, _Unwind_Action actions, uint64_t cls,
+                                                     struct _Unwind_Exception* exc, struct _Unwind_Context* ctx) {
+    typedef _Unwind_Reason_Code (*pers_fn)(int, _Unwind_Action, uint64_t, struct _Unwind_Exception*, struct _Unwind_Context*);
+    static pers_fn real = nullptr;
+    if (!real) real = reinterpret_cast<pers_fn>(reinterpret_cast<void*>(&__gxx_personality_v0));
+    const uint64_t ip = static_cast<uint64_t>(_Unwind_GetIP(ctx));
+    const uint64_t lsda = reinterpret_cast<uintptr_t>(_Unwind_GetLanguageSpecificData(ctx));
+    const uint64_t region = static_cast<uint64_t>(_Unwind_GetRegionStart(ctx));
+    // Log before the call: the real personality is where a malformed FDE shows up, and it does not return then.
+    fprintf(stderr, "[PERS] ip=%#llx action=%d lsda=%#llx region=%#llx enter\n",
+            static_cast<unsigned long long>(ip), static_cast<int>(actions), static_cast<unsigned long long>(lsda),
+            static_cast<unsigned long long>(region));
+    const _Unwind_Reason_Code r = real(version, actions, cls, exc, ctx);
+    fprintf(stderr, "[PERS] ip=%#llx action=%d -> %d\n", static_cast<unsigned long long>(ip), static_cast<int>(actions),
+            static_cast<int>(r));
+    return r;
+}
+
+// Static libunwind inside libxnuroid.so: weakly referenced so a build without it still links.
+extern "C" void __unw_add_dynamic_eh_frame_section(const void*) __attribute__((weak));
+extern "C" void __unw_add_dynamic_fde(const void*) __attribute__((weak));
+extern "C" void __register_frame(const void*) __attribute__((weak));
+
+inline bool personality_logging() {
+    static const bool on = getenv("LOADER_FDE_PERS_LOG") != nullptr;
+    return on;
+}
 
 struct Function {
     uint32_t start, end, enc;
@@ -163,6 +198,18 @@ inline bool register_parsed(const UnwindInfo& ui, const uint8_t* text_base, cons
     fprintf(stderr, "[FDE] __unwind_info: %zu functions, %zu lsda, %zu personalities\n", ui.funcs.size(),
             ui.lsda.size(), ui.personalities.size());
 
+    // With logging on, every personality call is routed through the wrapper - including the ones the guest's own
+    // __eh_frame CIEs make - by rewriting the image GOT slots the __unwind_info personality table points at.
+    if (personality_logging()) {
+        for (size_t i = 0; i < ui.personalities.size(); ++i) {
+            uint8_t* slot = const_cast<uint8_t*>(text_base) + ui.personalities[i];
+            void* page = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(slot) & ~uintptr_t(4095));
+            mprotect(page, 4096, PROT_READ | PROT_WRITE);
+            *reinterpret_cast<uint64_t*>(slot) = reinterpret_cast<uint64_t>(&fde_personality_logged);
+            mprotect(page, 4096, PROT_READ);
+        }
+    }
+
     // Log what the personality GOT slots hold (they must already be bound).
     for (size_t i = 0; i < ui.personalities.size(); ++i) {
         uint64_t v = *reinterpret_cast<const uint64_t*>(text_base + ui.personalities[i]);
@@ -191,8 +238,13 @@ inline bool register_parsed(const UnwindInfo& ui, const uint8_t* text_base, cons
             put_uleb(buf, 1); buf.push_back(0x00);              // R: absptr
         } else {
             put_uleb(buf, 1 + 8 + 1 + 1);
-            buf.push_back(0x80);                                 // P: indirect | absptr
-            put64(buf, reinterpret_cast<uint64_t>(text_base + ui.personalities[p - 1]));
+            if (personality_logging()) {
+                buf.push_back(0x00);                             // P: absptr, straight at the logging wrapper
+                put64(buf, reinterpret_cast<uint64_t>(&fde_personality_logged));
+            } else {
+                buf.push_back(0x80);                             // P: indirect | absptr
+                put64(buf, reinterpret_cast<uint64_t>(text_base + ui.personalities[p - 1]));
+            }
             buf.push_back(0x00);                                 // L: absptr
             buf.push_back(0x00);                                 // R: absptr
         }
@@ -214,6 +266,7 @@ inline bool register_parsed(const UnwindInfo& ui, const uint8_t* text_base, cons
         if (!wanted(f)) continue;
         uint32_t mode = f.enc & 0x0F000000;
         if (mode == kDwarf) {
+            if (getenv("LOADER_FDE_SKIP_DWARF")) { res.skipped_other++; continue; }
             uint32_t o = f.enc & 0x00FFFFFF;
             if (!eh_frame || o + 8 > eh_size) { res.skipped_other++; continue; }
             inplace.push_back(eh_frame + o);
@@ -237,7 +290,15 @@ inline bool register_parsed(const UnwindInfo& ui, const uint8_t* text_base, cons
         put64(buf, reinterpret_cast<uint64_t>(text_base + f.start));
         put64(buf, f.end - f.start);
         if (pidx == 0) put_uleb(buf, 0);
-        else { put_uleb(buf, 8); put64(buf, lsda_addr); }
+        else {
+            // "zPLR" FDE augmentation data is the concatenation of each block's encoded value with **no** per-block
+            // length prefix (libunwind reads the LSDA straight from the start of the augmentation data and skips to
+            // the end of it; the personality comes from the CIE). An extra length byte in front of the LSDA shifted
+            // it by one byte, so il2cpp's personality received a garbage LSDA pointer and crashed on the first
+            // exception the game raised.
+            put_uleb(buf, 8);                   // augmentation data length: the LSDA pointer only
+            put64(buf, lsda_addr);              // L: LSDA pointer, encoded as absptr by the CIE
+        }
         buf.insert(buf.end(), ins.begin(), ins.end());
         pad8(buf, at);
         patch_len(buf, at);
@@ -261,15 +322,29 @@ inline bool register_parsed(const UnwindInfo& ui, const uint8_t* text_base, cons
     if (opt.dry_run) { res.registered = fde_off.size() + inplace.size(); return true; }
 
     typedef void (*reg_fn)(const void*);
-    auto add_section = reinterpret_cast<reg_fn>(dlsym(RTLD_DEFAULT, "__unw_add_dynamic_eh_frame_section"));
-    auto add_fde = reinterpret_cast<reg_fn>(dlsym(RTLD_DEFAULT, "__unw_add_dynamic_fde"));
-    auto reg_frame = reinterpret_cast<reg_fn>(dlsym(RTLD_DEFAULT, "__register_frame"));
-    fprintf(stderr, "[FDE] unwinder API: __unw_add_dynamic_eh_frame_section=%p __unw_add_dynamic_fde=%p __register_frame=%p\n",
-            reinterpret_cast<void*>(add_section), reinterpret_cast<void*>(add_fde), reinterpret_cast<void*>(reg_frame));
-    reg_fn single = reg_frame ? reg_frame : add_fde;
+    // Link-time references, not dlsym: the loader links libunwind.a statically (its _Unwind_RaiseException is a local
+    // symbol), while bionic's libc.so also exports __register_frame. Registering through the platform copy put every
+    // guest FDE into a table that the unwinder driven by our own __cxa_throw never consults, so the first exception a
+    // guest raised walked straight out of the image, no landing pad was ever found and the process terminated.
+    auto add_section = reinterpret_cast<reg_fn>(&__unw_add_dynamic_eh_frame_section);
+    auto add_fde = reinterpret_cast<reg_fn>(&__unw_add_dynamic_fde);
+    auto reg_frame = reinterpret_cast<reg_fn>(&__register_frame);
+    auto owner = [](const void* p) -> const char* {
+        Dl_info di{};
+        return (p && dladdr(p, &di) && di.dli_fname) ? di.dli_fname : "-";
+    };
+    fprintf(stderr, "[FDE] unwinder API: section=%p (%s) fde=%p (%s) register_frame=%p (%s)\n",
+            reinterpret_cast<const void*>(add_section), owner(reinterpret_cast<const void*>(add_section)),
+            reinterpret_cast<const void*>(add_fde), owner(reinterpret_cast<const void*>(add_fde)),
+            reinterpret_cast<const void*>(reg_frame), owner(reinterpret_cast<const void*>(reg_frame)));
+    reg_fn single = add_fde ? add_fde : reg_frame;   // per-FDE API is exact; __register_frame may expect a whole section
 
     t0 = now_ms();
-    if (add_section && !fde_off.empty()) {
+    // Per-FDE registration is the only one that works: __unw_add_dynamic_eh_frame_section accepts our buffer but the
+    // unwinder never consults it, so every exception the guest raised walked out of the image and the process
+    // terminated. LOADER_FDE_SECTION=1 restores the old behaviour for comparison.
+    const bool prefer_section = getenv("LOADER_FDE_SECTION") != nullptr;
+    if (prefer_section && add_section && !fde_off.empty()) {
         add_section(base); // CIEs then FDEs, zero-terminated
         res.api = "__unw_add_dynamic_eh_frame_section";
     } else if (single) {
@@ -290,6 +365,43 @@ inline bool register_parsed(const UnwindInfo& ui, const uint8_t* text_base, cons
             "parse %.1f ms, build %.1f ms (%zu bytes at %p), register %.1f ms\n",
             res.registered, res.total, res.synthesized, res.dwarf_inplace, res.skipped_none, res.skipped_other, res.api,
             res.parse_ms, res.build_ms, buf.size(), mem, res.register_ms);
+    return true;
+}
+
+// One frameless row (CFA = sp, return address left in x30) for a range of generated code that never moves sp: the
+// shim trampoline stubs are entered with `bl` and branch on, so the guest's return address is still x30. Without an
+// FDE the unwinder stops at such a frame, which is what made every exception raised inside a shim terminate.
+inline bool register_frameless_range(uintptr_t lo, uintptr_t hi) {
+    if (!lo || hi <= lo) return false;
+    std::vector<uint8_t> b;
+    size_t cie = 0;
+    put32(b, 0); put32(b, 0);            // length (patched), CIE id
+    b.push_back(1);                      // version
+    b.push_back(0);                      // augmentation ""
+    put_uleb(b, 4);                      // code alignment
+    put_sleb(b, -8);                     // data alignment
+    b.push_back(30);                     // return address register = x30
+    b.push_back(0x0c); put_uleb(b, 31); put_uleb(b, 0);  // def_cfa sp, 0
+    pad8(b, cie); patch_len(b, cie);
+    size_t fde = b.size();
+    put32(b, 0);
+    put32(b, static_cast<uint32_t>(fde + 4 - cie));
+    put64(b, lo);
+    put64(b, hi - lo);
+    pad8(b, fde); patch_len(b, fde);
+    b.insert(b.end(), 4, 0);
+
+    size_t map_size = (b.size() + 4095) & ~size_t(4095);
+    void* mem = mmap(nullptr, map_size, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+    if (mem == MAP_FAILED) return false;
+    std::memcpy(mem, b.data(), b.size());
+
+    typedef void (*reg_fn)(const void*);
+    auto add_fde = reinterpret_cast<reg_fn>(&__unw_add_dynamic_fde);
+    auto reg_frame = reinterpret_cast<reg_fn>(&__register_frame);
+    reg_fn single = add_fde ? add_fde : reg_frame;
+    if (!single) return false;
+    single(static_cast<const uint8_t*>(mem) + fde);
     return true;
 }
 

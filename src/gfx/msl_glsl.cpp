@@ -619,7 +619,13 @@ private:
     }
 
     // ---- references ----
-    std::string block_word_fn(const std::string& block) { return prefix_ + block + "_w"; }
+    // GLSL reserves identifiers containing "__", and the driver refuses to compile a shader that uses one. Unity's
+    // buffer/sampler names can already start with '_', so the vs_/fs_ prefix turns them into a double underscore.
+    static std::string ident(std::string s) {
+        for (size_t p; (p = s.find("__")) != std::string::npos;) s.erase(p, 1);
+        return s;
+    }
+    std::string block_word_fn(const std::string& block) { return ident(prefix_ + block + "_w"); }
 
     // GLSL expression reading a leaf value of Metal type `type` at byte offset expression `off` of `block`.
     std::string read_leaf(const std::string& block, const TypeInfo& ti, const std::string& off) {
@@ -659,7 +665,7 @@ private:
         const std::string& block = toks_[i].s;
         const Struct* st = &structs_[blocks_[block]];
         used_blocks_.insert(block);
-        std::string fname = prefix_ + block, off = "0";
+        std::string fname = ident(prefix_ + block), off = "0";
         std::vector<std::string> args;
         size_t p = i + 1;
         TypeInfo leaf;
@@ -698,7 +704,8 @@ private:
     }
 
     std::string sampler_uniform(const Texture& t, int sampler, bool compare) {
-        std::string u = prefix_ + t.name + (sampler >= 0 ? "_s" + std::to_string(sampler) : std::string("_r")) + (compare ? "_cmp" : "");
+        std::string u = ident(prefix_ + t.name + (sampler >= 0 ? "_s" + std::to_string(sampler) : std::string("_r")) +
+                              (compare ? "_cmp" : ""));
         if (!pairs_.count(u)) {
             SamplerUse su;
             su.uniform = u;
@@ -879,6 +886,27 @@ public:
         std::string out;
         for (size_t i = b; i < e; ++i) {
             const Tok& t = toks_[i];
+            // Metal also declares sampler state inside functions, and often inside their blocks:
+            //   constexpr sampler SamplerState_Linear_Repeat(coord::normalized, address::repeat, filter::linear);
+            // GLSL has no such declaration (a sampler object carries its texture's filter and address mode), so drop the
+            // declaration and remember the name; sample() calls then resolve it through samplers_.
+            if (t.k == Tok::Id && (t.s == "constexpr" || t.s == "constant" || t.s == "static")) {
+                const size_t q = next_sig(toks_, i + 1);
+                if (q < toks_.size() && toks_[q].s == "sampler") {
+                    const size_t nm = next_sig(toks_, q + 1);
+                    if (nm < toks_.size() && toks_[nm].k == Tok::Id) samplers_[toks_[nm].s] = 0;
+                    size_t j = i;
+                    int depth = 0;
+                    for (; j < toks_.size(); ++j) {
+                        const std::string& x = toks_[j].s;
+                        if (x == "(" || x == "{") ++depth;
+                        else if (x == ")" || x == "}") --depth;
+                        else if (x == ";" && depth == 0) break;
+                    }
+                    i = j;
+                    continue;
+                }
+            }
             if (t.k == Tok::Num) {
                 std::string n = t.s;
                 if (!n.empty() && (n.back() == 'h' || n.back() == 'H') && n.find_first_of("xX") == std::string::npos) n.pop_back();
@@ -1128,7 +1156,7 @@ private:
         if (!err_.empty()) return false;
 
         std::ostringstream g;
-        g << "#version 320 es\n";
+        g << gl_version_line();
         g << "precision highp float;\nprecision highp int;\nprecision highp sampler2D;\nprecision highp sampler3D;\n"
              "precision highp samplerCube;\nprecision highp sampler2DArray;\nprecision highp sampler2DShadow;\n"
              "precision highp samplerCubeShadow;\nprecision highp sampler2DArrayShadow;\nprecision highp usampler2D;\n"
@@ -1138,7 +1166,7 @@ private:
             const Struct& st = structs_[blocks_[b]];
             int vecs = (st.size + 15) / 16;
             if (vecs < 1) vecs = 1;
-            std::string bn = prefix_ + b;
+            std::string bn = ident(prefix_ + b);
             g << "layout(std140) uniform " << bn << "_block { uvec4 " << bn << "_u[" << vecs << "]; };\n";
             g << "uint " << block_word_fn(b) << "(int o) { return " << bn << "_u[o >> 4][(o >> 2) & 3]; }\n";
             BlockUse bu;

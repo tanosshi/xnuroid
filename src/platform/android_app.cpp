@@ -494,6 +494,39 @@ void refresh_rotation(android_app* app) {
     if (g_rotation.exchange(r) != r) __android_log_print(ANDROID_LOG_INFO, kTag, "display rotation %d", r * 90);
 }
 
+// Display.getRealMetrics(): the display's size in its current rotation. APP_CMD_INIT_WINDOW can arrive while the
+// window is still mid-layout (a 1080x2424 display reported 1080x481 there), and the guest reads UIScreen
+// nativeBounds/drawableSize once at startup, so the window size alone must not decide the guest's screen.
+bool display_size(android_app* app, int& w, int& h) {
+    JNIEnv* env = nullptr;
+    if (!g_vm || g_vm->AttachCurrentThread(&env, nullptr) != JNI_OK) return false;
+    if (!g_display) refresh_rotation(app);   // creates g_display as a side effect
+    if (!g_display || env->PushLocalFrame(8) != JNI_OK) return false;
+    bool ok = false;
+    jclass dm_class = env->FindClass("android/util/DisplayMetrics");
+    jclass display_class = env->FindClass("android/view/Display");
+    jmethodID dm_ctor = env->GetMethodID(dm_class, "<init>", "()V");
+    jmethodID real = env->GetMethodID(display_class, "getRealMetrics", "(Landroid/util/DisplayMetrics;)V");
+    if (!env->ExceptionCheck() && dm_ctor && real) {
+        jobject dm = env->NewObject(dm_class, dm_ctor);
+        if (!env->ExceptionCheck() && dm) {
+            env->CallVoidMethod(g_display, real, dm);
+            if (!env->ExceptionCheck()) {
+                jint pw = env->GetIntField(dm, env->GetFieldID(dm_class, "widthPixels", "I"));
+                jint ph = env->GetIntField(dm, env->GetFieldID(dm_class, "heightPixels", "I"));
+                if (!env->ExceptionCheck() && pw > 0 && ph > 0) {
+                    w = pw;
+                    h = ph;
+                    ok = true;
+                }
+            }
+        }
+    }
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    env->PopLocalFrame(nullptr);
+    return ok;
+}
+
 // UI thread: hides the system bars (a swipe shows them transiently) and reports their full extent, the display cutout
 // and the mandatory gesture areas (the home-indicator analogue) to the guest as safe-area insets. Root insets exist
 // once the window is attached, i.e. by the first focus.
@@ -563,7 +596,28 @@ void on_app_cmd(android_app* app, int32_t cmd) {
                 g_window = app->window;
                 ++g_window_gen;
                 if (!g_loader_started) {   // the guest screen is fixed once the engine starts; the renderer owns the window
-                    host_set_screen_size(ANativeWindow_getWidth(app->window), ANativeWindow_getHeight(app->window));
+                    // The surface can arrive before the activity has finished rotating: a 2424x1080 display reported
+                    // 1080x481 here, and the guest samples UIScreen nativeBounds once at startup, so the whole game
+                    // then laid itself out for a 2.25:1 surface. Wait for the window to reach the display's size.
+                    int w = ANativeWindow_getWidth(app->window), h = ANativeWindow_getHeight(app->window);
+                    int dw = 0, dh = 0;
+                    const bool have_display = display_size(app, dw, dh);
+                    for (int i = 0; i < 100; ++i) {   // up to a second
+                        const int nw = ANativeWindow_getWidth(app->window), nh = ANativeWindow_getHeight(app->window);
+                        if (nw > 0 && nh > 0) {
+                            w = nw;
+                            h = nh;
+                        }
+                        if (have_display && dw > 0 && dh > 0 && w == dw && h == dh) break;
+                        usleep(10000);
+                    }
+                    fprintf(stderr, "[APP] window %dx%d, display %dx%d%s\n", w, h, dw, dh,
+                            have_display ? "" : " (display query failed)");
+                    if (have_display && dw > 0 && dh > 0) {
+                        w = dw;
+                        h = dh;
+                    }
+                    host_set_screen_size(w, h);
                     show_boot_frame(app->window);
                 }
                 start_loader();

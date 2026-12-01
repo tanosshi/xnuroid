@@ -161,6 +161,17 @@ bool decode_image(const uint8_t* p, size_t n, Bitmap& out) {
 Class C_UIImage, C_CGImageRef, C_CGColorSpace, C_CGContext, C_CGDataProvider, C_CGColor, C_CGFont, C_CGGradient, C_CGPath;
 struct ImageExt : Ext { std::shared_ptr<Bitmap> bmp; int orientation = 0; double scale = 1; id cg = nullptr; ~ImageExt() override { release(cg); } };
 struct CGImageExt : Ext { std::shared_ptr<Bitmap> bmp; };
+
+// A path in user space: subpaths of straight segments. Curves and arcs are flattened as they are added, which keeps the
+// rasterizer a polygon scan converter (and is what CoreGraphics does internally anyway).
+struct Subpath { std::vector<CGPoint> pts; bool closed = false; };
+struct Path {
+    std::vector<Subpath> subs;
+    CGPoint cur{0, 0};
+    bool have = false;
+};
+struct PathExt : Ext { Path p; };
+
 struct ContextExt : Ext {
     Bitmap bmp;
     int bpp = 4;
@@ -172,7 +183,16 @@ struct ContextExt : Ext {
     int order = 0;                // byte order of a pixel in the backing store, from the bitmap info (kPixelOrder)
     std::vector<uint8_t> own;     // the backing store of a context made without one, when its order is not RGBA
     double fill[4] = {0, 0, 0, 1};
+    double stroke[4] = {0, 0, 0, 1};
+    double lw = 1, alpha = 1, font_size = 12;
+    int cap = 0, join = 0;            // kCGLineCap / kCGLineJoin
     CGPoint text_pos{0, 0};
+    Path path;                        // the path drawing ops accumulate into
+    std::vector<CGAffineTransform> gstack;
+    bool clip_on = false;
+    std::vector<uint8_t> clip;        // 1 = inside, one byte per pixel, bottom-up rows
+    std::vector<uint8_t> td;          // top-down copy handed to the compositor
+    bool td_dirty = true;
 };
 // Drawing goes to bmp; a context created over the caller's memory mirrors it there, where the caller reads it.
 // Where R, G, B and A sit in a pixel: RGBA (alpha last), BGRA (alpha first, 32-bit little endian: the native iOS
@@ -598,6 +618,974 @@ namespace app {
 
 static id* cg_const(const char* s) { id* slot = new id; *slot = str_new(s); return slot; }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Rasterizer: paths, filling, stroking, gradients. Device space is (x right, row down); a context's CTM maps user
+// space to it, so a UIKit context (row = scale*y) and a CoreGraphics context (row = h - y) differ only by the CTM.
+// ---------------------------------------------------------------------------------------------------------------
+namespace {
+
+inline Path* path_of(id p) { return p && has_header(p) ? &ext_get<PathExt>(p)->p : nullptr; }
+
+void path_move_impl(Path* p, CGPoint q) {
+    Subpath s;
+    s.pts.push_back(q);
+    p->subs.push_back(std::move(s));
+    p->cur = q;
+    p->have = true;
+}
+void path_line_impl(Path* p, CGPoint q) {
+    if (p->subs.empty() || p->subs.back().closed) path_move_impl(p, p->have ? p->cur : q);
+    Subpath& s = p->subs.back();
+    if (s.pts.empty()) s.pts.push_back(p->have ? p->cur : q);
+    s.pts.push_back(q);
+    p->cur = q;
+    p->have = true;
+}
+
+// device-space polygon: points in (x pixel, row) space plus its winding area
+struct DevPoly { std::vector<CGPoint> pts; bool closed = false; };
+
+CGPoint to_dev(const CGAffineTransform& m, CGPoint p, int h) {
+    return {m.a * p.x + m.c * p.y + m.tx, h - (m.b * p.x + m.d * p.y + m.ty)};
+}
+
+void dev_polys(const std::vector<Subpath>& subs, const CGAffineTransform& m, int h, std::vector<DevPoly>& out) {
+    for (const Subpath& s : subs) {
+        if (s.pts.size() < 2) continue;
+        DevPoly p;
+        p.closed = s.closed;
+        p.pts.reserve(s.pts.size());
+        for (const CGPoint& q : s.pts) p.pts.push_back(to_dev(m, q, h));
+        out.push_back(std::move(p));
+    }
+}
+
+struct Cover { int x0 = 0, y0 = 0, w = 0, h = 0; std::vector<float> c; };
+
+// Fractional-coverage span accumulation: the sub-pixel ends of [xa, xb) add their part to the edge pixels and the
+// interior adds a full sample. Four sub-scanlines per row give vertical antialiasing too.
+void add_span(Cover& cv, int row, double xa, double xb, float wgt) {
+    xa = std::max(xa, -1.0);
+    xb = std::min(xb, double(cv.w) + 1.0);
+    if (xb <= xa) return;
+    const int ia = static_cast<int>(std::floor(xa)), ib = static_cast<int>(std::floor(xb));
+    float* dst = cv.c.data() + static_cast<size_t>(row) * cv.w;
+    if (ia == ib) {
+        if (ia >= 0 && ia < cv.w) dst[ia] += static_cast<float>(xb - xa) * wgt;
+        return;
+    }
+    if (ia >= 0 && ia < cv.w) dst[ia] += static_cast<float>(ia + 1 - xa) * wgt;
+    for (int x = std::max(ia + 1, 0); x < std::min(ib, cv.w); ++x) dst[x] += wgt;
+    if (ib >= 0 && ib < cv.w) dst[ib] += static_cast<float>(xb - ib) * wgt;
+}
+}  // namespace
+
+namespace {
+
+void raster(const std::vector<DevPoly>& polys, int pw, int ph, bool evenodd, Cover& out) {
+    out = Cover{};
+    if (polys.empty()) return;
+    double minx = 1e30, miny = 1e30, maxx = -1e30, maxy = -1e30;
+    for (const DevPoly& p : polys)
+        for (const CGPoint& q : p.pts) {
+            minx = std::min(minx, q.x); maxx = std::max(maxx, q.x);
+            miny = std::min(miny, q.y); maxy = std::max(maxy, q.y);
+        }
+    const int x0 = std::max(0, static_cast<int>(std::floor(minx))), x1 = std::min(pw, static_cast<int>(std::ceil(maxx)) + 1);
+    const int y0 = std::max(0, static_cast<int>(std::floor(miny))), y1 = std::min(ph, static_cast<int>(std::ceil(maxy)) + 1);
+    if (x1 <= x0 || y1 <= y0) return;
+    out.x0 = x0; out.y0 = y0; out.w = x1 - x0; out.h = y1 - y0;
+    out.c.assign(static_cast<size_t>(out.w) * out.h, 0.f);
+    const int SS = 4;
+    struct Hit { double x; int dir; };
+    std::vector<Hit> hits;
+    for (int yy = 0; yy < out.h; ++yy) {
+        for (int s = 0; s < SS; ++s) {
+            const double sy = y0 + yy + (s + 0.5) / SS;
+            hits.clear();
+            for (const DevPoly& poly : polys) {
+                const size_t n = poly.pts.size();
+                if (n < 2) continue;
+                for (size_t i = 0; i < n; ++i) {
+                    const CGPoint& a = poly.pts[i];
+                    const CGPoint& b = poly.pts[(i + 1) % n];
+                    if (a.y == b.y) continue;
+                    if ((a.y <= sy && b.y > sy) || (b.y <= sy && a.y > sy)) {
+                        const double t = (sy - a.y) / (b.y - a.y);
+                        hits.push_back({a.x + t * (b.x - a.x), b.y > a.y ? 1 : -1});
+                    }
+                }
+            }
+            if (hits.size() < 2) continue;
+            std::sort(hits.begin(), hits.end(), [](const Hit& l, const Hit& r) { return l.x < r.x; });
+            int wind = 0;
+            for (size_t k = 0; k + 1 < hits.size(); ++k) {
+                if (evenodd) {
+                    if (k % 2 == 0) add_span(out, yy, hits[k].x - x0, hits[k + 1].x - x0, 1.f / SS);
+                } else {
+                    wind += hits[k].dir;
+                    if (wind != 0) add_span(out, yy, hits[k].x - x0, hits[k + 1].x - x0, 1.f / SS);
+                }
+            }
+        }
+    }
+}
+
+// Composite a coverage mask in `col` (straight alpha) over the context's premultiplied bitmap.
+void paint_cover(ContextExt* e, const Cover& cv, const double col[4], double alpha) {
+    if (!e || cv.w <= 0) return;
+    const double A = std::clamp(col[3] * alpha, 0.0, 1.0) * 255.0;
+    if (A <= 0.5) return;
+    const int W = e->bmp.w;
+    for (int yy = 0; yy < cv.h; ++yy) {
+        const int row = cv.y0 + yy;
+        if (row < 0 || row >= e->bmp.h) continue;
+        uint8_t* d = e->bmp.rgba.data() + static_cast<size_t>(row) * W * 4 + static_cast<size_t>(cv.x0) * 4;
+        const float* crow = cv.c.data() + static_cast<size_t>(yy) * cv.w;
+        for (int xx = 0; xx < cv.w; ++xx, d += 4) {
+            float c = crow[xx];
+            if (c <= 0.002f) continue;
+            if (c > 1.f) c = 1.f;
+            if (e->clip_on) {
+                const size_t idx = static_cast<size_t>(row) * W + cv.x0 + xx;
+                if (idx >= e->clip.size() || !e->clip[idx]) continue;
+            }
+            const double a = c * A;
+            d[0] = static_cast<uint8_t>(std::min(255.0, col[0] * a + d[0] * (255 - a) / 255));
+            d[1] = static_cast<uint8_t>(std::min(255.0, col[1] * a + d[1] * (255 - a) / 255));
+            d[2] = static_cast<uint8_t>(std::min(255.0, col[2] * a + d[2] * (255 - a) / 255));
+            d[3] = static_cast<uint8_t>(std::min(255.0, a + d[3] * (255 - a) / 255));
+        }
+    }
+    e->td_dirty = true;
+}
+
+void fill_subs(ContextExt* e, const std::vector<Subpath>& subs, bool evenodd, const double col[4], double alpha) {
+    if (!e) return;
+    std::vector<DevPoly> polys;
+    dev_polys(subs, e->ctm, e->bmp.h, polys);
+    Cover cv;
+    raster(polys, e->bmp.w, e->bmp.h, evenodd, cv);
+    paint_cover(e, cv, col, alpha);
+}
+}  // namespace
+
+namespace {
+
+void add_poly(std::vector<DevPoly>& out, std::vector<CGPoint> pts) {
+    if (pts.size() < 3) return;
+    double a = 0;
+    for (size_t i = 0; i < pts.size(); ++i) {
+        const CGPoint& u = pts[i];
+        const CGPoint& v = pts[(i + 1) % pts.size()];
+        a += u.x * v.y - v.x * u.y;
+    }
+    if (a < 0) std::reverse(pts.begin(), pts.end());   // one winding, so overlapping pieces union under nonzero
+    DevPoly p;
+    p.closed = true;
+    p.pts = std::move(pts);
+    out.push_back(std::move(p));
+}
+void add_disc(std::vector<DevPoly>& out, CGPoint c, double r) {
+    std::vector<CGPoint> pts;
+    pts.reserve(16);
+    for (int i = 0; i < 16; ++i) {
+        const double a = 2 * M_PI * i / 16;
+        pts.push_back({c.x + r * std::cos(a), c.y + r * std::sin(a)});
+    }
+    add_poly(out, std::move(pts));
+}
+
+// A stroke is the union of one quad per segment plus a disc at every vertex (round join) and at the ends for a round
+// cap. Thick enough to read on screen, and it handles every transform because it runs in device space.
+void stroke_one(const DevPoly& p, double hw, int cap, std::vector<DevPoly>& out) {
+    const auto& v = p.pts;
+    for (size_t i = 0; i + 1 < v.size(); ++i) {
+        const double dx = v[i + 1].x - v[i].x, dy = v[i + 1].y - v[i].y;
+        const double len = std::sqrt(dx * dx + dy * dy);
+        if (len < 1e-9) continue;
+        const double nx = -dy / len * hw, ny = dx / len * hw;
+        add_poly(out, {{v[i].x + nx, v[i].y + ny}, {v[i + 1].x + nx, v[i + 1].y + ny},
+                       {v[i + 1].x - nx, v[i + 1].y - ny}, {v[i].x - nx, v[i].y - ny}});
+    }
+    for (size_t i = 1; i + 1 < v.size(); ++i) add_disc(out, v[i], hw);
+    if (p.closed && v.size() > 2) { add_disc(out, v.front(), hw); add_disc(out, v.back(), hw); }
+    if (cap != 0) {   // round or square: a disc is close enough for both at this size
+        add_disc(out, v.front(), hw);
+        add_disc(out, v.back(), hw);
+    }
+}
+
+void stroke_subs(ContextExt* e, const std::vector<Subpath>& subs, const double col[4], double alpha) {
+    if (!e) return;
+    const double scale = std::sqrt(std::fabs(e->ctm.a * e->ctm.d - e->ctm.b * e->ctm.c));
+    const double hw = std::max(e->lw * scale, 0.75) / 2;
+    std::vector<DevPoly> path, out;
+    dev_polys(subs, e->ctm, e->bmp.h, path);
+    for (const DevPoly& p : path) stroke_one(p, hw, e->cap, out);
+    Cover cv;
+    raster(out, e->bmp.w, e->bmp.h, false, cv);
+    paint_cover(e, cv, col, alpha);
+}
+
+struct Stop { double loc; double c[4]; };
+struct GradExt : Ext { std::vector<Stop> stops; };
+
+void sample_stops(const GradExt* g, double t, double out[4]) {
+    out[0] = out[1] = out[2] = 0; out[3] = 0;
+    if (!g || g->stops.empty()) return;
+    if (t <= g->stops.front().loc) { for (int i = 0; i < 4; ++i) out[i] = g->stops.front().c[i]; return; }
+    if (t >= g->stops.back().loc) { for (int i = 0; i < 4; ++i) out[i] = g->stops.back().c[i]; return; }
+    for (size_t i = 0; i + 1 < g->stops.size(); ++i) {
+        const Stop& a = g->stops[i];
+        const Stop& b = g->stops[i + 1];
+        if (t >= a.loc && t <= b.loc) {
+            const double span = b.loc - a.loc;
+            const double f = span > 1e-9 ? (t - a.loc) / span : 0;
+            for (int k = 0; k < 4; ++k) out[k] = a.c[k] + (b.c[k] - a.c[k]) * f;
+            return;
+        }
+    }
+}
+
+// One gradient shade over the whole clip region. `start`/`end` are already in device space.
+void shade(ContextExt* e, const GradExt* g, CGPoint s, CGPoint t, double r0, double r1, int options, double alpha) {
+    if (!e || !g || g->stops.empty()) return;
+    int x0 = 0, y0 = 0, x1 = e->bmp.w, y1 = e->bmp.h;
+    if (e->clip_on) {
+        x0 = x1; y0 = y1; int ex = -1, ey = -1;
+        for (int y = 0; y < e->bmp.h; ++y)
+            for (int x = 0; x < e->bmp.w; ++x)
+                if (e->clip[static_cast<size_t>(y) * e->bmp.w + x]) { x0 = std::min(x0, x); x1 = std::max(ex < 0 ? x : ex, x); y0 = std::min(y0, y); ey = std::max(ey, y); ex = std::max(ex, x); }
+        if (ex < 0) return;
+        x1 = ex + 1; y1 = ey + 1;
+    }
+    const double dx = t.x - s.x, dy = t.y - s.y;
+    const double len2 = dx * dx + dy * dy;
+    const bool radial = r0 >= 0;
+    if (!radial && len2 < 1e-9) return;
+    for (int y = std::max(0, y0); y < std::min(e->bmp.h, y1); ++y) {
+        uint8_t* d = e->bmp.rgba.data() + static_cast<size_t>(y) * e->bmp.w * 4;
+        for (int x = std::max(0, x0); x < std::min(e->bmp.w, x1); ++x) {
+            if (e->clip_on && !e->clip[static_cast<size_t>(y) * e->bmp.w + x]) continue;
+            const double px = x + 0.5, py = y + 0.5;
+            double tt;
+            if (radial) {
+                const double dist = std::hypot(px - s.x, py - s.y);
+                tt = (r1 - r0) > 1e-9 ? (dist - r0) / (r1 - r0) : 1;
+            } else {
+                tt = ((px - s.x) * dx + (py - s.y) * dy) / len2;
+            }
+            if (tt < 0) { if (!(options & 1)) continue; tt = 0; }
+            if (tt > 1) { if (!(options & 2)) continue; tt = 1; }
+            double c[4];
+            sample_stops(g, tt, c);
+            const double a = std::clamp(c[3] * alpha, 0.0, 1.0) * 255.0;
+            if (a <= 0.5) continue;
+            uint8_t* p = d + static_cast<size_t>(x) * 4;
+            p[0] = static_cast<uint8_t>(std::min(255.0, c[0] * a + p[0] * (255 - a) / 255));
+            p[1] = static_cast<uint8_t>(std::min(255.0, c[1] * a + p[1] * (255 - a) / 255));
+            p[2] = static_cast<uint8_t>(std::min(255.0, c[2] * a + p[2] * (255 - a) / 255));
+            p[3] = static_cast<uint8_t>(std::min(255.0, a + p[3] * (255 - a) / 255));
+        }
+    }
+    e->td_dirty = true;
+}
+}  // namespace
+
+namespace {
+struct CGColorExt : Ext { double c[4] = {0, 0, 0, 1}; };
+
+// The UIGraphics current-context stack. Drawing happens on the loader thread, but a nested context can be pushed from
+// a block, so keep it locked.
+std::mutex g_ui_mu;
+std::vector<id> g_ui_stack;
+}  // namespace
+
+id cg_color(double r, double g, double b, double a) {
+    id c = alloc(C_CGColor);
+    auto* e = ext_get<CGColorExt>(c);
+    e->c[0] = r; e->c[1] = g; e->c[2] = b; e->c[3] = a;
+    return autorelease(c);
+}
+
+// A UIKit-style context: `scale` pixels per point, origin top-left (row = scale * y).
+id cg_bitmap_context(int w, int h, double scale) {
+    if (w <= 0 || h <= 0) { w = std::max(w, 1); h = std::max(h, 1); }
+    id c = alloc(C_CGContext);
+    auto* e = ext_get<ContextExt>(c);
+    e->bmp.w = w;
+    e->bmp.h = h;
+    e->bmp.rgba.assign(static_cast<size_t>(w) * h * 4, 0);
+    e->ctm = {scale, 0, 0, -scale, 0, static_cast<double>(h)};
+    return autorelease(c);
+}
+
+bool cg_context_pixels(id ctx, const uint8_t** rgba, int* w, int* h) {
+    auto* e = ext_as<ContextExt>(ctx);
+    if (!e || e->bmp.w <= 0) return false;
+    const int W = e->bmp.w, H = e->bmp.h;
+    if (e->td_dirty) {
+        e->td = e->bmp.rgba;   // rows already run top-down, so this is the compositor's order as-is
+        e->td_dirty = false;
+    }
+    if (rgba) *rgba = e->td.data();
+    if (w) *w = W;
+    if (h) *h = H;
+    return true;
+}
+
+void path_move(id p, CGPoint q) { if (Path* x = path_of(p)) path_move_impl(x, q); }
+void path_line(id p, CGPoint q) { if (Path* x = path_of(p)) path_line_impl(x, q); }
+void path_close(id p) {
+    Path* x = path_of(p);
+    if (!x || x->subs.empty()) return;
+    x->subs.back().closed = true;
+    x->subs.push_back({});        // a later segment starts a new subpath
+    x->subs.pop_back();
+    x->have = false;
+}
+void path_clear(id p) { if (Path* x = path_of(p)) *x = Path{}; }
+bool path_empty(id p) { Path* x = path_of(p); return !x || x->subs.empty(); }
+
+void path_curve(id p, CGPoint c1, CGPoint c2, CGPoint to) {
+    Path* x = path_of(p);
+    if (!x) return;
+    if (x->subs.empty() || x->have == false) path_move_impl(x, x->have ? x->cur : to);
+    if (x->subs.empty()) return;
+    const CGPoint p0 = x->subs.back().pts.back();
+    const int N = 24;
+    for (int i = 1; i <= N; ++i) {
+        const double t = static_cast<double>(i) / N, u = 1 - t;
+        const CGPoint q{u * u * u * p0.x + 3 * u * u * t * c1.x + 3 * u * t * t * c2.x + t * t * t * to.x,
+                        u * u * u * p0.y + 3 * u * u * t * c1.y + 3 * u * t * t * c2.y + t * t * t * to.y};
+        path_line_impl(x, q);
+    }
+}
+
+void path_quad(id p, CGPoint c, CGPoint to) {
+    Path* x = path_of(p);
+    if (!x) return;
+    if (x->subs.empty()) path_move_impl(x, x->have ? x->cur : to);
+    if (x->subs.empty()) return;
+    const CGPoint p0 = x->subs.back().pts.back();
+    const int N = 20;
+    for (int i = 1; i <= N; ++i) {
+        const double t = static_cast<double>(i) / N, u = 1 - t;
+        path_line_impl(x, {u * u * p0.x + 2 * u * t * c.x + t * t * to.x, u * u * p0.y + 2 * u * t * c.y + t * t * to.y});
+    }
+}
+
+void path_arc(id p, double cx, double cy, double r, double a0, double a1, bool clockwise) {
+    Path* x = path_of(p);
+    if (!x || r <= 0) return;
+    double sweep = a1 - a0;
+    if (clockwise) { while (sweep > 0) sweep -= 2 * M_PI; }
+    else { while (sweep < 0) sweep += 2 * M_PI; }
+    const int N = std::max(2, static_cast<int>(std::fabs(sweep) / (M_PI / 24)) + 1);
+    const CGPoint start{cx + r * std::cos(a0), cy + r * std::sin(a0)};
+    if (x->subs.empty()) path_move_impl(x, start);
+    else path_line_impl(x, start);   // CoreGraphics joins the current point to the arc's start
+    for (int i = 1; i <= N; ++i) {
+        const double a = a0 + sweep * i / N;
+        path_line_impl(x, {cx + r * std::cos(a), cy + r * std::sin(a)});
+    }
+}
+
+void path_rect(id p, CGRect r) {
+    Path* x = path_of(p);
+    if (!x) return;
+    Subpath s;
+    s.closed = true;
+    s.pts = {{r.origin.x, r.origin.y}, {r.origin.x + r.size.width, r.origin.y},
+             {r.origin.x + r.size.width, r.origin.y + r.size.height}, {r.origin.x, r.origin.y + r.size.height}};
+    x->subs.push_back(std::move(s));
+    x->have = false;
+}
+
+void path_ellipse(id p, CGRect r) {
+    Path* x = path_of(p);
+    if (!x) return;
+    const double cx = r.origin.x + r.size.width / 2, cy = r.origin.y + r.size.height / 2;
+    const double rx = std::fabs(r.size.width) / 2, ry = std::fabs(r.size.height) / 2;
+    Subpath s;
+    s.closed = true;
+    for (int i = 0; i < 40; ++i) {
+        const double a = 2 * M_PI * i / 40;
+        s.pts.push_back({cx + rx * std::cos(a), cy + ry * std::sin(a)});
+    }
+    x->subs.push_back(std::move(s));
+    x->have = false;
+}
+
+void path_round_rect(id p, CGRect r, double radius) {
+    const double rad = std::clamp(radius, 0.0, std::min(std::fabs(r.size.width), std::fabs(r.size.height)) / 2);
+    if (rad < 0.5) { path_rect(p, r); return; }
+    Path* x = path_of(p);
+    if (!x) return;
+    Subpath s;
+    s.closed = true;
+    const double x0 = r.origin.x, y0 = r.origin.y, x1 = x0 + r.size.width, y1 = y0 + r.size.height;
+    struct Corner { double cx, cy, a0; };
+    const Corner cs[4] = {{x1 - rad, y0 + rad, -M_PI / 2}, {x1 - rad, y1 - rad, 0}, {x0 + rad, y1 - rad, M_PI / 2}, {x0 + rad, y0 + rad, M_PI}};
+    for (const Corner& c : cs)
+        for (int i = 0; i <= 8; ++i) {
+            const double a = c.a0 + (M_PI / 2) * i / 8;
+            s.pts.push_back({c.cx + rad * std::cos(a), c.cy + rad * std::sin(a)});
+        }
+    x->subs.push_back(std::move(s));
+    x->have = false;
+}
+
+bool cg_color_components(id c, double out[4]) {
+    auto* e = c ? ext_as<CGColorExt>(c) : nullptr;
+    if (!e) return false;
+    for (int i = 0; i < 4; ++i) out[i] = e->c[i];
+    return true;
+}
+
+id cg_context_image(id ctx) {
+    auto* e = ext_as<ContextExt>(ctx);
+    if (!e) return nullptr;
+    return make_cgimage(std::make_shared<Bitmap>(e->bmp));
+}
+
+id cg_path_new() { return autorelease(alloc(C_CGPath)); }
+
+id uigraphics_begin(CGSize size, double scale) {
+    if (scale <= 0) scale = 2;
+    id ctx = cg_bitmap_context(static_cast<int>(std::lround(size.width * scale)),
+                               static_cast<int>(std::lround(size.height * scale)), scale);
+    retain(ctx);
+    std::lock_guard<std::mutex> l(g_ui_mu);
+    g_ui_stack.push_back(ctx);
+    return ctx;
+}
+
+id uigraphics_current() {
+    std::lock_guard<std::mutex> l(g_ui_mu);
+    return g_ui_stack.empty() ? nullptr : g_ui_stack.back();
+}
+
+id uigraphics_end() {
+    id ctx = nullptr;
+    {
+        std::lock_guard<std::mutex> l(g_ui_mu);
+        if (g_ui_stack.empty()) return nullptr;
+        ctx = g_ui_stack.back();
+        g_ui_stack.pop_back();
+    }
+    auto* e = ext_as<ContextExt>(ctx);
+    id img = nullptr;
+    if (e) {
+        auto b = std::make_shared<Bitmap>();
+        b->w = e->bmp.w;
+        b->h = e->bmp.h;
+        b->rgba = e->bmp.rgba;
+        img = make_uiimage(b, 1);
+    }
+    release(ctx);
+    return img;
+}
+
+void cg_fill_path_obj(id ctx, id path, bool evenodd, const double col[4], double alpha) {
+    ContextExt* e = ext_as<ContextExt>(ctx);
+    Path* p = path_of(path);
+    if (e && p) fill_subs(e, p->subs, evenodd, col, alpha);
+}
+
+void cg_stroke_path_obj(id ctx, id path, const double col[4], double line_width, double alpha) {
+    ContextExt* e = ext_as<ContextExt>(ctx);
+    Path* p = path_of(path);
+    if (!e || !p) return;
+    const double old = e->lw;
+    e->lw = line_width;
+    stroke_subs(e, p->subs, col, alpha);
+    e->lw = old;
+}
+
+void cg_clip_path_obj(id ctx, id path, bool evenodd) {
+    ContextExt* e = ext_as<ContextExt>(ctx);
+    Path* p = path_of(path);
+    if (!e || !p) return;
+    std::vector<DevPoly> polys;
+    dev_polys(p->subs, e->ctm, e->bmp.h, polys);
+    Cover cv;
+    raster(polys, e->bmp.w, e->bmp.h, evenodd, cv);
+    if (e->clip.size() != static_cast<size_t>(e->bmp.w) * e->bmp.h) e->clip.assign(static_cast<size_t>(e->bmp.w) * e->bmp.h, 1);
+    for (int y = 0; y < e->bmp.h; ++y)
+        for (int x = 0; x < e->bmp.w; ++x) {
+            const size_t i = static_cast<size_t>(y) * e->bmp.w + x;
+            bool inside = false;
+            if (x >= cv.x0 && x < cv.x0 + cv.w && y >= cv.y0 && y < cv.y0 + cv.h)
+                inside = cv.c[static_cast<size_t>(y - cv.y0) * cv.w + (x - cv.x0)] > 0.5f;
+            if (!inside) e->clip[i] = 0;
+        }
+    e->clip_on = true;
+}
+
+void uigraphics_push(id ctx) {
+    if (!ctx) return;
+    retain(ctx);
+    std::lock_guard<std::mutex> l(g_ui_mu);
+    g_ui_stack.push_back(ctx);
+}
+
+void uigraphics_pop() {
+    id ctx = nullptr;
+    {
+        std::lock_guard<std::mutex> l(g_ui_mu);
+        if (g_ui_stack.empty()) return;
+        ctx = g_ui_stack.back();
+        g_ui_stack.pop_back();
+    }
+    release(ctx);
+}
+
+namespace {
+
+void rect_into(Path* x, CGRect r) {
+    Subpath s;
+    s.closed = true;
+    s.pts = {{r.origin.x, r.origin.y}, {r.origin.x + r.size.width, r.origin.y},
+             {r.origin.x + r.size.width, r.origin.y + r.size.height}, {r.origin.x, r.origin.y + r.size.height}};
+    x->subs.push_back(std::move(s));
+    x->have = false;
+}
+
+void ellipse_into(Path* x, CGRect r) {
+    const double cx = r.origin.x + r.size.width / 2, cy = r.origin.y + r.size.height / 2;
+    const double rx = std::fabs(r.size.width) / 2, ry = std::fabs(r.size.height) / 2;
+    Subpath s;
+    s.closed = true;
+    for (int i = 0; i < 40; ++i) {
+        const double a = 2 * M_PI * i / 40;
+        s.pts.push_back({cx + rx * std::cos(a), cy + ry * std::sin(a)});
+    }
+    x->subs.push_back(std::move(s));
+    x->have = false;
+}
+
+CGAffineTransform mat_mul(CGAffineTransform a, CGAffineTransform b) {
+    return {a.a * b.a + a.b * b.c, a.a * b.b + a.b * b.d, a.c * b.a + a.d * b.c, a.c * b.b + a.d * b.d,
+            a.tx * b.a + a.ty * b.c + b.tx, a.tx * b.b + a.ty * b.d + b.ty};
+}
+
+CGAffineTransform mat_inv(CGAffineTransform t) {
+    const double det = t.a * t.d - t.b * t.c;
+    if (std::fabs(det) < 1e-12) return {1, 0, 0, 1, 0, 0};
+    const double id = 1 / det;
+    return {t.d * id, -t.b * id, -t.c * id, t.a * id, (t.c * t.ty - t.d * t.tx) * id, (t.b * t.tx - t.a * t.ty) * id};
+}
+
+ContextExt* cxe(id ctx) { return ext_as<ContextExt>(ctx); }
+
+void ctx_begin_path(id ctx) { if (ContextExt* e = ext_as<ContextExt>(ctx)) e->path = Path{}; }
+void ctx_move_to(id ctx, double x, double y) { if (ContextExt* e = ext_as<ContextExt>(ctx)) path_move_impl(&e->path, {x, y}); }
+void ctx_line_to(id ctx, double x, double y) { if (ContextExt* e = ext_as<ContextExt>(ctx)) path_line_impl(&e->path, {x, y}); }
+void ctx_add_rect(id ctx, CGRect r) { if (ContextExt* e = cxe(ctx)) rect_into(&e->path, r); }
+void ctx_add_rects(id ctx, const CGRect* rs, long n) {
+    ContextExt* e = cxe(ctx);
+    if (!e || !rs) return;
+    for (long i = 0; i < n; ++i) rect_into(&e->path, rs[i]);
+}
+void ctx_add_ellipse(id ctx, CGRect r) { if (ContextExt* e = cxe(ctx)) ellipse_into(&e->path, r); }
+void ctx_add_arc(id ctx, double x, double y, double radius, double a0, double a1, int clockwise) {
+    ContextExt* e = cxe(ctx);
+    if (!e) return;
+    double sweep = a1 - a0;
+    if (clockwise) { while (sweep > 0) sweep -= 2 * M_PI; }
+    else { while (sweep < 0) sweep += 2 * M_PI; }
+    const int N = std::max(2, static_cast<int>(std::fabs(sweep) / (M_PI / 24)) + 1);
+    const CGPoint start{x + radius * std::cos(a0), y + radius * std::sin(a0)};
+    if (e->path.subs.empty()) path_move_impl(&e->path, start);
+    else path_line_impl(&e->path, start);
+    for (int i = 1; i <= N; ++i) {
+        const double a = a0 + sweep * i / N;
+        path_line_impl(&e->path, {x + radius * std::cos(a), y + radius * std::sin(a)});
+    }
+}
+void ctx_add_arc_to_point(id ctx, double x1, double y1, double x2, double y2, double radius) {
+    ContextExt* e = cxe(ctx);
+    if (!e || e->path.subs.empty()) return;
+    path_line_impl(&e->path, {x1, y1});   // a corner, rounded only when the radius is large
+    path_line_impl(&e->path, {x2, y2});
+}
+void ctx_add_curve(id ctx, double c1x, double c1y, double c2x, double c2y, double x, double y) {
+    ContextExt* e = cxe(ctx);
+    if (!e) return;
+    if (e->path.subs.empty()) path_move_impl(&e->path, {x, y});
+    if (e->path.subs.empty()) return;
+    const CGPoint p0 = e->path.subs.back().pts.back();
+    const CGPoint c1{c1x, c1y}, c2{c2x, c2y}, p3{x, y};
+    const int N = 24;
+    for (int i = 1; i <= N; ++i) {
+        const double t = static_cast<double>(i) / N, u = 1 - t;
+        path_line_impl(&e->path, {u * u * u * p0.x + 3 * u * u * t * c1.x + 3 * u * t * t * c2.x + t * t * t * p3.x,
+                                  u * u * u * p0.y + 3 * u * u * t * c1.y + 3 * u * t * t * c2.y + t * t * t * p3.y});
+    }
+}
+void ctx_add_quad(id ctx, double cx, double cy, double x, double y) {
+    ContextExt* e = cxe(ctx);
+    if (!e) return;
+    if (e->path.subs.empty()) path_move_impl(&e->path, {x, y});
+    if (e->path.subs.empty()) return;
+    const CGPoint p0 = e->path.subs.back().pts.back();
+    for (int i = 1; i <= 20; ++i) {
+        const double t = static_cast<double>(i) / 20.0, u = 1 - t;
+        path_line_impl(&e->path, {u * u * p0.x + 2 * u * t * cx + t * t * x, u * u * p0.y + 2 * u * t * cy + t * t * y});
+    }
+}
+void ctx_add_path(id ctx, id src) {
+    ContextExt* e = cxe(ctx);
+    Path* s = path_of(src);
+    if (!e || !s) return;
+    for (const Subpath& sp : s->subs) e->path.subs.push_back(sp);
+    e->path.have = false;
+}
+void ctx_close_path(id ctx) {
+    ContextExt* e = cxe(ctx);
+    if (!e || e->path.subs.empty()) return;
+    e->path.subs.back().closed = true;
+    e->path.have = false;
+}
+}  // namespace
+
+namespace {
+
+void ctx_fill_path(id ctx, int evenodd) {
+    ContextExt* e = cxe(ctx);
+    if (e) fill_subs(e, e->path.subs, evenodd != 0, e->fill, e->alpha);
+}
+void ctx_stroke_path(id ctx) {
+    ContextExt* e = cxe(ctx);
+    if (e) stroke_subs(e, e->path.subs, e->stroke, e->alpha);
+}
+void ctx_fill_rect(id ctx, CGRect r) {
+    ContextExt* e = cxe(ctx);
+    if (!e) return;
+    std::vector<Subpath> subs;
+    Subpath s;
+    s.closed = true;
+    s.pts = {{r.origin.x, r.origin.y}, {r.origin.x + r.size.width, r.origin.y},
+             {r.origin.x + r.size.width, r.origin.y + r.size.height}, {r.origin.x, r.origin.y + r.size.height}};
+    subs.push_back(s);
+    fill_subs(e, subs, false, e->fill, e->alpha);
+}
+void ctx_stroke_rect(id ctx, CGRect r) {
+    ContextExt* e = cxe(ctx);
+    if (!e) return;
+    std::vector<Subpath> subs;
+    Subpath s;
+    s.closed = true;
+    s.pts = {{r.origin.x, r.origin.y}, {r.origin.x + r.size.width, r.origin.y},
+             {r.origin.x + r.size.width, r.origin.y + r.size.height}, {r.origin.x, r.origin.y + r.size.height}};
+    subs.push_back(s);
+    stroke_subs(e, subs, e->stroke, e->alpha);
+}
+void ctx_stroke_rect_width(id ctx, CGRect r, double w) {
+    ContextExt* e = cxe(ctx);
+    if (!e) return;
+    const double old = e->lw;
+    e->lw = w;
+    ctx_stroke_rect(ctx, r);
+    e->lw = old;
+}
+void ctx_fill_ellipse(id ctx, CGRect r) {
+    ContextExt* e = cxe(ctx);
+    if (!e) return;
+    std::vector<Subpath> subs;
+    Subpath s;
+    s.closed = true;
+    const double cx = r.origin.x + r.size.width / 2, cy = r.origin.y + r.size.height / 2;
+    for (int i = 0; i < 40; ++i) {
+        const double a = 2 * M_PI * i / 40;
+        s.pts.push_back({cx + std::fabs(r.size.width) / 2 * std::cos(a), cy + std::fabs(r.size.height) / 2 * std::sin(a)});
+    }
+    subs.push_back(s);
+    fill_subs(e, subs, false, e->fill, e->alpha);
+}
+void ctx_stroke_ellipse(id ctx, CGRect r) {
+    ContextExt* e = cxe(ctx);
+    if (!e) return;
+    std::vector<Subpath> subs;
+    Subpath s;
+    s.closed = true;
+    const double cx = r.origin.x + r.size.width / 2, cy = r.origin.y + r.size.height / 2;
+    for (int i = 0; i < 40; ++i) {
+        const double a = 2 * M_PI * i / 40;
+        s.pts.push_back({cx + std::fabs(r.size.width) / 2 * std::cos(a), cy + std::fabs(r.size.height) / 2 * std::sin(a)});
+    }
+    subs.push_back(s);
+    stroke_subs(e, subs, e->stroke, e->alpha);
+}
+
+// Clipping: rasterize the current path into a per-pixel mask and intersect it with the one already in force.
+void ctx_clip(id ctx, int evenodd) {
+    ContextExt* e = cxe(ctx);
+    if (!e) return;
+    std::vector<DevPoly> polys;
+    dev_polys(e->path.subs, e->ctm, e->bmp.h, polys);
+    Cover cv;
+    raster(polys, e->bmp.w, e->bmp.h, evenodd != 0, cv);
+    if (e->clip.size() != static_cast<size_t>(e->bmp.w) * e->bmp.h) e->clip.assign(static_cast<size_t>(e->bmp.w) * e->bmp.h, 1);
+    for (int y = 0; y < e->bmp.h; ++y)
+        for (int x = 0; x < e->bmp.w; ++x) {
+            const size_t i = static_cast<size_t>(y) * e->bmp.w + x;
+            bool inside = false;
+            if (x >= cv.x0 && x < cv.x0 + cv.w && y >= cv.y0 && y < cv.y0 + cv.h)
+                inside = cv.c[static_cast<size_t>(y - cv.y0) * cv.w + (x - cv.x0)] > 0.5f;
+            if (!inside) e->clip[i] = 0;
+        }
+    e->clip_on = true;
+}
+
+void ctx_clip_to_rect(id ctx, CGRect r) {
+    ContextExt* e = cxe(ctx);
+    if (!e) return;
+    if (e->clip.size() != static_cast<size_t>(e->bmp.w) * e->bmp.h) e->clip.assign(static_cast<size_t>(e->bmp.w) * e->bmp.h, 1);
+    const CGAffineTransform& m = e->ctm;
+    const int h = e->bmp.h;
+    CGPoint c[4] = {to_dev(m, {r.origin.x, r.origin.y}, h), to_dev(m, {r.origin.x + r.size.width, r.origin.y}, h),
+                    to_dev(m, {r.origin.x, r.origin.y + r.size.height}, h),
+                    to_dev(m, {r.origin.x + r.size.width, r.origin.y + r.size.height}, h)};
+    int x0 = e->bmp.w, x1 = 0, y0 = e->bmp.h, y1 = 0;
+    for (const CGPoint& q : c) { x0 = std::min(x0, static_cast<int>(std::floor(q.x))); x1 = std::max(x1, static_cast<int>(std::ceil(q.x))); y0 = std::min(y0, static_cast<int>(std::floor(q.y))); y1 = std::max(y1, static_cast<int>(std::ceil(q.y))); }
+    for (int y = 0; y < e->bmp.h; ++y)
+        for (int x = 0; x < e->bmp.w; ++x) {
+            const size_t i = static_cast<size_t>(y) * e->bmp.w + x;
+            if (x < x0 || x >= x1 || y < y0 || y >= y1) e->clip[i] = 0;
+        }
+    e->clip_on = true;
+}
+}  // namespace
+
+namespace {
+
+void ctx_set_fill_color(id ctx, id color) {
+    ContextExt* e = cxe(ctx);
+    if (!e || !color) return;
+    if (CGColorExt* c = ext_as<CGColorExt>(color)) { for (int i = 0; i < 4; ++i) e->fill[i] = c->c[i]; return; }
+    color_components(color, e->fill);   // a UIColor is toll-free bridged to CGColor on iOS
+}
+void ctx_set_stroke_color(id ctx, id color) {
+    ContextExt* e = cxe(ctx);
+    if (!e || !color) return;
+    if (CGColorExt* c = ext_as<CGColorExt>(color)) { for (int i = 0; i < 4; ++i) e->stroke[i] = c->c[i]; return; }
+    color_components(color, e->stroke);
+}
+void ctx_set_rgb_stroke(id ctx, double r, double g, double b, double a) {
+    if (ContextExt* e = cxe(ctx)) { e->stroke[0] = r; e->stroke[1] = g; e->stroke[2] = b; e->stroke[3] = a; }
+}
+void ctx_set_gray_stroke(id ctx, double v, double a) { ctx_set_rgb_stroke(ctx, v, v, v, a); }
+void ctx_set_line_width(id ctx, double w) { if (ContextExt* e = cxe(ctx)) e->lw = w; }
+void ctx_set_alpha(id ctx, double a) { if (ContextExt* e = cxe(ctx)) e->alpha = a; }
+void ctx_set_cap(id ctx, int c) { if (ContextExt* e = cxe(ctx)) e->cap = c; }
+void ctx_set_join(id ctx, int j) { if (ContextExt* e = cxe(ctx)) e->join = j; }
+void ctx_save(id ctx) {
+    ContextExt* e = cxe(ctx);
+    if (!e) return;
+    e->gstack.push_back(e->ctm);
+}
+void ctx_restore(id ctx) {
+    ContextExt* e = cxe(ctx);
+    if (!e || e->gstack.empty()) return;
+    e->ctm = e->gstack.back();
+    e->gstack.pop_back();
+}
+void ctx_translate(id ctx, double tx, double ty) {
+    ContextExt* e = cxe(ctx);
+    if (e) e->ctm = mat_mul(e->ctm, {1, 0, 0, 1, tx, ty});
+}
+void ctx_scale(id ctx, double sx, double sy) {
+    ContextExt* e = cxe(ctx);
+    if (e) e->ctm = mat_mul(e->ctm, {sx, 0, 0, sy, 0, 0});
+}
+void ctx_rotate(id ctx, double a) {
+    ContextExt* e = cxe(ctx);
+    if (e) e->ctm = mat_mul(e->ctm, {std::cos(a), std::sin(a), -std::sin(a), std::cos(a), 0, 0});
+}
+void ctx_concat(id ctx, CGAffineTransform t) {
+    ContextExt* e = cxe(ctx);
+    if (e) e->ctm = mat_mul(e->ctm, t);
+}
+CGAffineTransform ctx_get_ctm(id ctx) {
+    ContextExt* e = cxe(ctx);
+    return e ? e->ctm : CGAffineTransform{1, 0, 0, 1, 0, 0};
+}
+
+void ctx_draw_image_now(id ctx, CGRect r, id img) {
+    ContextExt* e = cxe(ctx);
+    auto b = image_bitmap(img);
+    if (!e || !b || b->w <= 0 || b->h <= 0) return;
+    const int H = e->bmp.h, W = e->bmp.w;
+    const CGAffineTransform inv = mat_inv(e->ctm);
+    CGPoint c[4] = {to_dev(e->ctm, {r.origin.x, r.origin.y}, H), to_dev(e->ctm, {r.origin.x + r.size.width, r.origin.y}, H),
+                    to_dev(e->ctm, {r.origin.x, r.origin.y + r.size.height}, H),
+                    to_dev(e->ctm, {r.origin.x + r.size.width, r.origin.y + r.size.height}, H)};
+    int x0 = W, x1 = 0, y0 = H, y1 = 0;
+    for (const CGPoint& q : c) { x0 = std::min(x0, static_cast<int>(std::floor(q.x))); x1 = std::max(x1, static_cast<int>(std::ceil(q.x))); y0 = std::min(y0, static_cast<int>(std::floor(q.y))); y1 = std::max(y1, static_cast<int>(std::ceil(q.y))); }
+    x0 = std::max(x0, 0); y0 = std::max(y0, 0); x1 = std::min(x1, W); y1 = std::min(y1, H);
+    for (int y = y0; y < y1; ++y) {
+        uint8_t* d = e->bmp.rgba.data() + static_cast<size_t>(y) * W * 4;
+        for (int x = x0; x < x1; ++x) {
+            if (e->clip_on && !e->clip[static_cast<size_t>(y) * W + x]) continue;
+            // device pixel centre back to user space, then into the image's unit square
+            const double dx = x + 0.5, dy = H - (y + 0.5);
+            const double ux = inv.a * dx + inv.c * dy + inv.tx;
+            const double uy = inv.b * dx + inv.d * dy + inv.ty;
+            const double u = (ux - r.origin.x) / r.size.width;
+            const double v = (uy - r.origin.y) / r.size.height;
+            if (u < 0 || u >= 1 || v < 0 || v >= 1) continue;
+            const int sx = std::min(b->w - 1, static_cast<int>(u * b->w));
+            const int sy = std::min(b->h - 1, static_cast<int>((1 - v) * b->h));   // image row 0 is its top
+            const uint8_t* s = b->rgba.data() + (static_cast<size_t>(sy) * b->w + sx) * 4;
+            uint8_t* p = d + static_cast<size_t>(x) * 4;
+            const int a = s[3];
+            p[0] = static_cast<uint8_t>(std::min(255, s[0] + p[0] * (255 - a) / 255));
+            p[1] = static_cast<uint8_t>(std::min(255, s[1] + p[1] * (255 - a) / 255));
+            p[2] = static_cast<uint8_t>(std::min(255, s[2] + p[2] * (255 - a) / 255));
+            p[3] = static_cast<uint8_t>(std::min(255, a + p[3] * (255 - a) / 255));
+        }
+    }
+    e->td_dirty = true;
+}
+}  // namespace
+
+namespace {
+
+void ctx_draw_linear(id ctx, id grad, CGPoint start, CGPoint end, int options) {
+    ContextExt* e = cxe(ctx);
+    GradExt* g = ext_as<GradExt>(grad);
+    if (!e || !g) return;
+    shade(e, g, to_dev(e->ctm, start, e->bmp.h), to_dev(e->ctm, end, e->bmp.h), -1, -1, options, e->alpha);
+}
+void ctx_draw_radial(id ctx, id grad, CGPoint start, double r0, CGPoint end, double r1, int options) {
+    ContextExt* e = cxe(ctx);
+    GradExt* g = ext_as<GradExt>(grad);
+    if (!e || !g) return;
+    const double scale = std::sqrt(std::fabs(e->ctm.a * e->ctm.d - e->ctm.b * e->ctm.c));
+    shade(e, g, to_dev(e->ctm, start, e->bmp.h), to_dev(e->ctm, end, e->bmp.h), r0 * scale, r1 * scale, options, e->alpha);
+}
+
+// Text drawn through the current font/encoding: the bytes are Latin-1 (kCGEncodingMacRoman's low range), which is how
+// apps draw ASCII labels into a context.
+id uigraphics_image() {
+    id ctx = uigraphics_current();
+    auto* e = ext_as<ContextExt>(ctx);
+    if (!e) return nullptr;
+    auto b = std::make_shared<Bitmap>();
+    b->w = e->bmp.w;
+    b->h = e->bmp.h;
+    b->rgba = e->bmp.rgba;
+    return make_uiimage(b, 1);
+}
+
+void path_append(id dst, id src) {
+    Path* a = path_of(dst);
+    Path* b = path_of(src);
+    if (!a || !b) return;
+    for (const Subpath& s : b->subs) a->subs.push_back(s);
+}
+
+void ctx_show_text(id ctx, double x, double y, const char* text, size_t len) {
+    ContextExt* e = cxe(ctx);
+    if (!e || !text || !host_text_draw) return;
+    std::u16string u;
+    u.reserve(len);
+    for (size_t i = 0; i < len; ++i) u.push_back(static_cast<char16_t>(static_cast<unsigned char>(text[i])));
+    if (u.empty()) return;
+    const CGAffineTransform& m = e->ctm;
+    const double px = m.a * x + m.c * y + m.tx;
+    const double py = e->bmp.h - (m.b * x + m.d * y + m.ty);
+    auto byte = [](double v) { return static_cast<uint32_t>(std::lround(std::clamp(v, 0.0, 1.0) * 255)); };
+    const uint32_t rgba = byte(e->fill[0]) << 24 | byte(e->fill[1]) << 16 | byte(e->fill[2]) << 8 | byte(e->fill[3]);
+    host_text_draw(reinterpret_cast<const uint16_t*>(u.data()), static_cast<int>(u.size()), static_cast<float>(e->font_size), rgba,
+                   e->bmp.rgba.data(), e->bmp.w, e->bmp.h, static_cast<float>(px), static_cast<float>(py));
+    e->td_dirty = true;
+}
+
+// UIRectFill / UIRectFrame draw through the current UIGraphics context.
+void uigraphics_reset_current() {
+    id ctx = uigraphics_current();
+    if (ContextExt* e = ext_as<ContextExt>(ctx)) e->clip_on = false;
+}
+
+void ui_rect_fill(CGRect r) {
+    id ctx = uigraphics_current();
+    if (ctx) ctx_fill_rect(ctx, r);
+}
+void ui_rect_frame(CGRect r) {
+    id ctx = uigraphics_current();
+    if (ctx) ctx_stroke_rect(ctx, r);
+}
+void ui_rect_clip(CGRect r) {
+    id ctx = uigraphics_current();
+    if (ctx) ctx_clip_to_rect(ctx, r);
+}
+}  // namespace
+
+namespace {
+
+// LOADER_CG_SELFTEST=<path>: draw a known scene through the CoreGraphics path and write it as a PPM, with coverage
+// counts. It needs no guest app, so the rasterizer (fills, strokes, clip, gradient, rounded corners, text) can be
+// checked on any device build.
+void cg_selftest(const char* path) {
+    const int W = 240, H = 160, S = 3;
+    id ctx = cg_bitmap_context(W * S, H * S, S);
+    ctx_fill_rect(ctx, CGRect{{0, 0}, {double(W), double(H)}});
+    // a filled rounded rect with a border, a stroked circle, a diagonal line and a gradient strip
+    id p1 = alloc(C_CGPath);
+    path_round_rect(p1, CGRect{{10, 10}, {70, 40}}, 10);
+    double red[4] = {0.90, 0.25, 0.25, 1};
+    cg_fill_path_obj(ctx, p1, false, red, 1);
+    double white[4] = {1, 1, 1, 1};
+    cg_stroke_path_obj(ctx, p1, white, 2, 1);
+    id p2 = alloc(C_CGPath);
+    path_ellipse(p2, CGRect{{100, 10}, {50, 50}});
+    double green[4] = {0.2, 0.85, 0.45, 1};
+    cg_stroke_path_obj(ctx, p2, green, 4, 1);
+    id p3 = alloc(C_CGPath);
+    path_move(p3, {10, 70});
+    path_line(p3, {220, 70});
+    path_line(p3, {220, 100});
+    double blue[4] = {0.3, 0.55, 1, 1};
+    cg_stroke_path_obj(ctx, p3, blue, 3, 1);
+    id g = alloc(C_CGGradient);
+    auto* ge = ext_get<GradExt>(g);
+    ge->stops.push_back({0, {0.1, 0.2, 0.9, 1}});
+    ge->stops.push_back({1, {0.95, 0.95, 0.2, 1}});
+    id p4 = alloc(C_CGPath);
+    path_rect(p4, CGRect{{10, 110}, {200, 30}});
+    cg_clip_path_obj(ctx, p4, false);
+    ctx_draw_linear(ctx, g, {10, 110}, {210, 140}, 3);
+    {   // text through the context, below the gradient strip
+        cg_set_rgb_fill(ctx, 1, 1, 1, 1);
+        ContextExt* ce = ext_as<ContextExt>(ctx);
+        if (ce) ce->font_size = 16;
+        ctx_show_text(ctx, 14, 152, "UILabel 123", 11);
+    }
+    const uint8_t* px = nullptr;
+    int w = 0, h = 0;
+    if (!cg_context_pixels(ctx, &px, &w, &h) || !px) { log("cg selftest: no pixels"); return; }
+    size_t lit = 0, bgish = 0;
+    for (int i = 0; i < w * h; ++i) {
+        const uint8_t* q = px + static_cast<size_t>(i) * 4;
+        if (q[0] > 40 || q[1] > 40 || q[2] > 60) ++lit;
+        else ++bgish;
+    }
+    log("cg selftest: %dx%d, %zu drawn px, %zu background px", w, h, lit, bgish);
+    if (FILE* f = fopen(path, "wb")) {
+        fprintf(f, "P6\n%d %d\n255\n", w, h);
+        for (int i = 0; i < w * h; ++i) fwrite(px + static_cast<size_t>(i) * 4, 1, 3, f);
+        fclose(f);
+        log("cg selftest: wrote %s", path);
+    } else {
+        log("cg selftest: cannot open %s", path);
+    }
+}
+}  // namespace
+
 void init_cg() {
     C_CTLine = def_class("CTLine", "NSObject");
     C_UIImage = def_class("UIImage", "NSObject");
@@ -668,6 +1656,7 @@ void init_cg() {
     // UIGraphics image context stack
     Class S = class_named("NSString");
     (void)S;
+    if (const char* st = getenv("LOADER_CG_SELFTEST")) cg_selftest(st);
 }
 
 // CoreText cannot install a face into Android's font stack, so report success: the caller's fallback path (an
@@ -755,10 +1744,11 @@ void register_cg_symbols(std::unordered_map<std::string, void*>& m) {
     r("_CGDataProviderRelease", +[](id provider) { release(provider); });
     r("_CGDataProviderRetain", &cg_retain_id);
     // colors / fonts / gradients: inert handles (the game's own GL path does the real drawing)
-    r("_CGColorCreate", &cg_color_create);
-    r("_CGColorCreateGenericRGB", &cg_color_create_generic_rgb);
-    r("_CGColorGetComponents", &cg_color_get_components);
-    r("_CGColorGetNumberOfComponents", &cg_color_get_count);
+    r("_CGColorCreate", +[](void*, const double* c) -> id { return cg_color(c[0], c[1], c[2], c[3]); });
+    r("_CGColorCreateGenericRGB", +[](double r, double g, double b, double a) -> id { return cg_color(r, g, b, a); });
+    r("_CGColorCreateGenericGray", +[](double v, double a) -> id { return cg_color(v, v, v, a); });
+    r("_CGColorGetComponents", +[](id c) -> const double* { auto* e = ext_as<CGColorExt>(c); static const double k[4] = {0, 0, 0, 1}; return e ? e->c : k; });
+    r("_CGColorGetNumberOfComponents", +[](id) -> size_t { return 4; });
     r("_CGColorRelease", &cg_release_noop);
     r("_CGColorRetain", +[](void* c) -> void* { return c; });
     r("_CGFontCreateWithFontName", &cg_font_create);
@@ -766,27 +1756,90 @@ void register_cg_symbols(std::unordered_map<std::string, void*>& m) {
     r("_CGFontRelease", &cg_release_noop);
     r("_CGFontCopyTableForTag", +[](void*, uint32_t) -> id { return nullptr; });
     r("_CGFontGetNumberOfGlyphs", +[](void*) -> size_t { return 0; });
-    r("_CGGradientCreateWithColors", +[](void*, id, const double*) -> void* { return reinterpret_cast<void*>(0x7); });
-    r("_CGGradientCreateWithColorComponents", +[](void*, const double*, const double*, size_t) -> void* { return reinterpret_cast<void*>(0x7); });
-    r("_CGGradientRelease", &cg_release_noop);
-    // context drawing calls the game makes into an offscreen or UI context: accepted and ignored
-    for (const char* n : {"_CGContextSaveGState", "_CGContextRestoreGState", "_CGContextBeginPath", "_CGContextClosePath", "_CGContextFillPath",
-                          "_CGContextStrokePath", "_CGContextClip", "_CGContextEOClip", "_CGContextFlush", "_CGContextSynchronize"})
-        r(n, &cg_noop);
-    for (const char* n : {"_CGContextSetFillColorWithColor", "_CGContextSetStrokeColorWithColor", "_CGContextSetFillColor", "_CGContextSetStrokeColor",
-                          "_CGContextSetRGBFillColor", "_CGContextSetRGBStrokeColor", "_CGContextSetGrayFillColor", "_CGContextSetGrayStrokeColor",
-                          "_CGContextSetLineWidth", "_CGContextSetLineCap", "_CGContextSetLineJoin", "_CGContextSetAlpha", "_CGContextSetBlendMode",
-                          "_CGContextMoveToPoint", "_CGContextAddLineToPoint", "_CGContextAddRect", "_CGContextAddEllipseInRect", "_CGContextFillRect",
-                          "_CGContextStrokeRect", "_CGContextClearRect", "_CGContextClipToRect", "_CGContextTranslateCTM", "_CGContextScaleCTM",
-                          "_CGContextRotateCTM", "_CGContextConcatCTM", "_CGContextSetShadow", "_CGContextSetShadowWithColor", "_CGContextAddPath",
-                          "_CGContextAddArc", "_CGContextAddCurveToPoint", "_CGContextDrawLinearGradient", "_CGContextDrawRadialGradient",
-                          "_CGContextSetTextMatrix", "_CGContextSetTextPosition", "_CGContextSetInterpolationQuality", "_CGContextSetShouldAntialias",
-                          "_CGContextSetFont", "_CGContextSetFontSize", "_CGContextFillEllipseInRect", "_CGContextStrokeEllipseInRect", "_CGContextSetLineDash",
+    r("_CGGradientCreateWithColors", +[](void*, id colors, const double* locs) -> id {
+        id g = alloc(C_CGGradient);
+        auto* e = ext_get<GradExt>(g);
+        const NSUInteger n = colors ? send<NSUInteger>(colors, "count") : 0;
+        for (NSUInteger i = 0; i < n; ++i) {
+            id c = send(colors, "objectAtIndex:", i);
+            Stop s;
+            s.loc = locs ? locs[i] : (n > 1 ? static_cast<double>(i) / (n - 1) : 0);
+            double rgba[4] = {0, 0, 0, 1};
+            if (CGColorExt* ce = ext_as<CGColorExt>(c)) { for (int k = 0; k < 4; ++k) rgba[k] = ce->c[k]; }
+            else color_components(c, rgba);
+            for (int k = 0; k < 4; ++k) s.c[k] = rgba[k];
+            e->stops.push_back(s);
+        }
+        return autorelease(g);
+    });
+    r("_CGGradientCreateWithColorComponents", +[](void*, const double* comps, const double* locs, size_t n) -> id {
+        id g = alloc(C_CGGradient);
+        auto* e = ext_get<GradExt>(g);
+        if (comps)
+            for (size_t i = 0; i < n; ++i) {
+                Stop s;
+                s.loc = locs ? locs[i] : (n > 1 ? static_cast<double>(i) / (n - 1) : 0);
+                for (int k = 0; k < 4; ++k) s.c[k] = comps[i * 4 + k];
+                e->stops.push_back(s);
+            }
+        return autorelease(g);
+    });
+    r("_CGGradientRelease", +[](id g) { release(g); });
+    // Context drawing: state, paths, fills, strokes and clipping all go through the rasterizer.
+    r("_CGContextSaveGState", &ctx_save);
+    r("_CGContextRestoreGState", &ctx_restore);
+    r("_CGContextBeginPath", &ctx_begin_path);
+    r("_CGContextClosePath", &ctx_close_path);
+    r("_CGContextFillPath", +[](id c) { ctx_fill_path(c, 0); });
+    r("_CGContextEOFillPath", +[](id c) { ctx_fill_path(c, 1); });
+    r("_CGContextStrokePath", &ctx_stroke_path);
+    r("_CGContextClip", +[](id c) { ctx_clip(c, 0); });
+    r("_CGContextEOClip", +[](id c) { ctx_clip(c, 1); });
+    r("_CGContextFlush", &cg_noop);
+    r("_CGContextSynchronize", &cg_noop);
+    r("_CGContextSetFillColorWithColor", &ctx_set_fill_color);
+    r("_CGContextSetStrokeColorWithColor", &ctx_set_stroke_color);
+    r("_CGContextSetRGBFillColor", &cg_set_rgb_fill);
+    r("_CGContextSetRGBStrokeColor", &ctx_set_rgb_stroke);
+    r("_CGContextSetGrayFillColor", &cg_set_gray_fill);
+    r("_CGContextSetGrayStrokeColor", &ctx_set_gray_stroke);
+    r("_CGContextSetLineWidth", &ctx_set_line_width);
+    r("_CGContextSetLineCap", &ctx_set_cap);
+    r("_CGContextSetLineJoin", &ctx_set_join);
+    r("_CGContextSetAlpha", &ctx_set_alpha);
+    r("_CGContextMoveToPoint", &ctx_move_to);
+    r("_CGContextAddLineToPoint", &ctx_line_to);
+    r("_CGContextAddRect", &ctx_add_rect);
+    r("_CGContextAddRects", &ctx_add_rects);
+    r("_CGContextAddEllipseInRect", &ctx_add_ellipse);
+    r("_CGContextFillRect", &ctx_fill_rect);
+    r("_CGContextStrokeRect", &ctx_stroke_rect);
+    r("_CGContextStrokeRectWithWidth", &ctx_stroke_rect_width);
+    r("_CGContextFillEllipseInRect", &ctx_fill_ellipse);
+    r("_CGContextStrokeEllipseInRect", &ctx_stroke_ellipse);
+    r("_CGContextClipToRect", &ctx_clip_to_rect);
+    r("_CGContextTranslateCTM", &ctx_translate);
+    r("_CGContextScaleCTM", &ctx_scale);
+    r("_CGContextRotateCTM", &ctx_rotate);
+    r("_CGContextConcatCTM", &ctx_concat);
+    r("_CGContextAddPath", &ctx_add_path);
+    r("_CGContextAddArc", &ctx_add_arc);
+    r("_CGContextAddArcToPoint", &ctx_add_arc_to_point);
+    r("_CGContextAddCurveToPoint", &ctx_add_curve);
+    r("_CGContextAddQuadCurveToPoint", &ctx_add_quad);
+    r("_CGContextDrawLinearGradient", &ctx_draw_linear);
+    r("_CGContextDrawRadialGradient", &ctx_draw_radial);
+    r("_CGContextDrawImage", &ctx_draw_image_now);
+    r("_CGContextShowTextAtPoint", &ctx_show_text);
+    r("_CGContextSetFontSize", +[](id c, double s) { if (ContextExt* e = cxe(c)) e->font_size = s; });
+    r("_CGContextDrawPath", +[](id c, int mode) { if (mode == 0) { ctx_fill_path(c, 0); } else if (mode == 1) { ctx_stroke_path(c); } else { ctx_fill_path(c, 0); ctx_stroke_path(c); } });
+    for (const char* n : {"_CGContextSetFillColor", "_CGContextSetStrokeColor", "_CGContextSetBlendMode", "_CGContextSetShadow",
+                          "_CGContextSetShadowWithColor", "_CGContextSetTextMatrix", "_CGContextSetInterpolationQuality",
+                          "_CGContextSetShouldAntialias", "_CGContextSetShouldSmoothFonts", "_CGContextSetFont", "_CGContextSetLineDash",
                           "_CGContextDrawTiledImage", "_CGContextBeginTransparencyLayer", "_CGContextEndTransparencyLayer",
-                          "_CGContextAddArcToPoint", "_CGContextAddLines", "_CGContextDrawPath", "_CGContextSetStrokeColorSpace",
-                          "_CGContextSetFillColorSpace", "_CGContextStrokeLineSegments", "_CGContextAddQuadCurveToPoint", "_CGContextStrokeRectWithWidth"})
+                          "_CGContextAddLines", "_CGContextSetStrokeColorSpace", "_CGContextSetFillColorSpace", "_CGContextStrokeLineSegments"})
         r(n, reinterpret_cast<void (*)()>(&cg_context_noop));
-    r("_CGContextGetCTM", +[](id) -> CGAffineTransform { return {1, 0, 0, 1, 0, 0}; });
+    r("_CGContextGetCTM", &ctx_get_ctm);
     r("_CGContextClearRect", &cg_clear_rect);
     r("_CGContextSetFillColorWithColor", &cg_set_fill_color);
     r("_CGContextSetRGBFillColor", &cg_set_rgb_fill);
@@ -801,16 +1854,27 @@ void register_cg_symbols(std::unordered_map<std::string, void*>& m) {
     r("_CTLineCreateWithAttributedString", &ct_line_create);
     r("_CTLineGetTypographicBounds", &ct_line_typographic_bounds);
     r("_CTLineDraw", &ct_line_draw);
-    r("_CGPathCreateMutable", +[]() -> void* { return reinterpret_cast<void*>(0x9); });
-    r("_CGPathCreateWithRect", +[](CGRect, const void*) -> void* { return reinterpret_cast<void*>(0x9); });
-    r("_CGPathCreateWithEllipseInRect", +[](CGRect, const void*) -> void* { return reinterpret_cast<void*>(0x9); });
-    r("_CGPathRelease", &cg_release_noop);
-    r("_CGPathRetain", +[](void* p) -> void* { return p; });
-    for (const char* n : {"_CGPathMoveToPoint", "_CGPathAddLineToPoint", "_CGPathAddRect", "_CGPathCloseSubpath", "_CGPathAddArc", "_CGPathAddCurveToPoint",
-                          "_CGPathAddRoundedRect", "_CGPathAddEllipseInRect", "_CGPathAddArcToPoint", "_CGPathAddPath", "_CGPathAddLines",
-                          "_CGPathAddQuadCurveToPoint", "_CGPathAddRects"})
-        r(n, reinterpret_cast<void (*)()>(&cg_context_noop));
-    r("_CGPathIsEmpty", +[](void*) -> bool { return true; });
+    // CGPath is a real object carrying path geometry, so CGContextAddPath and CAShapeLayer both see it.
+    r("_CGPathCreateMutable", +[]() -> id { return autorelease(alloc(C_CGPath)); });
+    r("_CGPathCreateWithRect", +[](CGRect rc, const void*) -> id { id p = alloc(C_CGPath); path_rect(p, rc); return autorelease(p); });
+    r("_CGPathCreateWithEllipseInRect", +[](CGRect rc, const void*) -> id { id p = alloc(C_CGPath); path_ellipse(p, rc); return autorelease(p); });
+    r("_CGPathCreateWithRoundedRect", +[](CGRect rc, double w, double h, const void*) -> id { id p = alloc(C_CGPath); path_round_rect(p, rc, std::max(w, h)); return autorelease(p); });
+    r("_CGPathCreateCopy", +[](id src) -> id { id p = alloc(C_CGPath); path_append(p, src); return autorelease(p); });
+    r("_CGPathRelease", +[](id p) { release(p); });
+    r("_CGPathRetain", &cg_retain_id);
+    r("_CGPathMoveToPoint", +[](id p, const void*, double x, double y) { path_move(p, {x, y}); });
+    r("_CGPathAddLineToPoint", +[](id p, const void*, double x, double y) { path_line(p, {x, y}); });
+    r("_CGPathAddRect", +[](id p, const void*, CGRect rc) { path_rect(p, rc); });
+    r("_CGPathAddRects", +[](id p, const void*, const CGRect* rs, size_t n) { if (rs) for (size_t i = 0; i < n; ++i) path_rect(p, rs[i]); });
+    r("_CGPathAddEllipseInRect", +[](id p, const void*, CGRect rc) { path_ellipse(p, rc); });
+    r("_CGPathAddRoundedRect", +[](id p, const void*, CGRect rc, double w, double h) { path_round_rect(p, rc, std::max(w, h)); });
+    r("_CGPathCloseSubpath", +[](id p) { path_close(p); });
+    r("_CGPathAddArc", +[](id p, const void*, double x, double y, double rad, double a0, double a1, bool cw) { path_arc(p, x, y, rad, a0, a1, cw); });
+    r("_CGPathAddArcToPoint", +[](id p, const void*, double x1, double y1, double x2, double y2, double) { path_line(p, {x1, y1}); path_line(p, {x2, y2}); });
+    r("_CGPathAddCurveToPoint", +[](id p, const void*, double c1x, double c1y, double c2x, double c2y, double x, double y) { path_curve(p, {c1x, c1y}, {c2x, c2y}, {x, y}); });
+    r("_CGPathAddQuadCurveToPoint", +[](id p, const void*, double cx, double cy, double x, double y) { path_quad(p, {cx, cy}, {x, y}); });
+    r("_CGPathAddPath", +[](id p, const void*, id src) { path_append(p, src); });
+    r("_CGPathIsEmpty", &path_empty);
     // CGRectDivide: cut `amount` off the given edge (MinX, MinY, MaxX, MaxY) into slice; the rest is remainder
     r("_CGRectDivide", +[](CGRect rect, CGRect* slice, CGRect* rem, double amount, uint32_t edge) {
         if (rect.size.width < 0) { rect.origin.x += rect.size.width; rect.size.width = -rect.size.width; }
@@ -834,18 +1898,18 @@ void register_cg_symbols(std::unordered_map<std::string, void*>& m) {
     // UIGraphics
     static id ctx_stack_key = nullptr;
     (void)ctx_stack_key;
-    r("_UIGraphicsBeginImageContext", +[](CGSize) {});
-    r("_UIGraphicsBeginImageContextWithOptions", +[](CGSize, bool, double) {});
-    r("_UIGraphicsEndImageContext", +[]() {});
-    r("_UIGraphicsGetCurrentContext", +[]() -> id { return nullptr; });
-    r("_UIGraphicsGetImageFromCurrentImageContext", +[]() -> id { return nullptr; });
-    r("_UIGraphicsPushContext", +[](id) {});
-    r("_UIGraphicsPopContext", +[]() {});
+    r("_UIGraphicsBeginImageContext", +[](CGSize s) { uigraphics_begin(s, 2); });
+    r("_UIGraphicsBeginImageContextWithOptions", +[](CGSize s, bool, double sc) { uigraphics_begin(s, sc); });
+    r("_UIGraphicsEndImageContext", +[]() { uigraphics_pop(); });
+    r("_UIGraphicsGetCurrentContext", +[]() -> id { return uigraphics_current(); });
+    r("_UIGraphicsGetImageFromCurrentImageContext", +[]() -> id { return uigraphics_image(); });
+    r("_UIGraphicsPushContext", +[](id c) { uigraphics_push(c); });
+    r("_UIGraphicsPopContext", +[]() { uigraphics_pop(); });
     r("_UIImagePNGRepresentation", +[](id) -> id { return nullptr; });
     r("_UIImageJPEGRepresentation", +[](id, double) -> id { return nullptr; });
-    r("_UIRectFill", +[](CGRect) {});
-    r("_UIRectFrame", +[](CGRect) {});
-    r("_UIRectClip", +[](CGRect) {});
+    r("_UIRectFill", &ui_rect_fill);
+    r("_UIRectFrame", &ui_rect_frame);
+    r("_UIRectClip", &ui_rect_clip);
     // CGColorSpace/geometry global constants
     static CGRect zero_rect{{0, 0}, {0, 0}};
     static CGRect null_rect{{INFINITY, INFINITY}, {0, 0}};

@@ -1,8 +1,36 @@
 # 32-bit (armv7) iOS bundles on a 64-bit-only phone
 
-Status: first stage implemented and device-verified. The loader now parses a 32-bit Mach-O, maps its segments into
-an arena below 4 GB, applies the classic dyld rebases and binds with 4-byte slots, and executes the ARM entry point
-under a small interpreter until guest code calls an imported symbol. For the sample it reports 6651 rebases, 1068
+Status: loader, interpreter and the first half of the Objective-C bridge are implemented and device-verified. The
+loader parses a 32-bit Mach-O, maps its segments into an arena below 4 GB, applies the classic dyld rebases and binds
+with 4-byte slots, loads `libswiftCore` as a side image, and executes the ARM entry point under an ARM + Thumb-2
+interpreter.
+
+Current reach on the sample (device, SM-S926B):
+
+- Swift global initialiser runs (`_swift_once`); `NSStringFromClass` and `_UIApplicationMain` are intercepted and the
+guest's own class list (16 entries) is parsed, including method lists.
+- The guest classes and their methods are registered in the host runtime, so the host `send()` path dispatches IMPs
+  that live in guest code back into the interpreter (`src/loader/armv7_bridge.hpp`).
+- Host objects and classes are allocated below 4 GB (`low_alloc` in `app_runtime.cpp`) and their blocks are declared
+  as guest memory, so a guest `self`/ivar pointer survives the 32-bit truncation.
+- `objc_msgSend`, `objc_msgSendSuper2`, `objc_msgSend_stret`, `objc_retain`/`objc_release` and the autorelease
+  family are answered by the shim; messages for host objects are forwarded to the host runtime and back.
+- A VFP/NEON register file (d0-d31 with s0-s31 aliases) and the instruction subset the launch path uses:
+  `vldr`/`vstr`, `vldm`/`vstm`, `vld1`/`vst1`, `vmov` between core and single/double registers, and the
+  `vorr d,d,d` initialiser idiom. A missing `pc + 4` advance in that handler used to skip the instruction after
+  every VFP op; fixed.
+- `_OBJC_CLASS_$_…` import stubs and Swift `class_t` metadata pointers resolve to the host class objects, and a
+  `CGRect` argument is decoded from its four 32-bit floats (two registers plus two stack words).
+- The delegate's `init` and most of `application:didFinishLaunchingWithOptions:` now execute: the guest obtains
+  `UIApplication`/`UIScreen`, allocates its window class and reads `bounds` through the stret path.
+
+Remaining blocker to a visible UI: the app dispatches through **Swift 2 class metadata vtables** (`ldr r2, [metadata,
+#0x34]` then `blx r2`). Those slots belong to guest Swift metadata that only Apple's runtime constructs; the host's
+Objective-C class objects do not have that layout, so the slot reads zero and the guest jumps to 0. That needs Swift
+metadata construction on the bridge (or real execution of the runtime's metadata entry points), not more instruction
+coverage.
+
+For the sample it reports 6651 rebases, 1068
 binds and 512 import stubs, then Apple's `main` runs 22 instructions and calls `_swift_once` with
 `_globalinit_33_1BDF70FFC18749BAB495A73B459ED2F0_token5`/`_func5`, the Swift global-initializer pair.
 `tools/ipa_preflight.py` still reports armv7 bundles as `unsupported` (exit 5), which is the honest verdict for the

@@ -8,6 +8,8 @@
 #include <android/looper.h>
 
 #include <algorithm>
+#include <cstdint>
+#include <cstdio>
 #include <map>
 #include <set>
 
@@ -728,12 +730,59 @@ static void init_storekit() {
     def_class("SKStoreProductViewController", "UIViewController");
 }
 
+// Unity's Apple.GameKit package does not message Objective-C: it P/Invokes a small C plugin whose symbols
+// (_GKAccessPoint_GetShared and friends) are undefined imports of UnityFramework. An unresolved import answers 0, so
+// Apple.GameKit.GKAccessPoint.Shared was null and Menu_TitleMenu.OnDidShow dereferenced it. Answer the C API instead.
+static id g_gk_access_point = nullptr;
+static long g_gk_access_point_location = 0;
+static id g_gk_local_player = nullptr;   // GKLocalPlayer, for the plugin's _GKLocalPlayer_GetLocal
+
+// Whether an address the guest handed us as a callback really is code: a plugin may pass its player object first, and
+// calling that would fault instead of completing the login.
+void* block_invoke_ptr(id b);   // app_runtime.cpp: a block's invoke pointer (guest code for guest blocks)
+// A block layout can only be read when the pointer is mapped readable; the plugin passes the loader's fake-nil object
+// (0x8000000000000001) first, and dereferencing that was a SIGSEGV at address 0.
+static bool is_readable_address(void* p) {
+    const auto target = reinterpret_cast<uintptr_t>(p);
+    if (target < 0x10000 || target >= 0x0000800000000000ULL) return false;
+    std::FILE* f = std::fopen("/proc/self/maps", "r");
+    if (!f) return false;
+    char line[512];
+    bool readable = false;
+    while (std::fgets(line, sizeof line, f)) {
+        unsigned long long lo = 0, hi = 0;
+        char perms[8] = {};
+        if (std::sscanf(line, "%llx-%llx %7s", &lo, &hi, perms) != 3) continue;
+        if (target >= lo && target < hi) { readable = perms[0] == 'r'; break; }
+    }
+    std::fclose(f);
+    return readable;
+}
+static bool is_code_address(void* p) {
+    if (!p || reinterpret_cast<uintptr_t>(p) < 0x1000) return false;
+    std::FILE* f = std::fopen("/proc/self/maps", "r");
+    if (!f) return false;
+    char line[512];
+    bool code = false;
+    const auto target = reinterpret_cast<uintptr_t>(p);
+    while (std::fgets(line, sizeof line, f)) {
+        unsigned long long lo = 0, hi = 0;
+        char perms[8] = {};
+        if (std::sscanf(line, "%llx-%llx %7s", &lo, &hi, perms) != 3) continue;
+        if (target >= lo && target < hi) { code = perms[2] == 'x'; break; }
+    }
+    std::fclose(f);
+    return code;
+}
+struct GkFrame { double x, y, width, height; };
+
 static void init_services() {
     void* nil_v = nullptr;
     (void)nil_v;
     // GameKit
     Class LP = def_class("GKLocalPlayer", "NSObject");
     static id local = alloc(LP);
+    g_gk_local_player = local;
     defc(LP, "localPlayer", +[](id, SEL) -> id { return local; });
     def(LP, "isAuthenticated", +[](id, SEL) -> bool { return false; });
     def(LP, "authenticated", +[](id, SEL) -> bool { return false; });
@@ -749,6 +798,26 @@ static void init_services() {
     def(LP, "authenticateWithCompletionHandler:", +[](id, SEL, id) {});
     def(LP, "loadFriendsWithCompletionHandler:", +[](id, SEL, id) {});
     def(LP, "registerListener:", +[](id, SEL, id) {});
+    // GKAccessPoint: the game touches it as soon as a menu finishes showing (Menu_TitleMenu.OnDidShow) and dereferences
+    // the result, so a nil shared instance was a NullReferenceException in managed code. Hand out one inert instance.
+    Class GKP = def_class("GKAccessPoint", "NSObject");
+    static id access_point = alloc(GKP);
+    g_gk_access_point = access_point;
+    auto access_point_shared = +[](id, SEL) -> id {
+        if (getenv("LOADER_SERVICES_LOG")) fprintf(stderr, "[SVC] GKAccessPoint shared -> %p\n", static_cast<void*>(access_point));
+        return access_point;
+    };
+    defc(GKP, "sharedAccessPoint", access_point_shared);
+    defc(GKP, "shared", access_point_shared);   // Swift's `shared` reaches ObjC under either name depending on the SDK
+    def(GKP, "isActive", +[](id, SEL) -> bool { return false; });
+    def(GKP, "setActive:", +[](id, SEL, bool) {});
+    def(GKP, "setIsActive:", +[](id, SEL, bool) {});
+    def(GKP, "location", +[](id, SEL) -> long { return 0; });
+    def(GKP, "setLocation:", +[](id, SEL, long) {});
+    def(GKP, "isPresentingGameCenter", +[](id, SEL) -> bool { return false; });
+    def(GKP, "triggerAccessPointWithHandler:", +[](id, SEL, id) {});
+    def(GKP, "triggerAccessPointWithState:handler:", +[](id, SEL, long, id) {});
+    def_class("GKGameCenterViewController", "UIViewController");
     Class GKS = def_class("GKScore", "NSObject");
     def(GKS, "initWithLeaderboardIdentifier:", +[](id self, SEL, id) -> id { return self; });
     def(GKS, "initWithCategory:", +[](id self, SEL, id) -> id { return self; });
@@ -806,6 +875,59 @@ void init_misc() {
 
 void register_misc_symbols(std::unordered_map<std::string, void*>& m) {
     auto r = [&](const char* n, auto f) { m[n] = reinterpret_cast<void*>(f); };
+    // Apple.GameKit native plugin: the access point is inert, but every member has to answer so the managed side
+    // never dereferences a null game-center object.
+    r("_GKAccessPoint_GetShared", +[]() -> id { return g_gk_access_point; });
+    // Unity's GameCenter plugin. JellyCar's startup sequence logs into Game Center before it installs its save-file
+    // provider and leaves its boot scene, and the login only ends through this callback: unanswered, the game sits on
+    // its loading card until the host force-advances the scene, which skips the provider setup and every save load
+    // then fails with FileResult.NoHandler. Answer as a device with no Game Center account does (false, an error).
+    // The plugin's C API is Authenticate(player, callback, context): callback is the native entry point of a managed
+    // delegate (it forwards to Apple.GameKit.GKLocalPlayer::OnAuthenticate, which wraps its second argument as the
+    // native player handle and invokes the continuation stored in `context`), so the delegate object arrives in the
+    // third register and the old two-argument handler silently dropped it.
+    r("_GKLocalPlayer_Authenticate", +[](void* a0, void* a1, void* a2, void* a3) {
+        if (getenv("LOADER_SERVICES_LOG"))
+            fprintf(stderr, "[SVC] GKLocalPlayer authenticate a0=%p a1=%p a2=%p a3=%p\n", a0, a1, a2, a3);
+        void* code = is_code_address(a1) ? a1 : (is_code_address(a2) ? a2 : (is_code_address(a3) ? a3 : nullptr));
+        // the delegate/continuation the plugin has to hand back: the first readable, non-code argument
+        id context = nullptr;
+        for (void* c : {a2, a3}) {
+            if (is_readable_address(c) && !is_code_address(c)) { context = reinterpret_cast<id>(c); break; }
+        }
+        if (code && context) {
+            if (getenv("LOADER_SERVICES_LOG"))
+                fprintf(stderr, "[SVC] GKLocalPlayer authenticate -> call callback %p context=%p player=null\n",
+                        code, static_cast<void*>(context));
+            // (context, GKLocalPlayer*): a null player is the signed-out answer and completes the await.
+            reinterpret_cast<void (*)(id, id)>(code)(context, nullptr);
+            return;
+        }
+        if (code && is_code_address(a1)) {
+            if (getenv("LOADER_SERVICES_LOG"))
+                fprintf(stderr, "[SVC] GKLocalPlayer authenticate -> call callback without context %p\n", code);
+            reinterpret_cast<void (*)(id, id)>(code)(nullptr, nullptr);
+            return;
+        }
+        if (getenv("LOADER_SERVICES_LOG"))
+            fprintf(stderr, "[SVC] GKLocalPlayer authenticate -> no callback found\n");
+    });
+    r("_GKLocalPlayer_GetIsAuthenticated", +[]() -> bool { return false; });
+    r("_GKLocalPlayer_GetLocal", +[]() -> id { return g_gk_local_player; });
+    r("_GKLocalPlayer_GetIsUnderage", +[]() -> bool { return false; });
+    r("_GKLocalPlayer_GetIsMultiplayerGamingRestricted", +[]() -> bool { return true; });
+    r("_GKLocalPlayer_GetIsPersonalizedCommunicationRestricted", +[]() -> bool { return true; });
+    r("_GKAccessPoint_GetLocation", +[]() -> long { return g_gk_access_point_location; });
+    r("_GKAccessPoint_SetLocation", +[](long v) { g_gk_access_point_location = v; });
+    r("_GKAccessPoint_GetIsActive", +[]() -> bool { return false; });
+    r("_GKAccessPoint_SetIsActive", +[](bool) {});
+    r("_GKAccessPoint_GetIsPresentingGameCenter", +[]() -> bool { return false; });
+    r("_GKAccessPoint_GetIsVisible", +[]() -> bool { return false; });
+    r("_GKAccessPoint_GetShowHighlights", +[]() -> bool { return false; });
+    r("_GKAccessPoint_SetShowHighlights", +[](bool) {});
+    r("_GKAccessPoint_Trigger", +[](long, id) {});
+    r("_GKAccessPoint_GetFrameInScreenCoordinates", +[]() -> GkFrame { return GkFrame{0, 0, 0, 0}; });
+    r("_GKAccessPoint_GetFrameInUnitCoordinates", +[]() -> GkFrame { return GkFrame{0, 0, 0, 0}; });
     // CoreFoundation
     // kCFBooleanTrue/False are CFBooleanRef globals; toll-free bridging makes the NSNumber singletons stand in.
     static id cf_true = num_b(true), cf_false = num_b(false);
@@ -836,6 +958,10 @@ void register_misc_symbols(std::unordered_map<std::string, void*>& m) {
     r("_CFURLCreateStringByReplacingPercentEscapesUsingEncoding", &cf_url_unescape);
     r("_CFUUIDGetUUIDBytes", &cf_uuid_get_bytes);
     r("_CFStringGetLength", &cf_string_get_length);
+    // The Core Foundation form of the same lookup NSBundle answers, over the tables parsed from the bundle's .lproj
+    // directories (binary plist and old-style ASCII alike).
+    extern id cf_bundle_copy_localized_string(id, id, id, id);
+    r("_CFBundleCopyLocalizedString", &cf_bundle_copy_localized_string);
     r("_CFStringGetCharacterAtIndex", &cf_string_get_char);
     r("_CFStringGetCStringPtr", &cf_string_get_cstr_ptr);
     r("_CFStringGetCString", &cf_string_get_cstr);

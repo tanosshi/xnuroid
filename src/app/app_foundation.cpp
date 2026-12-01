@@ -17,7 +17,7 @@ void declare_protocol(Class c, const char* proto);
 
 static Class C_NSString, C_NSMutableString, C_ConstStr, C_NSNumber, C_NSValue, C_NSNull, C_NSArray, C_NSMutableArray,
     C_NSDictionary, C_NSMutableDictionary, C_NSSet, C_NSMutableSet, C_NSData, C_NSMutableData, C_NSCharacterSet,
-    C_NSEnumerator, C_NSDecimalNumber, C_NSCountedSet;
+    C_NSEnumerator, C_NSDecimalNumber, C_NSDecimalNumberHandler, C_NSCountedSet;
 
 // ---------------------------------------------------------------------------------------------------------------
 // UTF-8 / UTF-16
@@ -300,6 +300,133 @@ double num_dval(id o) {
     if (NumExt* e = nx(o)) return e->d;
     if (is_string(o)) return strtod(utf8(o).c_str(), nullptr);
     return 0;
+}
+
+// ---- NSDecimalNumber: exact base-10 arithmetic --------------------------------------------------------------------------------
+// The iOS 8 Calculator (Goal 1) runs its whole state machine through these selectors, so the arithmetic is
+// mantissa*10^exponent in 128-bit integer math, never a float conversion: a double path shows rounding on screen.
+struct DecExt : NumExt { __int128 m = 0; int e = 0; };   // derives NumExt so the inherited NSNumber accessors still work
+struct RndExt : Ext { long mode = 0; short scale = 0; bool raiseDivZero = false; };
+static DecExt dec_norm(DecExt d) {
+    while (d.m && d.m % 10 == 0) { d.m /= 10; ++d.e; }
+    return d;
+}
+static id dec_make(DecExt d) {
+    d = dec_norm(d);
+    id o = alloc(class_named("NSDecimalNumber"));
+    auto* e = ext_get<DecExt>(o);
+    e->m = d.m; e->e = d.e;
+    e->type = 'd';   // the approximate value the inherited NSNumber accessors report
+    e->d = static_cast<double>(d.m) * std::pow(10.0, d.e);
+    e->i = static_cast<int64_t>(e->d);
+    return autorelease(o);
+}
+static const DecExt* dec_of(id o) { return ext_as<DecExt>(o); }
+static std::string dec_string(const DecExt* e) {
+    if (!e || !e->m) return "0";
+    unsigned __int128 a = e->m < 0 ? static_cast<unsigned __int128>(-e->m) : static_cast<unsigned __int128>(e->m);
+    std::string digits;
+    while (a) { digits += static_cast<char>('0' + static_cast<int>(a % 10)); a /= 10; }
+    std::reverse(digits.begin(), digits.end());
+    std::string out = e->m < 0 ? "-" : "";
+    if (e->e >= 0) return out + digits + std::string(std::min<long long>(e->e, 64), '0');
+    long long frac = -static_cast<long long>(e->e);
+    if (static_cast<size_t>(frac) >= digits.size())
+        return out + "0." + std::string(std::min<long long>(frac - digits.size(), 64), '0') + digits;
+    return out + digits.substr(0, digits.size() - frac) + "." + digits.substr(digits.size() - frac);
+}
+static id dec_add(id a, id b, bool add) {
+    const DecExt* x = dec_of(a); const DecExt* y = dec_of(b);
+    if (!x || !y) return num_d(0);
+    int e = x->e < y->e ? x->e : y->e;
+    __int128 p = 1, q = 1;
+    for (int k = x->e - e; k > 0; --k) p *= 10;
+    for (int k = y->e - e; k > 0; --k) q *= 10;
+    DecExt r;
+    r.e = e;
+    r.m = x->m * p + (add ? y->m : -y->m) * q;
+    return dec_make(r);
+}
+static id dec_mul(id a, id b) {
+    const DecExt* x = dec_of(a); const DecExt* y = dec_of(b);
+    if (!x || !y) return num_d(0);
+    DecExt r; r.m = x->m * y->m; r.e = x->e + y->e;
+    return dec_make(r);
+}
+// a/b: 18 extra fractional digits, then round half away from zero (NSDecimalNumber's default raises on /0).
+static id dec_div(id a, id b, id behavior) {
+    const DecExt* x = dec_of(a); const DecExt* y = dec_of(b);
+    if (!x || !y) return num_d(0);
+    if (!y->m) {
+        RndExt* h = behavior ? ext_as<RndExt>(behavior) : nullptr;
+        return h && h->raiseDivZero ? static_cast<id>(nullptr) : num_d(0);
+    }
+    unsigned __int128 ymag = y->m < 0 ? static_cast<unsigned __int128>(-y->m) : static_cast<unsigned __int128>(y->m);
+    // digit budget: the numerator |m_x| * 10^(k+1) must stay inside the 38-digit int128 range, and the quotient
+    // should carry up to 18 fractional digits (Cocoa's default scale is 38; a calculator shows at most ~10).
+    unsigned __int128 xd = x->m < 0 ? -x->m : x->m;
+    int k = 18;
+    int digits_x = 0;
+    for (unsigned __int128 t = xd; t >= 10; t /= 10) ++digits_x;
+    if (digits_x + 1 + (k + 1) > 38) k = 38 - digits_x - 2;
+    if (k < 0) k = 0;
+    unsigned __int128 num = xd;
+    for (int i = 0; i < k + 1; ++i) num *= 10;
+    unsigned __int128 q = (num / ymag + 5) / 10;   // round the last decimal digit half away from zero
+    DecExt r;
+    r.m = static_cast<__int128>(q);
+    if ((x->m < 0) != (y->m < 0)) r.m = -r.m;
+    r.e = x->e - y->e - k;
+    return dec_make(r);
+}
+static id dec_pow(id a, long n) {
+    const DecExt* x = dec_of(a);
+    if (!x) return num_d(0);
+    if (n < 0) {
+        DecExt one; one.m = 1; one.e = 0;
+        id acc = dec_make(one), base = a;
+        for (long i = 0; i < -n && acc; ++i) {
+            id next = dec_div(acc, base, nullptr);
+            release(acc);
+            acc = next;
+        }
+        return acc;
+    }
+    DecExt r; r.m = 1; r.e = 0;
+    DecExt sq = *x;
+    while (n) {
+        if (n & 1) { DecExt t; t.m = r.m * sq.m; t.e = r.e + sq.e; r = t; }
+        n >>= 1;
+        if (n) { DecExt t; t.m = sq.m * sq.m; t.e = sq.e * 2; sq = t; }
+    }
+    return dec_make(r);
+}
+// Round to `scale` fractional digits (behavior carries the NSDecimalNumberHandler settings).
+static id dec_round(id a, id behavior) {
+    const DecExt* x = dec_of(a);
+    RndExt* h = behavior ? ext_as<RndExt>(behavior) : nullptr;
+    if (!x || !h) return a;
+    int shift = x->e - (-h->scale);   // digits to drop from the mantissa to reach -scale exponent
+    if (shift <= 0) return a;
+    __int128 p = 1;
+    bool big = false;
+    for (int i = 0; i < shift && !big; ++i) { if (p > ((__int128)1 << 110)) big = true; else p *= 10; }
+    if (big) return a;
+    __int128 q = x->m / p, rem = x->m % p;
+    __int128 half = p / 2;
+    if (x->m >= 0) { if (rem >= half) q += 1; }
+    else if (-rem >= half) q -= 1;
+    DecExt r; r.m = q; r.e = x->e - shift;
+    return dec_make(r);
+}
+static id dec_behavior_default() {   // shared, immortal (never deallocated) like Cocoa's
+    static id g = nullptr;
+    if (!g) {
+        g = alloc(class_named("NSDecimalNumberHandler"));
+        auto* e = ext_get<RndExt>(g);
+        e->mode = 0; e->scale = 0; e->raiseDivZero = true;
+    }
+    return g;
 }
 static std::string num_string(NumExt* e) {
     char buf[64];
@@ -1033,6 +1160,11 @@ static void init_strings() {
         if (enc) *enc = 4;
         str_set(self, to16(data)); return self;
     });
+    def(S, "initWithContentsOfURL:encoding:error:", +[](id self, SEL, id url, NSUInteger enc, id* err) -> id {
+        std::string data;
+        if (!read_file(remap_path(utf8(send(url, "path"))), data)) { if (err) *err = nullptr; release(self); return nullptr; }
+        std::u16string s; decode_bytes(data.data(), data.size(), enc, s); str_set(self, s); return self;
+    });
 
     def(S, "length", +[](id self, SEL) -> NSUInteger { return u16(self).size(); });
     def(S, "characterAtIndex:", +[](id self, SEL, NSUInteger i) -> char16_t { const auto& s = u16(self); return i < s.size() ? s[i] : 0; });
@@ -1307,6 +1439,23 @@ static void init_strings() {
 static void init_numbers() {
     C_NSValue = def_class("NSValue", "NSObject");
     C_NSNumber = def_class("NSNumber", "NSValue");
+    // NSDecimalNumberHandler: the rounding-policy object the calculator builds with initWithRoundingMode:...
+    C_NSDecimalNumberHandler = def_class("NSDecimalNumberHandler", "NSObject");
+    def(C_NSDecimalNumberHandler, "initWithRoundingMode:scale:raiseOnExactness:raiseOnOverflow:raiseOnUnderflow:raiseOnDivideByZero:",
+        +[](id self, SEL, long mode, short scale, bool, bool, bool, bool raiseDivZero) -> id {
+            auto* e = ext_get<RndExt>(self);
+            e->mode = mode; e->scale = scale; e->raiseDivZero = raiseDivZero;
+            return autorelease(self);
+        });
+    defc(C_NSDecimalNumberHandler, "decimalNumberHandlerWithRoundingMode:scale:raiseOnExactness:raiseOnOverflow:raiseOnUnderflow:raiseOnDivideByZero:",
+         +[](id, SEL, long mode, short scale, bool a, bool b, bool c, bool d) -> id {
+             return send_cls(class_named("NSDecimalNumberHandler"),
+                             "initWithRoundingMode:scale:raiseOnExactness:raiseOnOverflow:raiseOnUnderflow:raiseOnDivideByZero:",
+                             mode, scale, a, b, c, d);
+         });
+    def(C_NSDecimalNumberHandler, "roundingMode", +[](id self, SEL) -> long { RndExt* e = ext_as<RndExt>(self); return e ? e->mode : 0; });
+    def(C_NSDecimalNumberHandler, "scale", +[](id self, SEL) -> short { RndExt* e = ext_as<RndExt>(self); return e ? e->scale : 0; });
+
     C_NSDecimalNumber = def_class("NSDecimalNumber", "NSNumber");
     declare_protocol(C_NSNumber, "NSCopying");
     Class N = C_NSNumber, V = C_NSValue;
@@ -1379,10 +1528,100 @@ static void init_numbers() {
     def(N, "retain", +[](id self, SEL) -> id { return (self == g_true || self == g_false) ? self : retain(self); });
     def(N, "release", +[](id self, SEL) { if (self != g_true && self != g_false) release(self); });
     def(N, "autorelease", +[](id self, SEL) -> id { return (self == g_true || self == g_false) ? self : autorelease(self); });
-    defc(C_NSDecimalNumber, "decimalNumberWithString:", +[](id, SEL, id s) -> id { return num_d(strtod(utf8(s).c_str(), nullptr)); });
-    defc(C_NSDecimalNumber, "zero", +[](id, SEL) -> id { return num_d(0); });
-    defc(C_NSDecimalNumber, "one", +[](id, SEL) -> id { return num_d(1); });
-
+    // exact-decimal constructors (see the DecExt helpers near the top of the file)
+    defc(C_NSDecimalNumber, "decimalNumberWithString:", +[](id, SEL, id s) -> id {
+        if (!s) return num_d(0);
+        const std::string t = utf8(s);
+        size_t i = 0;
+        bool neg = false;
+        if (i < t.size() && (t[i] == '+' || t[i] == '-')) { neg = t[i] == '-'; ++i; }
+        __int128 m = 0;
+        long long frac = 0, exp10 = 0;
+        bool seen_dot = false, any = false;
+        for (; i < t.size(); ++i) {
+            char ch = t[i];
+            if (ch == '.' && !seen_dot) { seen_dot = true; continue; }
+            if (ch == 'e' || ch == 'E') {
+                ++i;
+                bool eneg = false;
+                if (i < t.size() && (t[i] == '+' || t[i] == '-')) { eneg = t[i] == '-'; ++i; }
+                long long ev = 0;
+                while (i < t.size() && t[i] >= '0' && t[i] <= '9') { ev = ev * 10 + (t[i] - '0'); ++i; }
+                exp10 = eneg ? -ev : ev;
+                break;
+            }
+            if (ch < '0' || ch > '9') break;
+            any = true;
+            m = m * 10 + (ch - '0');
+            if (seen_dot) ++frac;
+        }
+        if (!any) return num_d(0);
+        DecExt d;
+        d.m = neg ? -m : m;
+        d.e = static_cast<int>(exp10 - frac);
+        return dec_make(d);
+    });
+    defc(C_NSDecimalNumber, "decimalNumberWithMantissa:exponent:isNegative:",
+         +[](id, SEL, long long m, short e, bool neg) -> id {
+             DecExt d;
+             d.m = neg ? -static_cast<__int128>(m) : static_cast<__int128>(m);
+             d.e = e;
+             return dec_make(d);
+         });
+    // NSDecimal layout: {_exponent:int, _length:u8, _isNegative:u8, _isCompact:u8, _reserved:u8, _mantissa:u16[16]}
+    // each mantissa word carries up to four decimal digits, chunk i is worth 10000^i
+    defc(C_NSDecimalNumber, "decimalNumberWithDecimal:", +[](id, SEL, const void* p) -> id {
+        DecExt d;
+        if (p) {
+            const auto* s = static_cast<const unsigned char*>(p);
+            int exponent;
+            unsigned char len = s[4], isneg = s[5];
+            memcpy(&exponent, s, 4);
+            __int128 m = 0;
+            __int128 chunk = 1;
+            for (int i = 0; i < len && i < 16; ++i) {
+                unsigned short w;
+                memcpy(&w, s + 8 + 2 * i, 2);
+                m += static_cast<__int128>(w) * chunk;
+                chunk *= 10000;
+            }
+            d.m = isneg ? -m : m;
+            d.e = exponent;
+        }
+        return dec_make(d);
+    });
+    defc(C_NSDecimalNumber, "zero", +[](id, SEL) -> id { DecExt d; d.m = 0; return dec_make(d); });
+    defc(C_NSDecimalNumber, "one", +[](id, SEL) -> id { DecExt d; d.m = 1; return dec_make(d); });
+    defc(C_NSDecimalNumber, "notANumber", +[](id, SEL) -> id { DecExt d; d.m = 0; d.e = -127; return dec_make(d); });
+    defc(C_NSDecimalNumber, "defaultBehavior", +[](id, SEL) -> id { return dec_behavior_default(); });
+    // exact arithmetic (behaviour variants round through the handler's policy)
+    def(C_NSDecimalNumber, "decimalNumberByAdding:", +[](id self, SEL, id o) -> id { return dec_add(self, o, true); });
+    def(C_NSDecimalNumber, "decimalNumberByAdding:withBehavior:", +[](id self, SEL, id o, id) -> id { return dec_add(self, o, true); });
+    def(C_NSDecimalNumber, "decimalNumberBySubtracting:", +[](id self, SEL, id o) -> id { return dec_add(self, o, false); });
+    def(C_NSDecimalNumber, "decimalNumberBySubtracting:withBehavior:", +[](id self, SEL, id o, id) -> id { return dec_add(self, o, false); });
+    def(C_NSDecimalNumber, "decimalNumberByMultiplyingBy:", +[](id self, SEL, id o) -> id { return dec_mul(self, o); });
+    def(C_NSDecimalNumber, "decimalNumberByMultiplyingBy:withBehavior:", +[](id self, SEL, id o, id) -> id { return dec_mul(self, o); });
+    def(C_NSDecimalNumber, "decimalNumberByDividingBy:", +[](id self, SEL, id o) -> id { return dec_div(self, o, nullptr); });
+    def(C_NSDecimalNumber, "decimalNumberByDividingBy:withBehavior:", +[](id self, SEL, id o, id h) -> id { return dec_div(self, o, h); });
+    def(C_NSDecimalNumber, "decimalNumberByRaisingToPower:", +[](id self, SEL, long n) -> id { return dec_pow(self, n); });
+    def(C_NSDecimalNumber, "decimalNumberByRaisingToPower:withBehavior:", +[](id self, SEL, long n, id) -> id { return dec_pow(self, n); });
+    def(C_NSDecimalNumber, "decimalNumberByRoundingAccordingToBehavior:",
+        +[](id self, SEL, id h) -> id { return dec_round(self, h ? h : dec_behavior_default()); });
+    // exact text/compare (the inherited double-based answers lose digits on this class)
+    def(C_NSDecimalNumber, "stringValue", +[](id self, SEL) -> id { return str(dec_string(dec_of(self))); });
+    def(C_NSDecimalNumber, "description", +[](id self, SEL) -> id { return str(dec_string(dec_of(self))); });
+    def(C_NSDecimalNumber, "descriptionWithLocale:", +[](id self, SEL, id) -> id { return str(dec_string(dec_of(self))); });
+    def(C_NSDecimalNumber, "compare:", +[](id self, SEL, id o) -> long {
+        const DecExt* a = dec_of(self); const DecExt* b = dec_of(o);
+        if (!a || !b) return 0;
+        // align exponents before comparing mantissas
+        int e = a->e < b->e ? a->e : b->e;
+        __int128 p = 1, q = 1;
+        for (int k = a->e - e; k > 0; --k) p *= 10;
+        for (int k = b->e - e; k > 0; --k) q *= 10;
+        __int128 x = a->m * p, y = b->m * q;
+        return x < y ? -1 : x > y ? 1 : 0;
+    });
     // NSValue
     defc(V, "valueWithCGPoint:", +[](id, SEL, CGPoint p) -> id { return value_bytes(&p, sizeof p, "{CGPoint=dd}"); });
     defc(V, "valueWithCGSize:", +[](id, SEL, CGSize p) -> id { return value_bytes(&p, sizeof p, "{CGSize=dd}"); });
@@ -1661,7 +1900,14 @@ static id new_enumerator(std::vector<id> items) {
 }
 static void init_enumerator() {
     C_NSEnumerator = def_class("NSEnumerator", "NSObject");
-    def(C_NSEnumerator, "nextObject", +[](id self, SEL) -> id { auto* e = ext_get<EnumExt>(self); return e->i < e->v.size() ? e->v[e->i++] : nullptr; });
+    def(C_NSEnumerator, "nextObject", +[](id self, SEL) -> id {
+        auto* e = ext_get<EnumExt>(self);
+        if (!e || e->i >= e->v.size()) return nullptr;
+        // A value handed to guest code crosses as the handle the guest can name, the same translation an id-returning
+        // entry point applies; a low-arena handle or a guest image address passes through unchanged.
+        return reinterpret_cast<id>(
+            static_cast<uintptr_t>(app::host_object_handle(reinterpret_cast<uintptr_t>(e->v[e->i++]))));
+    });
     def(C_NSEnumerator, "allObjects", +[](id self, SEL) -> id {
         auto* e = ext_get<EnumExt>(self);
         std::vector<id> rest(e->v.begin() + std::min(e->i, e->v.size()), e->v.end());
@@ -1734,6 +1980,13 @@ static void init_dicts() {
         if (!is_dict(p)) { release(p); return nullptr; }
         return autorelease(p);
     });
+    defc(D, "dictionaryWithContentsOfURL:error:", +[](id self, SEL, id url, id* err) -> id {
+        std::string data;
+        if (!read_file(remap_path(utf8(send(url, "path"))), data)) { if (err) *err = nullptr; return nullptr; }
+        id p = plist_parse(reinterpret_cast<const uint8_t*>(data.data()), data.size(), is_subclass(reinterpret_cast<Class>(self), C_NSMutableDictionary));
+        if (!is_dict(p)) { release(p); if (err) *err = nullptr; return nullptr; }
+        return autorelease(p);
+    });
     def(D, "init", +[](id self, SEL) -> id { dx(self); return self; });
     def(D, "initWithCapacity:", +[](id self, SEL, NSUInteger) -> id { dx(self); return self; });
     def(D, "initWithDictionary:", +[](id self, SEL, id o) -> id { dx(self); for (auto& kv : dict_entries(o)) dict_set(self, kv.first, kv.second); return self; });
@@ -1766,9 +2019,9 @@ static void init_dicts() {
         return self;
     });
     def(D, "count", +[](id self, SEL) -> NSUInteger { return dx(self)->live; });
-    def(D, "objectForKey:", +[](id self, SEL, id k) -> id { return dx(self)->get(k); });
-    def(D, "objectForKeyedSubscript:", +[](id self, SEL, id k) -> id { return dx(self)->get(k); });
-    def(D, "valueForKey:", +[](id self, SEL, id k) -> id { return dx(self)->get(k); });
+    def(D, "objectForKey:", +[](id self, SEL, id k) -> id { return reinterpret_cast<id>(static_cast<uintptr_t>(app::host_object_handle(reinterpret_cast<uintptr_t>(dx(self)->get(k))))); });
+    def(D, "objectForKeyedSubscript:", +[](id self, SEL, id k) -> id { return reinterpret_cast<id>(static_cast<uintptr_t>(app::host_object_handle(reinterpret_cast<uintptr_t>(dx(self)->get(k))))); });
+    def(D, "valueForKey:", +[](id self, SEL, id k) -> id { return reinterpret_cast<id>(static_cast<uintptr_t>(app::host_object_handle(reinterpret_cast<uintptr_t>(dx(self)->get(k))))); });
     def(D, "valueForKeyPath:", +[](id self, SEL, id kp) -> id {
         std::string p = utf8(kp);
         id cur = self;
@@ -1790,7 +2043,7 @@ static void init_dicts() {
     def(D, "keyEnumerator", +[](id self, SEL) -> id { return autorelease(new_enumerator(dx(self)->keys())); });
     def(D, "objectEnumerator", +[](id self, SEL) -> id { return autorelease(new_enumerator(dx(self)->values())); });
     def(D, "objectsForKeys:notFoundMarker:", +[](id self, SEL, id ks, id marker) -> id {
-        std::vector<id> v; for (id k : arr_items(ks)) { id o = dx(self)->get(k); v.push_back(o ? o : marker); } return arr(v);
+        std::vector<id> v; for (id k : arr_items(ks)) { id o = reinterpret_cast<id>(static_cast<uintptr_t>(app::host_object_handle(reinterpret_cast<uintptr_t>(dx(self)->get(k))))); v.push_back(o ? o : marker); } return arr(v);
     });
     def(D, "keysSortedByValueUsingSelector:", +[](id self, SEL, SEL s) -> id {
         DictExt* e = dx(self);
@@ -1803,13 +2056,15 @@ static void init_dicts() {
         auto entries = dict_entries(self);
         bool stop = false;
         auto fn = reinterpret_cast<void (*)(id, id, id, bool*)>(block_invoke_ptr(block));
-        for (auto& kv : entries) { fn(block, kv.first, kv.second, &stop); if (stop) break; }
+        for (auto& kv : entries) { fn(block, reinterpret_cast<id>(static_cast<uintptr_t>(app::host_object_handle(reinterpret_cast<uintptr_t>(kv.first)))),
+                    reinterpret_cast<id>(static_cast<uintptr_t>(app::host_object_handle(reinterpret_cast<uintptr_t>(kv.second)))), &stop); if (stop) break; }
     });
     def(D, "enumerateKeysAndObjectsWithOptions:usingBlock:", +[](id self, SEL, NSUInteger, id block) {
         auto entries = dict_entries(self);
         bool stop = false;
         auto fn = reinterpret_cast<void (*)(id, id, id, bool*)>(block_invoke_ptr(block));
-        for (auto& kv : entries) { fn(block, kv.first, kv.second, &stop); if (stop) break; }
+        for (auto& kv : entries) { fn(block, reinterpret_cast<id>(static_cast<uintptr_t>(app::host_object_handle(reinterpret_cast<uintptr_t>(kv.first)))),
+                    reinterpret_cast<id>(static_cast<uintptr_t>(app::host_object_handle(reinterpret_cast<uintptr_t>(kv.second)))), &stop); if (stop) break; }
     });
     def(D, "keysOfEntriesPassingTest:", +[](id self, SEL, id block) -> id {
         auto entries = dict_entries(self);
@@ -1951,6 +2206,23 @@ static void init_dicts() {
         setx(self)->clear();
         for (id x : k) setx(self)->put_owned(x, nullptr);
     });
+
+    // NSMapTable / NSHashTable: the weak/strong collections UIKit and the frameworks use as caches and side tables.
+    // Here a map table is a dictionary and a hash table is a set; the options only pick how strongly they hold.
+    Class MT = def_class("NSMapTable", "NSMutableDictionary");
+    defc(MT, "mapTableWithKeyOptions:valueOptions:", +[](id self, SEL, NSUInteger, NSUInteger) -> id { id m = alloc(reinterpret_cast<Class>(self)); dx(m); return autorelease(m); });
+    defc(MT, "mapTableWithKeyOptions:valueOptions:capacity:", +[](id self, SEL, NSUInteger, NSUInteger, NSUInteger) -> id { id m = alloc(reinterpret_cast<Class>(self)); dx(m); return autorelease(m); });
+    defc(MT, "strongToStrongObjectsMapTable", +[](id self, SEL) -> id { id m = alloc(reinterpret_cast<Class>(self)); dx(m); return autorelease(m); });
+    defc(MT, "weakToStrongObjectsMapTable", +[](id self, SEL) -> id { id m = alloc(reinterpret_cast<Class>(self)); dx(m); return autorelease(m); });
+    defc(MT, "strongToWeakObjectsMapTable", +[](id self, SEL) -> id { id m = alloc(reinterpret_cast<Class>(self)); dx(m); return autorelease(m); });
+    defc(MT, "weakToWeakObjectsMapTable", +[](id self, SEL) -> id { id m = alloc(reinterpret_cast<Class>(self)); dx(m); return autorelease(m); });
+    def(MT, "initWithKeyOptions:valueOptions:capacity:", +[](id self, SEL, NSUInteger, NSUInteger, NSUInteger) -> id { dx(self); return self; });
+    Class HT = def_class("NSHashTable", "NSMutableSet");
+    defc(HT, "weakObjectsHashTable", +[](id self, SEL) -> id { id t = alloc(reinterpret_cast<Class>(self)); setx(t); return autorelease(t); });
+    defc(HT, "strongObjectsHashTable", +[](id self, SEL) -> id { id t = alloc(reinterpret_cast<Class>(self)); setx(t); return autorelease(t); });
+    defc(HT, "hashTableWithOptions:", +[](id self, SEL, NSUInteger) -> id { id t = alloc(reinterpret_cast<Class>(self)); setx(t); return autorelease(t); });
+    def(HT, "initWithOptions:capacity:", +[](id self, SEL, NSUInteger, NSUInteger) -> id { setx(self); return self; });
+    def(HT, "setRepresentation", +[](id self, SEL) -> id { return send_cls(C_NSSet, "setWithArray:", arr(setx(self)->keys())); });
 }
 
 // ---------------------------------------------------------------------------------------------------------------

@@ -561,3 +561,403 @@ guest image+0x3f589c
 That is the stdlib's allocation trap, i.e. a `swift_allocObject(metadata, size, align)` whose size/alignment came out
 unusable -- the same synthesized-metadata problem one level down: any `/Ma/` symbol answered with the eight-byte struct
 metadata hands back a VWT that cannot describe the type being allocated. Still no pixels, no touch.
+
+## 2026-11-22 (tenth pass): the Swift string discriminator is not the same on Android and Darwin
+
+The side-loaded runtime is the **Android arm64** build of Swift 6.2, and that build changes the layout of every
+`String` in the process. Android 11+ reserves the top byte of a pointer for memory tagging, so the stdlib moves
+`_StringObject`'s discriminator from byte 7 to byte 6 and gives a small string 14 bytes instead of 15. Quoting
+`stdlib/public/core/StringObject.swift` (swiftlang/swift, main):
+
+> On Android AArch64, we cannot use the top byte for large strings because it is reserved by the OS for memory tagging
+> since Android 11, so shift the discriminator to the second byte instead. This burns one more byte on small strings.
+
+with `isImmortal` testing bit 55, `isSmall` bit 53, `isBridged`/`isASCII` bit 54 and `isForeign` bit 52 on Android
+(63/61/62/60 everywhere else). This guest and its literals are Darwin-encoded: count `0xD0...` in word 0 and object
+`0x8000...|ptr` in word 1 for large strings, and the `0xE0|count` nibble in **word 1** for small ones (verified in the
+app's own code at `image+0x3f5960`, `mov w0,#0x2820; mov x1,#-0x1e00000000000000` for `"( "`).
+
+So the stdlib misreads a guest string as a large one and uses its first eight text bytes as a count. Observed on device
+as `String.append(_:)` of an empty string onto `"with URL: "`:
+
+```
+[APP] string append: "with URL: " <- "" | self 0x4c52552068746977 0xea0000000000203a other 0xd000000000000000 0x8000007dcc0d3cd0
+Fatal error: failed to allocate 93597679774112 bytes of memory with alignment 8
+swift_reportError <- ... <- swift_allocObject <- String._copying <- _StringGuts.append(_StringSlice) <- image+0x3f589c
+```
+
+`93597679774112` is `0x552068746977`, the masked first word of `"with URL: "`; `prepareForAppendInPlace`
+(libswiftCore+0x2aa474) takes its not-small branch because `tbnz object,#0x35` tests the Android isSmall bit.
+
+**Fix applied:** `_$sSS6appendyySSF` is answered by the loader (swiftcall: destination `String*` in x20, appended
+`String` in x0/x1). It decodes both operands with the loader's Darwin readers, concatenates, and writes the result back
+in the Darwin encoding through `app_dict::make_string_ref`. The RevenueCat log line that aborted now completes:
+
+```
+[APP] string append -> "Purchases is being configured using a proxy for RevenueCat with URL: "
+```
+
+**Consequence, and the reason this is a plan-level finding rather than a bug fix:** every out-of-line stdlib `String`
+operation on a guest string is unsafe (hashing, indexing, `Array<String>` element copies, stdlib interpolation). Only
+*imported* entry points can be shimmed this way, one at a time. The structural fix is a **Darwin-built** Swift runtime
+-- a real `libswiftCore.dylib` from an iOS dyld shared cache loaded as a side image, the way the armv7 path already
+loads the 32-bit one -- not more shims over the Android build.
+
+Also this pass: `swift_arrayDestroy` is validated before it is forwarded (an element metadata whose value-witness slot
+is not a table destroyed the process from `image+0x618eb4`, `swift_arrayDestroy+0x84` reading `[0x8 + 2]`); unusable
+element metadata now skips the destroy and leaks instead. `LOADER_TRACE_CLASS` prints each guest class's superclass
+name.
+
+## 2026-11-22 (tenth pass, continued): what the app's own views are
+
+`LOADER_TRACE_CLASS=1` resolves the superclass of every guest class. The calculator is **not** SwiftUI for its main
+surface:
+
+| guest class | superclass |
+| --- | --- |
+| `PrimaryView` | `SCNView` |
+| `KeypadView`, `ButtonView`, `ReadoutView`, `SettingsView`, `LaunchSequenceView` | `UIView` |
+| `ViewController` | `UIViewController` |
+| `NavigationController`, `SettingsViewController` | `UINavigationController` |
+
+So T2/T3 need a **SceneKit renderer** (`chroma.scnassets/Main.scn`, `Numbers.scn`) plus the UIKit fake view tree for
+the keypad and readout -- the 2,376 SwiftUI imports are overlays/settings, not the keypad. That is the smallest
+renderable target the app offers, and it is what a pixel milestone should be measured against.
+
+## 2026-11-22 (tenth pass, current wall)
+
+With the string append and the array-destroy guard in place the launch block runs further and now dies in the runtime's
+conformance machinery: `swift_getWitnessTable` (entered through the loader's checked shim) faults at
+`libswiftCore+0x4b8cc4` (`fault_addr=0x8`) for a conformance the Android runtime cannot complete for a guest/generic
+type. Stack: `image+0x5b3b8` (conformance cache thunk) <- `image+0x618ef4` <- `image+0x435cdc` <- `image+0x600fc8` <-
+`image+0x7272cc` <- `image+0x723508` <- `image+0x68d8` <- `libswift_Concurrency`. Still no pixels, no touch.
+
+Status log: 2026-11-22 (tenth): Darwin/Android string discriminator identified and shimmed for `String.append`;
+array-destroy guard; guest superclass map (PrimaryView = SCNView); wall now `swift_getWitnessTable` for guest
+conformances.
+
+## 2026-11-23 (eleventh pass)
+
+### What moved
+
+The conformance wall is gone (the witness-table shim now forwards only when both the conformance and the type
+metadata really live in `libswiftCore.so`). Two more Darwin-string entry points were answered in the loader, and the
+launch block now gets through RevenueCat's startup logging:
+
+- `_$sSS6appendyySSF` -- already shipped; still the reason the RevenueCat URL line renders correctly.
+- `_$sSKsSS7ElementRtzrlE6joined9separatorS2S_tF` (`[String].joined(separator:)`) -- new `app_string_joined` thunk.
+  `Array` is one word (the storage pointer); count is at `+0x10`, String elements start at `+0x20` with stride 16. The
+  reader decodes each element with the Darwin readers and writes the result back in Darwin immortal form, so the
+  Android stdlib never sees the guest's discriminator bits. Elements are bounds- and mapping-checked first, and a
+  storage that does not look like an `Array<String>` yields an empty string instead of a fault.
+- `app_swift_struct_metadata()` -- the one record every unknown `/Ma/` accessor answers with -- is now 32 words instead
+  of 8, with real String/Any metadata in the class-metadata generic-argument slots at `+0x90`/`+0x98` (a null slot is
+  pointed back at the record instead of being dereferenced as `[0 + 0x90]`). Generic stdlib code that reads a
+  `_DictionaryStorage<K, V>` argument vector no longer lands in the loader's neighbouring statics.
+
+With those in, a full run reaches `[APP] run loop: pumping (thread=1)` and `[APP] dispatch: main queue drain ready`
+without any `Signal` at all; earlier runs died before the main run loop ever started. Runs are still not stable: three
+of four abort, and the failures are now inside the guest's own async `main`.
+
+### Current wall: the guest's async main reads a poisoned global
+
+The repeatable failure is in the guest image, not the stdlib:
+
+```
+image+0x68f4  ldr  x8, [x20]            ; x8 = isa of the object main() just built
+image+0x68f8  adrp x9, 0x1009ad000
+image+0x68fc  ldr  x9, [x9, #0x120]     ; a global pointer
+image+0x6900  ldr  x9, [x9]             ; ...its first word
+image+0x6904  and  x8, x9, x8
+image+0x6908  ldr  x8, [x8, #0x90]      ; <- fault: x8 = 0x4000000000000000
+```
+
+`fault_addr=0x90`, `0x3ffffffffffffff8` and this frame are the same value seen from three directions: `0x4000_0000_0000_0000`
+is what a *chained-fixup bind word with ordinal 0 and no next* looks like before relocation (`isBind` is bit 62 in
+`DYLD_CHAINED_PTR_ARM64E`). Two candidate readings remain, and they lead to different work:
+
+1. **Unapplied fixup.** Some page chain was not walked (the loader reports only 47 page chains for 13,262 binds, which
+   is low for this image), leaving live slots holding the raw encoding. Fix: sweep every writable segment after the
+   relocation pass, report any word whose bits are `0x4000...`, and repair the page-chain walk (most likely the
+   `DYLD_CHAINED_PTR_START_MULTI` / last-page handling).
+2. **Real data.** The guest's own static cache holds that bit as a sentinel (an uninitialised metadata cache entry),
+   and the code is doing something legal that only works with the real Darwin runtime. Fix: stop shimming and supply a
+   real `libswiftCore.dylib`/dyld shared cache to the guest.
+
+Telling them apart is cheap: extend the post-relocation sweep above and look at whether `0x1009ad120` itself appears in
+the chain-slot list.
+
+### Sweep result (2026-11-23)
+
+The loader now scans every `__DATA*`/`__AUTH*` segment after both the chained and the `dyld_info` passes and prints any
+word whose bits 62:63 are `01`. One run reports 332 such words, and **none of them is the clean `0x4000000000000000`**:
+they are type-flag words (`0x7fffffff02030007`), ASCII from string data (`0x617267`), and similar. So an unapplied
+page chain leaving raw bind words in data is *not* the explanation: the sweep would have shown the exact pattern.
+
+The two values read at the faulting site are:
+
+- `[0x1009ad120]` in the file is `0x8010000000000bd0` -- an `arm64e` **auth rebase** slot (bit 63 set, target
+`0xbd0`), which the walk does relocate. At runtime the loaded value's first word is `0xd280000158000080`, i.e.
+instruction bytes (`mov x1, #0; ldr x0, #16`), so the global holds a pointer into code, not into a cache entry.
+- the `and` result is `0x4000000000000000`, which is where the reported `fault_addr` comes from.
+
+That points at reading hypothesis 2 (a Darwin-only encoding this process cannot reproduce), or at the guest taking a
+path that assumes a real iOS runtime, rather than at a missed fixup chain. Confirming it needs one more step: print
+what `x20` is at `image+0x68f4` (which symbol the object was built from) and which accessor filled the isa.
+
+A practical consequence for the sweep as shipped: it is diagnostic only. Its loose mask also matches ordinary data, so
+a future version should require `next == 0 && ordinal == 0 && addend == 0` before calling a word unrelocated.
+
+### Two abort paths also seen
+
+- `Signal 6` in `abort` right after the storyboard's view nib loads (`BYZ-38-t0r-view-8bC-Xf-vdC.nib: 16 objects`), i.e.
+an `objc_`/Swift assertion during view instantiation. Not yet triaged.
+- `Signal 11` at `fault_addr=0x100000030057` (a type-flags word read as a pointer) when the Any-metadata slot is filled
+  with a raw `$sypN` symbol value rather than validated metadata; the loader now uses the same validated
+  `app_dictstorage` metadata for that slot.
+
+Nothing is rendered and nothing is touch-ready: `painted N px` has never appeared, and no `LOADER_UI_TREE` dump has
+been taken from a run that survived the launch block.
+
+Status log: 2026-11-23 (eleventh): `[String].joined` shim, larger `/Ma/` record with real Key/Value metadata; launch
+block reaches the main run loop; remaining failures are inside the guest's async `main` on a `0x4000...` fixup-shaped
+value; the post-relocation sweep ruled out a missed fixup chain, so the wall is Darwin-specific behaviour in the
+guest's own startup code.
+
+### Where this leaves the pixel goal
+
+Three routes to `painted N px`, cheapest first:
+
+1. **Keep shimming startup** (current route). Each new `Signal` is one import or one metadata record, and the machine
+   is now past the string and conformance walls. Cost: unbounded, because every fix reveals the next Darwin-only
+   assumption; benefit: no new binaries and the loader stays a single Android-only artifact.
+2. **Give the guest its own stdlib** -- a Darwin arm64 `libswiftCore.dylib` (a device dyld shared cache has one) as a
+   side image loaded at the guest's expected path. This removes the whole Darwin/Android discriminator class and the
+   fabricated-metadata class in one step and is the structurally correct fix. Cost: extracting the image and wiring
+   the loader's dynamic-link step to it.
+3. **Render without the app's startup** -- drive `PrimaryView`'s `SCNView` plus the fake view tree from the loader
+   directly (the tenth pass's T2/T3 path). This gets pixels without the SwiftUI/RevenueCat/StoreKit startup, and is
+   the smallest measurable pixel milestone, but it is a demo of the renderer rather than of the app.
+
+Route 2 is the one worth doing next, with route 3 as the fallback if no arm64 Darwin cache is available.
+
+## 2026-11-23 (twelfth pass): the app has a frame and takes touches; the launch view is empty
+
+The process no longer dies during launch. Every fault below only costs the callback it happened in, so the window the
+app built is presented, composited and hit-tested, and the run loop keeps ticking.
+
+**What changed (all in the host, no guest patch):**
+
+- `LOADER_KEEP_ALIVE=1` arms a recovery point (`sigjmp_buf`) around each guest callback the run loop invokes -- the
+  frame hook, `_dispatch_main_queue_callback_4CF`, our own queued blocks, timers -- plus the launch sequence and nib
+  instantiation. The SIGSEGV/SIGBUS/SIGILL/SIGTRAP handler, `std::terminate` and an alarm all return to that point
+  (`app::recover_to_loop`, `app::fault_guard_arm` in `app_foundation2.cpp`; call sites in `android_loader.cpp`
+  `segv_handler`, `app_main.cpp` `run_main`/`prepare`, `app_nib.cpp` `load_nib`).
+- `LOADER_MAIN_QUEUE_TIMEOUT=<s>` (default 2, `0` disables): the main-queue drain runs under an alarm, so a MainActor
+  job that suspends on something that will never resume (`await` on the RevenueCat/StoreKit startup work) no longer
+  freezes the loop forever.
+- `segv_handler` also dumps x19-x22 object words; the launch aborts that used to surface as `Signal 6` now name the
+  library, the function and the surrounding instructions.
+- Hit testing uses the effective rect when a view's `bounds` is empty (a Swift view laid out by Auto Layout only):
+  touches walked straight past `LaunchView` to the window before this.
+- Touch delivery walks the responder chain, but only to the app's own classes (`_Tt*`): every fake framework view
+  shares one implementation and therefore "responds" to `touchesBegan:`, so `UIImageView` used to swallow the tap.
+
+**Measured on the device** (SM-S926B, `LOADER_APP=1 LOADER_ALLOW_UNRESOLVED=1 LOADER_AUDIO=0 LOADER_KEEP_ALIVE=1`,
+`LOADER_APP_TAP="160,300@4;160,420@8"`, 14 s, killed by `timeout` = exit 137):
+
+```
+[APP] entering main run loop                     run loop: pumping (thread=1)
+[APP] dispatch: main queue still busy after 2s (a MainActor job that never resumes); continuing without it
+[APP] tree UIWindow 320x568 -> UIView -> UIView(bg 0,0,0,1) -> _TtC10SimpleCore10LaunchView -> UIImageView
+[APP] hit UIWindow/UIView/UIView/LaunchView/UIImageView local=160.0,300.2 inside=1
+[APP] touchesBegan:withEvent: -> _TtC10SimpleCore10LaunchView (1) at 160.0,300.2
+[APP] touchesEnded:withEvent: -> _TtC10SimpleCore10LaunchView (1) at 160.0,300.2
+[APP] ui compositor: painted 0 px of 1080 x 1920 over 1 windows   (frame is a single colour: black)
+```
+
+So: a full 1080x1920 frame is composited from the app's own view tree and would be presented to the surface; taps are
+hit-tested through the app's view chain and reach the app's Swift `LaunchView` for `touchesBegan:`/`touchesEnded:`.
+
+**Why the frame is still blank, in order of cost:**
+
+1. `LaunchView`'s full-screen `UIImageView` has no image: the launch artwork comes from `Assets.car`, which no shim
+   decodes, so the compositor has nothing to paint (the black `UIView` behind it is painted).
+2. After the first recovered fault the main queue is abandoned (its lock is held by the abandoned drain), so the
+   app's Swift-concurrency work stops. The launch sequence is a `Task`/`asyncAfter` chain, so it never advances to
+   `PrimaryView`.
+3. `PrimaryView` is an `SCNView`: the calculator body is SceneKit geometry (`chroma.scnassets` etc.), still
+   unimplemented, and its readout/keys are SwiftUI/CoreText.
+
+The immediate next step that would show app content is therefore (1): decode `Assets.car` (or any PNG payload) into
+the fake `UIImage`, because the compositor already paints `UIImageView` bitmaps and `UILabel` text.
+
+## Twelfth pass: the composite can draw its own text
+
+The command-line loader has no host text engine: `host_text_draw`, `host_text_measure` and `host_window` are weak and
+null there, because `src/platform/android_app.cpp` (the JNI glue that owns them) is not part of `build_cli.sh` — only
+the Gradle host app links it. Every `ui_text_run` therefore returned immediately and every label in the composite was
+blank; the frames were geometry and nothing else.
+
+Fix: `src/gfx/ttf.{hpp,cpp}` is a self-contained TrueType reader and rasterizer, and `ui_text_run_ttf` in
+`src/app/app_uikit.cpp` is used whenever `host_text_draw` is null. It reads one of `/system/fonts/Roboto-Regular.ttf`,
+`RobotoStatic-Regular.ttf` or `DroidSans.ttf` (head/maxp/hhea/hmtx, `cmap` formats 4 and 12, `loca`/`glyf` for simple
+and composite outlines), flattens quadratic contours and scan-converts with a 4x4 supersample, so labels get real
+antialiased glyphs at the sizes UIKit asks for. `ui_text_measure` measures with the same font when the host cannot.
+
+Bugs the on-device ASCII probe (`LOADER_UI_TRACE_TEXT` prints a glyph's coverage as text) caught, in order:
+
+- Contour walk stopped early and skipped points when two control points followed each other, drawing sheared scribbles.
+  The fix inserts the implied on-curve midpoints first and walks until the contour returns to its start point.
+- The bitmap was built bottom-up, so glyphs rendered upside down. Rows now start at the top (`yoff = -y1`).
+- All flattened contours shared one point array and the fill treated the join from one contour to the next as an edge,
+  which filled phantom triangles — `W` and `m` were solid blobs. The fill now walks each contour's own range.
+
+Frame dump: only frames with pixels count towards `LOADER_UI_DUMP_FRAMES`. The first compositions happen before any view
+has content, and the budget used to be spent on those all-black frames, so the dump was always black.
+
+Result on device (`run45.log`, `ui45.ppm`): `ui compositor: painted 23034 px of 1080 x 1920` and the overlay reads
+`UIWindow 320x568`, `UIView 320x568`, `UIView 320x568`, `_TtC10SimpleCore10LaunchView 320x568`, `UIImageView 320x568` in
+clean antialiased type. The window's root view controller is now `_TtC20andyworks_calculator20NavigationController`.
+
+Still open: the app's own keypad/readout never builds. The async `main` job faults at guest `image+0x6908`
+(`ldr x8,[x8,#0x90]`) right after `Locale.region`/`Region.identifier`, and with `LOADER_KEEP_ALIVE` the fault is
+recovered but that MainActor job never resumes ("main queue still busy after 2s"). The fault address of `0x90` means the
+`isa & _swift_isaMask` step produced zero, i.e. the receiver was a *tagged* pointer (`0x8000...`), not an object. Next
+step is to symbolize `image+0x6908` against the Mach-O symtab and find which call passes a tagged NSNumber/bridged value
+where Swift expects a class instance.
+
+## Thirteenth pass: the two tracks merged, and the calculator is on the phone
+
+The renderer track (`app_scenekit.cpp`: SceneKit stand-ins, `LOADER_FAKE_CALC_UI`, touch logging) was merged into this
+tree, because this tree has the compositor's text path (`ttf.cpp`, `ui_text_run_ttf`, `ui_draw_label`) and the other copy
+has no text at all — the two halves are only useful together. Its four small hooks were re-applied here (`init_scenekit`
+declaration and call in `init_uikit`, the `LOADER_FAKE_CALC_UI` branch in `app_UIApplicationMain`, one line in
+`build_cli.sh`).
+
+Two defects in the renderer track's report, found by running it:
+
+- Its `build26.log` is empty and the binary it shipped contains none of the new code (`painted 0 px`, no
+  `fake calc UI:` lines). Rebuilt in its own tree: `build27.log` exit 0, and the code is there.
+- `adb push /c/Users/...` fails with "cannot stat": adb is a Windows binary and with `MSYS_NO_PATHCONV=1` the MSYS path
+  is not translated. Push with `C:/Users/...` and compare `md5sum` on both sides — the first device run silently ran the
+  *old* binary because the failed push was piped through `tail`.
+
+Fake UI keys got real text: the guest draws its key glyphs with CoreText, which does not exist here, so `make_key_button`
+adds a `UILabel` child carrying the title, and the readout gets a right-aligned bold label. `ui_paint` already draws any
+view whose `text` property is set, so no compositor change was needed.
+
+Device result (`run50.log`, `ui50.ppm`):
+
+- `fake calc UI: screen 320x568` → `UIWindow → PrimaryView → ReadoutView + KeypadView(20 ButtonViews)`.
+- `ui compositor: painted 1987092 px of 1080 x 1920` — 96% of the screen, six flat colours plus antialiased glyph edges.
+- `touch: ButtonView '7' touchesBegan at 34.0,38.5 (tag 104)` — the headless tap at `44,262` in points landed dead centre
+  of the `7` key, so hit-testing and the responder chain work through the fake tree.
+- `ui50.png`: readout `0`, `AC ± % ÷`, `7 8 9 ×`, `4 5 6 -`, `1 2 3 +`, `00 0 . =` in the right colours.
+
+So the milestone is met on both halves: pixels from the software compositor and the device font, and touch reaching the
+guest's own view classes. What this does *not* prove is guest-side logic running: `LOADER_FAKE_CALC_UI` deliberately
+skips the app's startup, so `AC`/`7` change nothing on screen yet — that needs the async `main` fault (tagged-pointer
+metadata, `image+0x6908`) fixed so the guest's own keypad and state machine run.
+
+## Fourteenth pass: the `image+0x6908` fault, and what was behind it
+
+Disassembly of the app's own `andyworks-calculator` binary (`calc324-bin`, pulled from the device) located the fault
+exactly: `image+0x68f4` loads `[x20]`, `image+0x68fc` loads `_swift_isaMask` through `__got` (`image+0x9ad120`),
+`image+0x6904` masks, `image+0x6908` reads `[masked + 0x90]`. The `lr` chain puts that code under
+`libswift_Concurrency.so+0x957e4` with `[x22+8] = image+0x10544`, i.e. an **async resume function**, and the function
+tail-calls `_swift_task_reportUnexpectedExecutor` (resolved from the stub's chained-fixup import). So the crash was never
+a bad `_swift_isaMask`: it was Swift's **actor-isolation assertion failing** and then walking a bogus executor object.
+
+Evidence the mask was already fine: the new crash dump prints the slot and the value behind it —
+`isaMask slot 0x…9ad120 -> 0x… -> 0x0000fffffffffff8` (non-zero) — and `[x20]` held `10.0`, the app's own
+`fmov d0, #10.0` literal, so `isa & mask` was 0 no matter which mask width was used.
+
+Changes:
+
+- `_swift_isaMask` is now the canonical Darwin arm64 value `0x007ffffffffffff8`; `_objc_debug_isa_class_mask` and
+  `_objc_debug_isa_magic_mask` are bound to real storage as well (`app_runtime.cpp`).
+- Tagged pointers are handled instead of dereferenced: `app::is_tagged_pointer`, `app::tagged_pointer_class`,
+  `class_of`, `object_getClass`, `object_setClass` and `object_getClassName` check bit 63 first and resolve
+  NSNumber/NSString/NSDate/NSIndexPath from the tag (`app_runtime.cpp`, `app.hpp`).
+- `_swift_task_isCurrentExecutor` / `…WithFlags` are answered by the loader (`swift_rt_is_current_executor` → true).
+  A `@MainActor` job run by this port's run loop *is* on the main thread; the checked-concurrency runtime only tracks
+  the current executor through its own enqueue path, so the assertion was failing on a job that is in fact correctly
+  placed. `LOADER_TRACE_ISOLATION=1` logs each answer.
+
+Device result (`run59.log`): `isolation: isCurrentExecutor -> true` ×5, no fault, no crash — the `image+0x6908` fault is
+gone and the launch gets further than before (past the isolation checks into `Locale.current`).
+
+Next blocker, found immediately after (`run60.log`): `Scudo ERROR: corrupted chunk header …; most likely due to memory
+corruption`, then `SIGABRT`. With `LOADER_DICT_BRIDGE=empty` the app instead traps in guest code (`SIGTRAP`, `pc == lr`),
+which is the missing-Info.plist-key path — so the app needs the dictionary. Prime suspect is `app_dict::build`, which
+fabricates a native Swift `_RawDictionaryStorage`: its `_rawKeys`/`_rawValues` are plain `calloc` buffers with no Swift
+storage header, so any retain/release or copy-on-write the runtime performs on them writes through a bogus object.
+The fix is to allocate those two buffers as real `_ContiguousArrayStorage` objects (isa + pinned refcount + count/capacity
+header, elements after it) or to build the dictionary through libswiftCore's own initializer, rather than by hand.
+
+## 2026-11-25 (fifteenth pass, Agent 2): fresh-emulator repro + Assets.car decoder
+The fresh emulator-5554 (x86_64 host, arm64 translation) had no deployed payload; everything was re-pushed and the
+harness re-established, so every agent can repro now:
+- `/data/local/tmp/calc324/andyworks-calculator.app` (310 files, md5-verified extraction at build/calc324_x).
+- `/data/local/tmp/swiftrt/` — all 21 libs from build/swiftrt/aar/jni/arm64-v8a (the runtime was only on the old
+  SM-S926B; **without it the app cannot run at all** — with it, hooks install and the launch path runs again).
+- Loader pushed as `/data/local/tmp/xnuroid_loader_agent2` (current tree build).
+
+**Without swiftrt**: crash in the guest async prologue (`STP q…` to `[x20=0]`, guest file offset 0x87c0c), reached via
+`MainActor.shared` (`_$sScM6sharedScMvgZ`) + `unownedExecutor` (`_$sScA15unownedExecutorScevgTj`) both zero-answered by
+shim_app_nil. Whoever owns executor stubs must give `MainActor.shared` a real object and `unownedExecutor` a valid
+UnownedSerialExecutor pair, or route the hop like `swift_rt_is_current_executor` already does.
+
+**With swiftrt**: storyboards load, LaunchView nib path reached, Info.plist bridge builds the native Dictionary
+(44 entries) — then Signal 11 inside libswiftCore at a `STR Q0,[X1]` with
+`X1 = 0x8000_7644bc357370`: a bridged-object word (bit 63 set) pointing into the guest __TEXT, i.e. an immortal
+CFConstantString backing a String read out of the Info.plist dictionary. The runtime treats the bridge word as a
+writable buffer (length 19 ≥ 0x10 → copies Q0/Q31 pairs). This is the String-bridge lane (Agent 6): the fake bridge
+strings must carry a `_StringObject` layout the runtime recognizes as immortal/non-mutable, or the mutating String
+entry points need hooks. Full log: build/run4.out (device: /data/local/tmp/run4.out).
+
+**Assets.car (BOM/CAR) decoder — DONE and validated** (src/app/app_car.cpp + app_car.hpp, Agent 2):
+- Python reference first (build/car_proto/*.py): BOMStore parse, RENDITIONS B+ tree (leaf pair = [csi_block,
+  descriptor], node headers/entries big-endian), CSI little-endian TLVs, KCBC chunk walk (20-byte header:
+  magic+unk8+chunkH@12+compLen@16, LZFSE stream at +20), own LZFSE decoder (lzfse_py.py). All 66 LZFSE renditions in
+  main.car decode with exact byte counts; 1024x1024 app icons render pixel-perfect to PNG.
+- C port compiled for Android and validated on-device against both catalogs (391 + 458 renditions; icons BGRA,
+  shopBackground 2436x2436 5BGR). Hooked API for the UIImage lane: `app_car::load_bundle_dir(game_dir)` +
+  `app_car::image_named(name, scale_pct)` → `{pixels,w,h,scale,bpp,pixfmt}` (cached). Color-well renditions
+  (button-*.png 72x72 ' 8AG' with KLNI TLVs and no payload) are gradients the app draws itself, not stored pixels —
+  CAR decode is for icons/photos/readout art. Still undecoded: comp=11 (deepmap2), comp=5, DWAR (HEIF) payloads.
+- Build wiring pending (Agent 7 holds build_cli.sh): add lzfse_cli.o rule, src/app/app_car.cpp to sources, link
+  build/lzfse_cli.o (exact lines posted on agents/help.md).
+
+Two lessons encoded for the future: (a) the arm64 Swift runtime must be deployed before any Goal-2 run is meaningful;
+(b) when the current build regresses vs run64, compare binaries — Agent 6's swift-interop additions changed the
+launch path past the old stall.
+
+## 2026-11-26 (Goal 3, JellyCar Worlds): the window was never presented
+The game ran (frames, ticks, thousands of draws per frame) but the emulator screen was one flat colour for the whole
+run, so every visual check of Goal 3 was made against nothing. Cause was not the game: Unity's iOS player presents a
+drawable with the **pre-iOS-13 `[CAMetalDrawable present]`** call, and `mtlgl::commit` handled that path by dumping the
+frame to `LOADER_FRAME_DIR` and returning — `gles::present_texture` (the blit to the Android window surface) was only
+reached on the `presentDrawable:` path, which this title never uses. The window therefore kept the `show_boot_frame`
+clear (`#0f141f`) from before the engine started, and the frame PNGs in `frames/` were the only pictures of the game
+that existed.
+
+**Fix** (`src/gfx/mtl_gles.hpp`): `presented_texture(drawable)` now owns the "which texture is the presented image"
+choice (the drawable's texture, else the last full-size render target); `commit()` keeps the consumed legacy drawable
+and, on the legacy branch, blits it with `gles::present_texture(t->id, t->w, t->h)` before `glFlush()`.
+
+Verified on emulator-5554 (`[GLES] present #6 tex=95 1080x481 ... win_surf=0x…` and a screencap with real content
+instead of one colour). The remaining Goal-3 blockers, all measured after the fix:
+
+* **boot never advances by itself**: `[MANAGED] scene "boot" made no progress for 930 frames`, and the loader's
+  fallback `LoadSceneAsync("menus")` loads a scene with `roots=0` — an empty scene, so nothing appears. `Bootup`
+  holds `_camera / _cardUI / _worlds / _fallbackFonts / _demoMusicPlaylist / _commandLineHelper / _parChallenge`
+  and the boot scene has 66 GameObjects, 60 Transforms, 7 SkinnedMeshRenderers, 3 UI Images, 1 Canvas, 2 Cameras and
+  24 URP post-processing volume components.
+* **NullReferenceException** (managed symbols via `LOADER_IL2CPP_SYMS`): `Menu_TitleMenu::OnWillHide` from
+  `<_showSequence>d__41::MoveNext` via `UnityEngine.SetupCoroutine::InvokeMoveNext`.
+* **geometry is fine, shading is not**: with `LOADER_GL_SOLID=1` the whole 1080x481 drawable is magenta (every draw
+  runs and covers the screen), so the black frame is the shader/URP post chain, not culling, camera or the blit.
+  The only visible pixel content otherwise is a 48x48 "ERR" tile at the top right — a `UnityEngine.UI.Image` on the
+  screen-space-overlay canvas (the overlay draws after post-processing, which is why it is the one thing that shows).

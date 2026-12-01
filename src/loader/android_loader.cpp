@@ -234,7 +234,10 @@ static uint64_t strip_pac(uint64_t a) {
 // Prints "[kind] detail" for an address. kind: image / tramp / loader / libc / libc++ / other.
 // Returns 1 for guest image, 2 for trampoline, 3 for loader, 4 for libc, 0 otherwise.
 static int describe_addr(int fd, uint64_t a, bool is_return_addr = false) {
-    {
+    // Only strip a tag when the value is not already a live guest code address: 0x7854a7861298-style image
+    // PCs have bit 38 set, so stripping them unconditionally turned every guest frame into "other unmapped" and
+    // hid the il2cpp symbol the crash report needs.
+    if (!in_image(a) && !in_tramp_pool(a)) {
         uint64_t s = strip_pac(a);
         if (s != a) {
             wr_str(fd, "(pac-signed, stripped to "); wr_hex(fd, s); wr_str(fd, ") ");
@@ -1221,10 +1224,22 @@ void* resize(void* p, size_t n) {
 }
 
 // Every guest mapping lands in the same window, in the half malloc is not using.
-void* map(size_t length, int prot, int flags, int fd, off_t offset) {
-    if (!enabled() || (flags & MAP_FIXED)) return mmap(nullptr, length, prot, flags, fd, offset);
+void* map(size_t length, int prot, int flags, int fd, off_t offset, uintptr_t want = 0) {
+    if (!enabled()) return mmap(reinterpret_cast<void*>(want), length, prot, flags, fd, offset);
     size_t pages = static_cast<size_t>(round_up(length, 4096));
     std::lock_guard<std::mutex> l(g_mu);
+    if (flags & MAP_FIXED) {
+        // Darwin MAP_FIXED names the address, and the guest names ranges it owns (Unity re-reserves a block it just
+        // unmapped). Passing nullptr with MAP_FIXED instead asked the kernel to map at address 0, which fails, so a
+        // PROT_NONE reservation of 640 KB came back MAP_FAILED and the guest aborted.
+        if (want < g_lo || want + pages > g_hi) {
+            wr_str(2, "[ARENA] fixed mmap outside the guest window, refusing\n");
+            return MAP_FAILED;
+        }
+        void* r = mmap(reinterpret_cast<void*>(want), length, prot, flags, fd, offset);
+        if (r != MAP_FAILED && want + pages > g_down) g_down = want & ~static_cast<uintptr_t>(4095);
+        return r;
+    }
     uintptr_t lo = (g_down - pages) & ~static_cast<uintptr_t>(4095);
     if (lo < g_up) { wr_str(2, "[ARENA] guest mmap out of window\n"); return MAP_FAILED; }
     void* r = mmap(reinterpret_cast<void*>(lo), length, prot, flags | MAP_FIXED, fd, offset);
@@ -1471,12 +1486,201 @@ static const char* cfstring_cstr(uint64_t p) {
     return reinterpret_cast<const char*>(w[2]);
 }
 
-static void log_nslog(uint64_t fmt_obj) {
+// Text of a fake NSString object; defined with the fake Foundation layer further down this file.
+static const char* fake_string_cstr(uint64_t p);
+static bool read_guest_cstr(uint64_t p, char* dst, size_t cap);
+
+// The text of an NSLog format: Unity and il2cpp build their formats at run time, so it is a fake NSString rather than
+// a __CFConstantString.
+static const char* nslog_format(uint64_t fmt_obj) {
     const char* s = cfstring_cstr(fmt_obj);
+    if (!s) s = fake_string_cstr(fmt_obj);
+    return s;
+}
+
+static void log_nslog(uint64_t fmt_obj) {
+    const char* s = nslog_format(fmt_obj);
     wr_str(2, "[NSLog] ");
     if (s) wr_str(2, s);
     else { wr_str(2, "<NSString "); wr_hex(2, fmt_obj); wr_str(2, ">"); }
     wr_str(2, "\n");
+}
+
+// NSLog with its arguments. Unity logs exception messages and their managed stack traces through a format plus one
+// %@/NSString argument, so printing the format alone hid every trace (an exception then appeared as its first line
+// followed by a blank line). Formats the subset those logs use; unknown conversions consume their argument and are
+// printed literally.
+template <typename NextInt, typename NextDouble>
+static void nslog_expand(const char* s, std::string& out, NextInt next_int, NextDouble next_double) {
+    char buf[64];
+    for (const char* p = s; *p;) {
+        if (*p != '%') { out.push_back(*p++); continue; }
+        const char* start = p++;
+        if (*p == '%') { out.push_back('%'); ++p; continue; }
+        while (*p && std::strchr("-+ #0'", *p)) ++p;
+        while (*p >= '0' && *p <= '9') ++p;
+        if (*p == '.') { ++p; while (*p >= '0' && *p <= '9') ++p; }
+        while (*p == 'l' || *p == 'h' || *p == 'z' || *p == 'j' || *p == 't') ++p;
+        const char conv = *p;
+        if (!conv) { out.append(start); break; }
+        ++p;
+        switch (conv) {
+            case '@': {
+                const uint64_t o = next_int();
+                const char* t = cfstring_cstr(o);
+                if (!t) t = fake_string_cstr(o);
+                if (t) out += t;
+                else { snprintf(buf, sizeof buf, "<obj %#llx>", static_cast<unsigned long long>(o)); out += buf; }
+                break;
+            }
+            case 's': {
+                char tmp[512];
+                if (read_guest_cstr(next_int(), tmp, sizeof tmp)) out += tmp;
+                else out += "(null)";
+                break;
+            }
+            case 'c': out.push_back(static_cast<char>(next_int())); break;
+            case 'd': case 'i': snprintf(buf, sizeof buf, "%lld", static_cast<long long>(next_int())); out += buf; break;
+            case 'u': snprintf(buf, sizeof buf, "%llu", static_cast<unsigned long long>(next_int())); out += buf; break;
+            case 'x': case 'X':
+                snprintf(buf, sizeof buf, conv == 'x' ? "%llx" : "%llX", static_cast<unsigned long long>(next_int()));
+                out += buf;
+                break;
+            case 'p': snprintf(buf, sizeof buf, "%#llx", static_cast<unsigned long long>(next_int())); out += buf; break;
+            case 'f': case 'g': case 'e': case 'E': case 'G': snprintf(buf, sizeof buf, "%g", next_double()); out += buf; break;
+            default: next_int(); out.append(start, static_cast<size_t>(p - start)); break;
+        }
+    }
+}
+
+static void log_nslog_args(CallFrame& f) {
+    const char* s = nslog_format(f.x[0]);
+    if (!s) { log_nslog(f.x[0]); return; }
+    int ri = 1, di = 0, sp_off = 0;
+    auto next_int = [&]() -> uint64_t {
+        if (ri < 8) return f.x[ri++];
+        uint64_t v = 0;
+        if (f.stack_mem) std::memcpy(&v, f.stack_mem + sp_off, 8);
+        sp_off += 8;
+        return v;
+    };
+    auto next_double = [&]() -> double {
+        if (di < 8) {
+            double v;
+            std::memcpy(&v, &f.d[di++], 8);
+            return v;
+        }
+        return 0.0;
+    };
+    std::string out;
+    nslog_expand(s, out, next_int, next_double);
+    wr_str(2, "[NSLog] ");
+    wr_str(2, out.c_str());
+    wr_str(2, "\n");
+}
+
+// NSLogv(fmt, args): Unity forwards its engine logging through this path, so the arguments have to be formatted here
+// as well - printing the format alone made every line arrive as its bare format string.
+static void log_nslogv_args(uint64_t fmt_obj, void* dap) {
+    const char* s = nslog_format(fmt_obj);
+    if (!s) { log_nslog(fmt_obj); return; }
+    va_list ap = darwin_va(dap);
+    auto next_int = [&]() -> uint64_t { return va_arg(ap, uint64_t); };
+    auto next_double = [&]() -> double { return va_arg(ap, double); };
+    std::string out;
+    nslog_expand(s, out, next_int, next_double);
+    wr_str(2, "[NSLog] ");
+    wr_str(2, out.c_str());
+    wr_str(2, "\n");
+}
+
+// LOADER_EXC_LOG=1: before libc++abi gets an il2cpp throw, print the managed exception behind it. An uncaught
+// Il2CppExceptionWrapper only names its wrapper type, which says nothing about what the game threw; the class name
+// is at a fixed offset in Il2CppClass and the message is one of the string fields of the exception object.
+static bool read_guest_cstr(uint64_t p, char* dst, size_t cap) {
+    dst[0] = 0;
+    if (!p || cap < 2) return false;
+    size_t n = cap - 1 < 255 ? cap - 1 : 255;
+    if (!safe_read(p, dst, n)) return false;
+    dst[n] = 0;
+    return dst[0] != 0;
+}
+
+// LOADER_EXC_LOG backtrace callback: one line per frame, guest frames resolved when LOADER_IL2CPP_SYMS is loaded.
+static _Unwind_Reason_Code exc_bt_cb(struct _Unwind_Context* ctx, void* arg) {
+    int* i = static_cast<int*>(arg);
+    const uint64_t ip = static_cast<uint64_t>(_Unwind_GetIP(ctx));
+    if (!ip) return _URC_END_OF_STACK;
+    const int k = (*i)++;
+    if (k >= 40) return _URC_END_OF_STACK;
+    if (in_image(ip)) {
+        uint64_t sym_off = 0;
+        const char* sym = il2cpp_sym_lookup(ip, &sym_off);
+        fprintf(stderr, "[EXC]   frame %d image+%#llx %s%s%#llx\n", k,
+                static_cast<unsigned long long>(ip - reinterpret_cast<uint64_t>(g_loaded_image_base)),
+                sym ? sym : "?", sym ? "+" : "", static_cast<unsigned long long>(sym_off));
+    } else if (in_tramp_pool(ip)) {
+        const size_t idx = (ip - reinterpret_cast<uint64_t>(g_trampoline_code)) / (TRAMPOLINE_STUB_WORDS * 4);
+        fprintf(stderr, "[EXC]   frame %d trampoline for %s\n", k,
+                idx < g_trampoline_count ? g_trampoline_entries[idx].symbol_name : "?");
+    } else {
+        Dl_info di{};
+        const char* name = dladdr(reinterpret_cast<void*>(ip), &di) && di.dli_fname ? di.dli_fname : "?";
+        fprintf(stderr, "[EXC]   frame %d %#llx (%s)\n", k, static_cast<unsigned long long>(ip), name);
+    }
+    return _URC_NO_REASON;
+}
+
+static void report_il2cpp_exception(uint64_t wrapper, uint64_t sp) {
+    uint64_t ex = 0, klass = 0, p = 0;
+    char name[128], ns[128];
+    name[0] = ns[0] = 0;
+    if (!safe_read(wrapper, &ex, 8) || !ex) {
+        fprintf(stderr, "[EXC] throw with no exception object (wrapper=%#llx)\n", static_cast<unsigned long long>(wrapper));
+        fflush(stderr);
+        return;
+    }
+    if (safe_read(ex, &klass, 8) && klass) {   // Il2CppClass { image, gc_desc, name, namespaze, ... }
+        if (safe_read(klass + 0x10, &p, 8)) read_guest_cstr(p, name, sizeof name);
+        if (safe_read(klass + 0x18, &p, 8)) read_guest_cstr(p, ns, sizeof ns);
+    }
+    fprintf(stderr, "[EXC] thrown %s%s%s (object=%#llx)\n", ns, *ns ? "." : "", *name ? name : "?",
+            static_cast<unsigned long long>(ex));
+    // Print every string-shaped reference in the object: System.Exception keeps its class name, message, stack trace
+    // string and remote stack trace among its fields, and their offsets differ between Unity versions.
+    for (uint64_t off = 16; off < 0x100; off += 8) {
+        uint64_t s = 0;
+        int32_t len = 0;
+        if (!safe_read(ex + off, &s, 8) || !s) continue;
+        if (!safe_read(s + 16, &len, 4) || len <= 0 || len > 4000) continue;   // Il2CppString { obj, length, chars }
+        char16_t buf[121] = {0};
+        size_t n = static_cast<size_t>(len) < 120 ? static_cast<size_t>(len) : 120;
+        if (!safe_read(s + 20, buf, n * 2)) continue;
+        char out[512];
+        size_t o = 0;
+        for (size_t i = 0; i < n && o + 4 < sizeof out; ++i) {
+            char16_t c = buf[i];
+            if (c < 0x80) out[o++] = static_cast<char>(c);
+            else if (c < 0x800) { out[o++] = static_cast<char>(0xC0 | (c >> 6)); out[o++] = static_cast<char>(0x80 | (c & 0x3f)); }
+            else { out[o++] = static_cast<char>(0xE0 | (c >> 12)); out[o++] = static_cast<char>(0x80 | ((c >> 6) & 0x3f));
+                   out[o++] = static_cast<char>(0x80 | (c & 0x3f)); }
+        }
+        out[o] = 0;
+        fprintf(stderr, "[EXC]   +%#04llx len=%d \"%s\"\n", static_cast<unsigned long long>(off), len, out);
+    }
+    // Name the managed method that threw: the guest FDEs are registered with the unwinder the loader links, so
+    // _Unwind_Backtrace walks out of the throw helper, through the shim trampoline and into guest code. With
+    // LOADER_IL2CPP_SYMS loaded the addresses resolve to assembly::Type::Method.
+    int bt_index = 0;
+    _Unwind_Backtrace(exc_bt_cb, &bt_index);
+    fflush(stderr);
+}
+
+extern "C" void __cxa_throw(void*, void*, void (*)(void*)) __attribute__((noreturn));
+static void shim_cxa_throw(CallFrame& f, void*) {
+    report_il2cpp_exception(f.x[0], f.sp);
+    __cxa_throw(reinterpret_cast<void*>(f.x[0]), reinterpret_cast<void*>(f.x[1]),
+                reinterpret_cast<void (*)(void*)>(f.x[2]));
 }
 
 static void shim_printf(CallFrame& f, void*) {
@@ -1547,7 +1751,7 @@ static void shim_syslog(CallFrame& f, void*) {
     wr_str(2, "[syslog] "); wr_str(2, buf); wr_str(2, "\n");
 }
 // NSLog uses %@ (unsupported by bionic): log the raw format string only.
-static void shim_NSLog(CallFrame& f, void*) { log_nslog(f.x[0]); }
+static void shim_NSLog(CallFrame& f, void*) { log_nslog_args(f); }
 
 // __snprintf_chk(s, maxlen, flag, slen, fmt, ...)
 static void shim_snprintf_chk(CallFrame& f, void*) {
@@ -1584,7 +1788,7 @@ extern "C" int native___vsprintf_chk(char* s, int, size_t, const char* fmt, void
     va_list ap = darwin_va(dap);
     return vsprintf(s, fmt, ap);
 }
-extern "C" void native_NSLogv(uint64_t fmt_obj, void*) { log_nslog(fmt_obj); }
+extern "C" void native_NSLogv(uint64_t fmt_obj, void* dap) { log_nslogv_args(fmt_obj, dap); }
 extern "C" void native_vsyslog(int, const char* fmt, void* dap) {
     char buf[1024];
     va_list ap = darwin_va(dap);
@@ -1690,6 +1894,16 @@ static std::string remap_game_path(const char* path) {
         return !root.empty() && p.compare(0, root.size(), root) == 0 && (p.size() == root.size() || p[root.size()] == '/');
     };
     if (under(game)) return p;   // already the bundle copy
+    // /tmp (and /private/tmp) is the guest's temp space. Outside the app's own container Android has nothing the app
+    // may write: the game probes case sensitivity by creating /tmp/CASESENSITIVETEST<guid>, and the EACCES it got back
+    // there left it without a file provider (every save load then answered "NoHandler").
+    static const std::string tmp = box + "/tmp";
+    {
+        static const bool made = (mkdir(tmp.c_str(), 0700), true);
+        (void)made;
+        if (p == "/tmp" || p.compare(0, 5, "/tmp/") == 0) return tmp + p.substr(4);
+        if (p == "/private/tmp" || p.compare(0, 12, "/private/tmp/") == 0) return tmp + p.substr(12);
+    }
     // "Data/" as a whole path component: SaveData/ or GameData/ are the guest's own folders
     size_t idx = p.find("Data/");
     while (idx != std::string::npos && idx > 0 && p[idx - 1] != '/') idx = p.find("Data/", idx + 1);
@@ -1890,21 +2104,92 @@ static void shim_fstat(CallFrame& frame, void*) {
     frame.ret_x0 = static_cast<uint64_t>(static_cast<int64_t>(rc));
 }
 
+// LOADER_FS_LOG=1 traces existence probes (stat/lstat/access) with the remapped path and result.
+static bool fs_log_enabled() {
+    static const bool on = getenv("LOADER_FS_LOG") != nullptr;
+    return on;
+}
+
 static void shim_stat(CallFrame& frame, void*) {
-    std::string p = remap_game_path(reinterpret_cast<const char*>(frame.x[0]));
+    const char* in = reinterpret_cast<const char*>(frame.x[0]);
+    std::string p = remap_game_path(in);
     uint8_t* darwin_stat = reinterpret_cast<uint8_t*>(frame.x[1]);
     struct stat st{};
     int rc = stat(p.c_str(), &st);
+    int saved_errno = errno;
+    if (fs_log_enabled())
+        std::fprintf(stderr, "[FS] stat(\"%s\")->\"%s\" rc=%d errno=%d mode=0%o\n", in ? in : "(null)", p.c_str(),
+                     rc, rc == 0 ? 0 : saved_errno, rc == 0 ? static_cast<unsigned>(st.st_mode) : 0u);
+    errno = saved_errno;
     if (rc == 0 && darwin_stat) fill_darwin_stat(darwin_stat, st);
     frame.ret_x0 = static_cast<uint64_t>(static_cast<int64_t>(rc));
 }
 
 static void shim_lstat(CallFrame& frame, void*) {
-    std::string p = remap_game_path(reinterpret_cast<const char*>(frame.x[0]));
+    const char* in = reinterpret_cast<const char*>(frame.x[0]);
+    std::string p = remap_game_path(in);
     uint8_t* darwin_stat = reinterpret_cast<uint8_t*>(frame.x[1]);
     struct stat st{};
     int rc = lstat(p.c_str(), &st);
+    int saved_errno = errno;
+    if (fs_log_enabled())
+        std::fprintf(stderr, "[FS] lstat(\"%s\")->\"%s\" rc=%d errno=%d mode=0%o\n", in ? in : "(null)", p.c_str(),
+                     rc, rc == 0 ? 0 : saved_errno, rc == 0 ? static_cast<unsigned>(st.st_mode) : 0u);
+    errno = saved_errno;
     if (rc == 0 && darwin_stat) fill_darwin_stat(darwin_stat, st);
+    frame.ret_x0 = static_cast<uint64_t>(static_cast<int64_t>(rc));
+}
+
+static void shim_access(CallFrame& frame, void*) {
+    const char* in = reinterpret_cast<const char*>(frame.x[0]);
+    std::string p = remap_game_path(in);
+    int rc = access(p.c_str(), static_cast<int>(frame.x[1]));
+    int saved_errno = errno;
+    if (fs_log_enabled())
+        std::fprintf(stderr, "[FS] access(\"%s\")->\"%s\" mode=%d rc=%d errno=%d\n", in ? in : "(null)", p.c_str(),
+                     static_cast<int>(frame.x[1]), rc, rc == 0 ? 0 : saved_errno);
+    errno = saved_errno;
+    frame.ret_x0 = static_cast<uint64_t>(static_cast<int64_t>(rc));
+}
+
+// LOADER_FS_LOG: reads and seeks pass through untouched, but are logged, so a guest that reports "loaded 0 bytes" for a
+// file it just stat'ed successfully can be traced to the call that actually returned nothing.
+static void shim_read(CallFrame& frame, void*) {
+    const int fd = static_cast<int>(frame.x[0]);
+    void* buf = reinterpret_cast<void*>(frame.x[1]);
+    const size_t n = static_cast<size_t>(frame.x[2]);
+    ssize_t rc = read(fd, buf, n);
+    const int saved_errno = errno;
+    if (fs_log_enabled())
+        std::fprintf(stderr, "[FS] read(fd=%d, %zu) rc=%zd errno=%d\n", fd, n, rc, rc < 0 ? saved_errno : 0);
+    errno = saved_errno;
+    frame.ret_x0 = static_cast<uint64_t>(static_cast<int64_t>(rc));
+}
+
+static void shim_pread(CallFrame& frame, void*) {
+    const int fd = static_cast<int>(frame.x[0]);
+    void* buf = reinterpret_cast<void*>(frame.x[1]);
+    const size_t n = static_cast<size_t>(frame.x[2]);
+    const off_t off = static_cast<off_t>(frame.x[3]);
+    ssize_t rc = pread(fd, buf, n, off);
+    const int saved_errno = errno;
+    if (fs_log_enabled())
+        std::fprintf(stderr, "[FS] pread(fd=%d, %zu, off=%lld) rc=%zd errno=%d\n", fd, n,
+                     static_cast<long long>(off), rc, rc < 0 ? saved_errno : 0);
+    errno = saved_errno;
+    frame.ret_x0 = static_cast<uint64_t>(static_cast<int64_t>(rc));
+}
+
+static void shim_lseek(CallFrame& frame, void*) {
+    const int fd = static_cast<int>(frame.x[0]);
+    const off_t off = static_cast<off_t>(frame.x[1]);
+    const int whence = static_cast<int>(frame.x[2]);
+    off_t rc = lseek(fd, off, whence);
+    const int saved_errno = errno;
+    if (fs_log_enabled())
+        std::fprintf(stderr, "[FS] lseek(fd=%d, %lld, %d) rc=%lld errno=%d\n", fd, static_cast<long long>(off), whence,
+                     static_cast<long long>(rc), rc < 0 ? saved_errno : 0);
+    errno = saved_errno;
     frame.ret_x0 = static_cast<uint64_t>(static_cast<int64_t>(rc));
 }
 
@@ -2015,7 +2300,7 @@ extern "C" void* native_mmap_impl(void* addr, size_t length, int prot, int flags
     // Darwin's hints mean nothing here: guest mappings live in the arena window, so Unity's per-region bitmaps stay
     // inside their five slots (guest_arena, see the allocator shims).
     (void)addr;
-    void* res = guest_arena::map(length, linux_prot, linux_flags, real_fd, real_off);
+    void* res = guest_arena::map(length, linux_prot, linux_flags, real_fd, real_off, reinterpret_cast<uintptr_t>(addr));
     wr_str(2, "[SHIM] mmap addr="); wr_hex(2, rec[0]);
     wr_str(2, " len="); wr_hex(2, rec[1]);
     wr_str(2, " prot="); wr_hex(2, static_cast<uint64_t>(static_cast<uint32_t>(prot)));
@@ -2118,6 +2403,35 @@ static const DarwinSysctl kDarwinSysctls[] = {
 };
 
 // Size query (oldp == NULL) reports the needed length; a short buffer fails with ENOMEM like Darwin.
+// LOADER_CPU_COUNT=<n>: override the processor count the guest sees. A title whose job scheduling has a real ordering
+// hole (JellyCar's own Unity log rejects the [UpdateAfter] on CameraUpdateSystem -> JellyBodyMeshUpdateSystem) exposes
+// that hole often on this host and rarely on a phone, so a single-worker run tells a race apart from a data bug.
+static int64_t loader_cpu_count() {
+    static const int64_t n = [] {
+        const char* s = getenv("LOADER_CPU_COUNT");
+        long v = s ? strtol(s, nullptr, 10) : 0;
+        return v > 0 ? static_cast<int64_t>(v) : int64_t{0};
+    }();
+    return n;
+}
+
+// LOADER_NO_SIMD=1: report the hw.optional.* feature nodes as 0. Unity's Burst uses them to decide whether the
+// AOT-compiled (NEON/CRC32) bodies may be used; a title whose Burst static initialiser faults can then fall back to its
+// managed job bodies instead of running the AOT path.
+static bool loader_no_simd() {
+    static const bool off = getenv("LOADER_NO_SIMD") != nullptr;
+    return off;
+}
+
+static bool darwin_sysctl_is_cpu_count(const char* name) {
+    static const char* const kCpu[] = {"hw.ncpu", "hw.availcpu", "hw.physicalcpu", "hw.physicalcpu_max",
+                                       "hw.logicalcpu", "hw.logicalcpu_max", "hw.activecpu", nullptr};
+    if (!name) return false;
+    for (const char* const* p = kCpu; *p; ++p)
+        if (std::strcmp(name, *p) == 0) return true;
+    return false;
+}
+
 static int darwin_sysctl_answer(const DarwinSysctl& e, void* oldp, size_t* oldlenp) {
     if (!oldlenp) return oldp ? (errno = EINVAL, -1) : 0;
     char tmp[16];
@@ -2163,7 +2477,10 @@ static void shim_sysctl(CallFrame& frame, void*) {
     if (name && namelen >= 2) {
         for (const DarwinSysctl& e : kDarwinSysctls) {
             if (e.mib0 == name[0] && e.mib1 == name[1]) {
-                frame.ret_x0 = static_cast<uint64_t>(static_cast<int64_t>(darwin_sysctl_answer(e, oldp, oldlenp)));
+                DarwinSysctl a = e;
+                if (loader_cpu_count() && darwin_sysctl_is_cpu_count(e.name)) a.v = loader_cpu_count();
+                if (loader_no_simd() && e.name && std::strstr(e.name, "hw.optional.")) a.v = 0;
+                frame.ret_x0 = static_cast<uint64_t>(static_cast<int64_t>(darwin_sysctl_answer(a, oldp, oldlenp)));
                 return;
             }
         }
@@ -2181,7 +2498,10 @@ static void shim_sysctlbyname(CallFrame& frame, void*) {
     if (name) {
         for (const DarwinSysctl& e : kDarwinSysctls) {
             if (std::strcmp(e.name, name) == 0) {
-                int rc = darwin_sysctl_answer(e, oldp, oldlenp);
+                DarwinSysctl a = e;
+                if (loader_cpu_count() && darwin_sysctl_is_cpu_count(e.name)) a.v = loader_cpu_count();
+                if (loader_no_simd() && std::strstr(e.name, "hw.optional.")) a.v = 0;
+                int rc = darwin_sysctl_answer(a, oldp, oldlenp);
                 printf("[SHIM] sysctlbyname(\"%s\", %s) -> %d len=%zu\n", name, oldp ? "read" : "size", rc,
                        oldlenp ? *oldlenp : 0);
                 frame.ret_x0 = static_cast<uint64_t>(static_cast<int64_t>(rc));
@@ -2210,11 +2530,20 @@ static void shim_objc_stub(CallFrame& frame, void* ctx) {
 static void start_pc_profile(unsigned interval_ms, unsigned samples);   // defined with the watchdog, used by the app run loop
 #include "fake_uikit.hpp"
 
+// Engine-mode NSLog formats are built at run time by Unity/il2cpp, so they are fake NSStrings, not CF constants.
+static const char* fake_string_cstr(uint64_t p) {
+    FakeObjcObj* o = fake_lookup(p);
+    return (o && o->kind == 2 && !o->s.empty()) ? o->s.c_str() : nullptr;
+}
+
 // 32-bit apps reach UIKit through the same host startup as arm64. The delegate name arrives as a guest NSString
 // built by the armv7 loader; turn it into the host string object UIApplicationMain expects.
 extern "C" int app_UIApplicationMain_cstr(int argc, char** argv, const char* delegate_name);
 extern "C" int xnuroid_armv7_ui_main(int argc, char** argv, const char* delegate_name) {
     printf("[armv7] host UIApplicationMain, delegate class \"%s\"\n", delegate_name ? delegate_name : "");
+    // The guest keeps raw object pointers and its retain/release never reach this runtime's counters, so an object the
+    // host thinks is unreferenced is still in use by the guest (the launch builds its view controller that way).
+    app::set_no_free(true);
     return app_UIApplicationMain_cstr(argc, argv, delegate_name);
 }
 
@@ -2223,6 +2552,12 @@ static void shim_objc_msgSend(CallFrame& frame, void*) {
     void* receiver = reinterpret_cast<void*>(frame.x[0]);
     const char* sel = reinterpret_cast<const char*>(frame.x[1]);
     static const bool count_selectors = getenv("LOADER_SELECTOR_COUNTS") != nullptr;
+    // A message is a use: refresh the zombie grace of an object whose count already reached zero, so something the
+    // guest still holds is never freed under it. (Only unowned objects care, so this costs a lookup that usually misses.)
+    fake_touch(frame.x[0]);
+    fake_touch(frame.x[2]);
+    fake_touch(frame.x[3]);
+    fake_touch(frame.x[4]);
     if (count_selectors && sel) {
         std::lock_guard<std::mutex> l(g_sel_mu);
         ++g_sel_counts[sel];
@@ -2626,7 +2961,13 @@ void* native_nsclass_from_string(void* name) {
 }
 void* native_ns_temp_dir() {
     const char* t = getenv("LOADER_TMP_DIR");
-    return reinterpret_cast<void*>(fake_make(2, t ? t : "/data/local/tmp/"));
+    if (t) return reinterpret_cast<void*>(fake_make(2, t));
+    // NSTemporaryDirectory has to be somewhere the app may actually write (see the /tmp mapping in remap_game_path).
+    static const std::string root = getenv("LOADER_SANDBOX_DIR") ? getenv("LOADER_SANDBOX_DIR") : "/data/local/tmp/sandbox";
+    const std::string p = root + "/tmp";
+    mkdir(root.c_str(), 0755);
+    mkdir(p.c_str(), 0755);
+    return reinterpret_cast<void*>(fake_make(2, p));
 }
 // The app's writable container (Documents, Library, Library/Caches, ...). LOADER_SANDBOX_DIR overrides the default.
 static std::string sandbox_path(const char* sub) {
@@ -2992,6 +3333,10 @@ static void init_custom_shims() {
     g_custom_shims["_stat$INODE64"] = allocate_trampoline(shim_stat, "_stat$INODE64");
     g_custom_shims["_lstat"] = allocate_trampoline(shim_lstat, "_lstat");
     g_custom_shims["_lstat$INODE64"] = allocate_trampoline(shim_lstat, "_lstat$INODE64");
+    g_custom_shims["_access"] = allocate_trampoline(shim_access, "_access");
+    g_custom_shims["_read"] = allocate_trampoline(shim_read, "_read");
+    g_custom_shims["_pread"] = allocate_trampoline(shim_pread, "_pread");
+    g_custom_shims["_lseek"] = allocate_trampoline(shim_lseek, "_lseek");
     g_custom_shims["_qsort_r"] = reinterpret_cast<void*>(&native_darwin_qsort_r);
     g_custom_shims["_readdir"] = reinterpret_cast<void*>(&native_darwin_readdir);
     g_custom_shims["_readdir$INODE64"] = reinterpret_cast<void*>(&native_darwin_readdir);
@@ -3048,6 +3393,7 @@ static void init_custom_shims() {
     g_custom_shims["_mach_absolute_time"] = allocate_trampoline(shim_mach_absolute_time, "_mach_absolute_time");
     g_custom_shims["_sysctlbyname"] = allocate_trampoline(shim_sysctlbyname, "_sysctlbyname");
     g_custom_shims["_sysctl"] = allocate_trampoline(shim_sysctl, "_sysctl");
+    if (getenv("LOADER_EXC_LOG")) g_custom_shims["___cxa_throw"] = allocate_trampoline(shim_cxa_throw, "___cxa_throw");
     g_custom_shims["_bzero"] = reinterpret_cast<void*>(&native_bzero);
     g_custom_shims["_memset_pattern16"] = reinterpret_cast<void*>(&native_memset_pattern16);
 
@@ -3583,8 +3929,77 @@ static void segv_handler(int sig, siginfo_t* info, void* ctx) {
             }
         }
     }
+    // LOADER_KEEP_ALIVE: the fault happened inside a guest callback the run loop armed a recovery point around, so
+    // abandon that callback and return to the loop (window, compositor and the next block stay alive).
+    if (app::recover_to_loop()) {
+        static int recovered = 0;
+        if (++recovered <= 40)
+            fprintf(stderr, "[RECOVER] signal %d in guest callback at pc=0x%lx fault=%p; run loop continues\n",
+                    sig, (unsigned long)pc, info->si_addr);
+        return;
+    }
     fprintf(stderr, "\n[CRASH] Signal %d at fault_addr=%p, pc=0x%lx, lr=0x%lx, sp=0x%lx\n",
             sig, info->si_addr, (unsigned long)pc, (unsigned long)lr, (unsigned long)sp);
+    {
+        // Which module and offset faulted: the code that reads a guest pointer must be identifiable from the log alone.
+        Dl_info di{};
+        if (dladdr(reinterpret_cast<void*>(pc), &di) && di.dli_fname)
+            fprintf(stderr, "[CRASH] pc in %s +0x%lx (%s); lr in +0x%lx\n", di.dli_fname,
+                    static_cast<unsigned long>(pc - reinterpret_cast<uintptr_t>(di.dli_fbase)),
+                    di.dli_sname ? di.dli_sname : "?",
+                    di.dli_fbase ? static_cast<unsigned long>(lr - reinterpret_cast<uintptr_t>(di.dli_fbase)) : 0ul);
+        else
+            fprintf(stderr, "[CRASH] no module for pc=0x%lx\n", static_cast<unsigned long>(pc));
+    }
+    {
+        // `isa & _swift_isaMask` producing zero has two very different causes: the mask slot is empty, or the value at
+        // [x20] is not a class pointer at all. Print both, plus the words around x20, so the crash itself answers it.
+        uint64_t mask_slot = 0, mask_ptr = 0, mask_value = 0;
+        if (g_loaded_image_base) {
+            const uint64_t slot = reinterpret_cast<uint64_t>(g_loaded_image_base) + 0x9ad120;   // __DATA_CONST __got
+            if (safe_read(slot, &mask_ptr, 8)) {
+                mask_slot = slot;
+                if (mask_ptr) safe_read(mask_ptr, &mask_value, 8);
+            }
+        }
+        fprintf(stderr, "[CRASH] x8=0x%016lx x9=0x%016lx x0=0x%016lx x1=0x%016lx x2=0x%016lx x3=0x%016lx\n",
+                (unsigned long)uc->uc_mcontext.regs[8], (unsigned long)uc->uc_mcontext.regs[9],
+                (unsigned long)uc->uc_mcontext.regs[0], (unsigned long)uc->uc_mcontext.regs[1],
+                (unsigned long)uc->uc_mcontext.regs[2], (unsigned long)uc->uc_mcontext.regs[3]);
+        fprintf(stderr, "[CRASH] isaMask slot 0x%016lx -> 0x%016lx -> 0x%016lx\n", (unsigned long)mask_slot,
+                (unsigned long)mask_ptr, (unsigned long)mask_value);
+        if (uc->uc_mcontext.regs[20] > 0x20) {
+            const uint64_t o = uc->uc_mcontext.regs[20] - 0x20;
+            fprintf(stderr, "[CRASH] x20-0x20:");
+            for (int i = 0; i < 12; ++i) {
+                uint64_t w = 0;
+                if (!safe_read(o + static_cast<uint64_t>(i) * 8, &w, 8)) { fprintf(stderr, " <unmapped>"); break; }
+                fprintf(stderr, " %016lx", (unsigned long)w);
+            }
+            fprintf(stderr, "\n");
+        }
+        // The guest object the faulting code dereferences, and the one whose metadata it masks out of `x20`.
+        for (int r : {19, 20, 21, 22}) {
+            const uint64_t base = uc->uc_mcontext.regs[r];
+            fprintf(stderr, "[CRASH] x%d = 0x%016lx:", r, (unsigned long)base);
+            for (int i = 0; i < 8; ++i) {
+                uint64_t w = 0;
+                if (!safe_read(base + static_cast<uint64_t>(i) * 8, &w, 8)) { fprintf(stderr, " <unmapped>"); break; }
+                fprintf(stderr, " %016lx", (unsigned long)w);
+            }
+            fprintf(stderr, "\n");
+        }
+        fflush(stderr);
+    }
+    // LOADER_PARK_FAULTY_THREAD=1 keeps the process alive when a *worker* thread faults: that thread parks inside the
+    // handler and the main run loop, its window and the compositor keep running. The faulting work is never resumed,
+    // so this is a diagnostic escape hatch for looking at whatever the app built before the crash, not a repair.
+    if (getenv("LOADER_PARK_FAULTY_THREAD") && !app::on_main_thread()) {
+        fprintf(stderr, "[CRASH] LOADER_PARK_FAULTY_THREAD: parking tid=%d, main run loop continues\n", gettid());
+        fflush(stderr);
+        log_term("park_faulty_thread", lr, 0, "parked");
+        for (;;) pause();
+    }
     log_term("sig_handler_exit", lr, 1, "loader_segv");
 
     wr_str(2, "[CRASH] pc -> "); describe_addr(2, pc); wr_str(2, "\n");
@@ -3629,6 +4044,20 @@ static void segv_handler(int sig, siginfo_t* info, void* ctx) {
             char s[9] = {0};
             for (int i = 0; i < 8; ++i) { char c = static_cast<char>(v >> (8 * i)); s[i] = (c >= 0x20 && c < 0x7f) ? c : '.'; }
             wr_str(2, " as ASCII (LE)=\""); wr_str(2, s); wr_str(2, "\"\n");
+        }
+    }
+    {
+        // Objects the guest just built (`x20`, and the closure context in `x22`) are what the faulting code dereferences;
+        // dump their first words so the report says whether the loader handed out a zeroed isa.
+        for (int r : {20, 22}) {
+            const uint64_t base = uc->uc_mcontext.regs[r];
+            fprintf(stderr, "[CRASH] x%d = 0x%lx:", r, static_cast<unsigned long>(base));
+            for (int i = 0; i < 8; ++i) {
+                uint64_t w = 0;
+                if (!safe_read(base + static_cast<uint64_t>(i) * 8, &w, 8)) break;
+                fprintf(stderr, " %016lx", static_cast<unsigned long>(w));
+            }
+            fprintf(stderr, "\n");
         }
     }
     dump_frame_walk(2, pc, lr, fp, sp);
@@ -3743,11 +4172,144 @@ static bool chained_imports_symbol(const uint8_t* file, size_t file_size, uint32
     return false;
 }
 
+// ---------------------------------------------------------------------------
+// Body-mesh division probe (LOADER_BODY_DIV_PROBE=1).
+//
+// JellyBodyMeshUpdateSystem::OnUpdate (image+0x1301698) divides the camera position by a rect it gets from an engine
+// accessor, with no zero guard, and its Clamp01 compiles to fccmp/fcsel — which is false for NaN, so NaN survives. If
+// that rect is degenerate the whole body/outline mesh is NaN (min=(-nan,-nan,0.00)) and the menu car disappears.
+// The single instruction at image+0x13017b4 (`fmov w9, s9`) is the one point where all four operands are live; this
+// probe rewrites it with a bl to a veneer page inside bl range, which jumps to body_div_probe_stub (trampolines.s) to
+// record them and then executes the displaced instruction, so the guest's behaviour is unchanged.
+extern "C" {
+float g_body_div_vals[4];      // camx-rect.x, rect.w, camy-rect.y, rect.h
+uint32_t g_body_div_hits;
+void body_div_probe_stub();
+uint64_t g_fan_probe[2];       // _setupTriangleFan: point list pointer, item count
+uint32_t g_fan_hits;
+void body_fan_probe_stub();
+}
+
+// branch=true installs an unconditional `b` (the stub resumes the guest itself), which keeps the guest's lr intact.
+static bool install_veneer(uint64_t site, void* stub_ptr, const char* label, bool branch = false) {
+    if (!g_loaded_image_base) return false;
+    const uintptr_t code_site = static_cast<uintptr_t>(site);
+    void* page = nullptr;
+    for (int i = 0; i < 64 && !page; ++i) {   // a bl reaches +-128 MiB, so the veneer must live near the image
+        const int64_t off = static_cast<int64_t>(0x1000000) * (i / 2 + 1) * (i % 2 ? 1 : -1);
+        void* hint = reinterpret_cast<void*>(static_cast<uintptr_t>(static_cast<int64_t>(code_site & ~0xFFFull) + off));
+        void* p = mmap(hint, 0x1000, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED) continue;
+        const int64_t d = static_cast<int64_t>(reinterpret_cast<uintptr_t>(p)) - static_cast<int64_t>(code_site);
+        if (d > -(120 << 20) && d < (120 << 20)) page = p; else munmap(p, 0x1000);
+    }
+    if (!page) {
+        fprintf(stderr, "[PROBE] %s: no veneer page within bl range\n", label);
+        return false;
+    }
+    uint32_t* w = static_cast<uint32_t*>(page);
+    w[0] = 0x58000050u;   // ldr x16, #8
+    w[1] = 0xD61F0200u;   // br  x16
+    const uint64_t stub = reinterpret_cast<uint64_t>(stub_ptr);
+    std::memcpy(w + 2, &stub, sizeof stub);
+    __builtin___clear_cache(static_cast<char*>(page), static_cast<char*>(page) + 0x1000);
+    const uintptr_t code_page = code_site & ~0xFFFull;
+    if (mprotect(reinterpret_cast<void*>(code_page), 0x1000, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+        fprintf(stderr, "[PROBE] %s: mprotect failed: %s\n", label, std::strerror(errno));
+        return false;
+    }
+    uint32_t original = 0;
+    std::memcpy(&original, reinterpret_cast<void*>(code_site), sizeof original);
+    const int64_t delta = static_cast<int64_t>(reinterpret_cast<uintptr_t>(page)) - static_cast<int64_t>(code_site);
+    const uint32_t op = branch ? 0x14000000u : 0x94000000u;
+    const uint32_t bl = op | ((static_cast<uint32_t>(delta >> 2)) & 0x03FFFFFFu);
+    std::memcpy(reinterpret_cast<void*>(code_site), &bl, sizeof bl);
+    __builtin___clear_cache(reinterpret_cast<char*>(code_page), reinterpret_cast<char*>(code_page) + 0x1000);
+    fprintf(stderr, "[PROBE] %s installed: image+0x%llx (was %08x) -> veneer %p (delta %+lld), stub %p\n", label,
+            static_cast<unsigned long long>(code_site - reinterpret_cast<uint64_t>(g_loaded_image_base)), original, page,
+            static_cast<long long>(delta), stub_ptr);
+    return true;
+}
+
+// The fan's point list as the mesh builder received it: il2cpp List<T> keeps _items at +0x10 and _size at +0x18, and an
+// il2cpp array's first element sits at +0x20. Everything goes through safe_read, so a stale or bogus pointer prints as
+// unreadable instead of faulting the probe thread.
+static void dump_fan_list(uint32_t hits) {
+    const uint64_t list = g_fan_probe[0];
+    const uint32_t count = static_cast<uint32_t>(g_fan_probe[1]);
+    uint64_t words[4] = {};
+    const bool ok = safe_read(list, words, sizeof words);
+    fprintf(stderr, "[FAN] hits=%u list=%#llx count=%u %s [%#llx %#llx %#llx %#llx]\n", hits,
+            static_cast<unsigned long long>(list), count, ok ? "" : "UNREADABLE",
+            static_cast<unsigned long long>(words[0]), static_cast<unsigned long long>(words[1]),
+            static_cast<unsigned long long>(words[2]), static_cast<unsigned long long>(words[3]));
+    if (!ok) return;
+    const uint64_t items = words[2];
+    float f[8] = {};
+    if (items && safe_read(items + 0x20, f, sizeof f)) {
+        const bool bad = !std::isfinite(f[0]) || !std::isfinite(f[1]) || !std::isfinite(f[2]) || !std::isfinite(f[3]);
+        fprintf(stderr, "[FAN]   items=%#llx pts (%.5g,%.5g) (%.5g,%.5g) (%.5g,%.5g) (%.5g,%.5g)%s\n",
+                static_cast<unsigned long long>(items), f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7],
+                bad ? "  <-- NON-FINITE POINT" : "");
+    } else {
+        fprintf(stderr, "[FAN]   items=%#llx unreadable\n", static_cast<unsigned long long>(items));
+    }
+}
+
+// Polls the operands at 20 Hz and prints a line while they are degenerate (zero/NaN/inf divisor or numerator) and every
+// twentieth division otherwise, so the tick-2700..2800 window can be read without a 60-line-per-second flood.
+static void body_probe_thread() {
+    const bool want_div = getenv("LOADER_BODY_DIV_PROBE") != nullptr;
+    const bool want_fan = getenv("LOADER_BODY_FAN_PROBE") != nullptr;
+    if (!want_div && !want_fan) return;
+    for (int i = 0; i < 600 && !g_loaded_image_base; ++i) usleep(50000);   // wait for the image to be mapped
+    usleep(300000);
+    const uint64_t base = reinterpret_cast<uint64_t>(g_loaded_image_base);
+    if (!base) return;
+    if (want_div) install_veneer(base + 0x13017b4, reinterpret_cast<void*>(&body_div_probe_stub), "div");
+    if (want_fan) install_veneer(base + 0x1302940, reinterpret_cast<void*>(&body_fan_probe_stub), "fan");
+    uint32_t last_div = 0, last_fan = 0;
+    int div_printed = 0, fan_printed = 0;
+    float prev[4] = {0, 0, 0, 0};
+    while (div_printed < 400 || fan_printed < 120) {
+        usleep(50000);
+        if (want_fan) {
+            const uint32_t fh = g_fan_hits;
+            if (fh != last_fan) {
+                last_fan = fh;
+                // Dump the first builds and anything after the transition; a per-frame fan rebuild would flood otherwise.
+                if (fan_printed < 12 || fh > 8) {
+                    dump_fan_list(fh);
+                    ++fan_printed;
+                }
+            }
+        }
+        if (!want_div || div_printed >= 400) continue;
+        float v[4];
+        std::memcpy(v, g_body_div_vals, sizeof v);
+        const uint32_t hits = g_body_div_hits;
+        if (hits == last_div) continue;
+        last_div = hits;
+        const bool degenerate = !std::isfinite(v[0]) || !std::isfinite(v[1]) || !std::isfinite(v[2]) ||
+                                !std::isfinite(v[3]) || v[1] == 0.0f || v[3] == 0.0f;
+        const bool changed = v[0] != prev[0] || v[1] != prev[1] || v[2] != prev[2] || v[3] != prev[3];
+        std::memcpy(prev, v, sizeof prev);
+        if (!degenerate && !changed && (hits % 20) != 0) continue;
+        fprintf(stderr, "[DIV] hits=%u camdx=%.6g rectw=%.6g camdy=%.6g recth=%.6g | screen=%.0fx%.0f scale=%.2f%s\n",
+                hits, v[0], v[1], v[2], v[3], screen::kWidth, screen::g_height, screen::kScale,
+                degenerate ? "   <-- DEGENERATE" : "");
+        ++div_printed;
+    }
+    fprintf(stderr, "[PROBE] log full (div %d, fan %d)\n", div_printed, fan_printed);
+}
+
 extern "C" int loader_main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     setvbuf(stderr, nullptr, _IONBF, 0);
     if (const char* dir = getenv("LOADER_MSL_TEST")) return gles::msl_selftest(dir) == 0 ? 0 : 1;
 
+    if (getenv("LOADER_BODY_DIV_PROBE") || getenv("LOADER_BODY_FAN_PROBE"))
+        std::thread(body_probe_thread).detach();
     init_safe_read();
     // iOS code opts out of SIGPIPE per socket (SO_NOSIGPIPE, F_SETNOSIGPIPE), which Linux does not have: a write
     // to a closed connection has to come back as EPIPE, not end the process.
@@ -4031,6 +4593,15 @@ extern "C" int loader_main(int argc, char** argv) {
     g_loaded_image_base = image_base;
     g_loaded_image_size = total_vmsize;
     g_loaded_image_slide = slide;
+    // LOADER_IL2CPP_SYMS: name managed methods in exception backtraces and thread dumps. Engine mode loaded this table
+    // from its own run loop only, so an APK run printed every guest frame as "?".
+    if (const char* syms_path = getenv("LOADER_IL2CPP_SYMS")) {
+        if (il2cpp_load_syms(syms_path, reinterpret_cast<uint64_t>(image_base), total_vmsize))
+            fprintf(stderr, "[IL2CPP] loaded %zu method symbols from %s\n", g_il2cpp_syms.addrs.size(), syms_path);
+        else
+            fprintf(stderr, "[IL2CPP] could not read the symbol table at %s\n", syms_path);
+        fflush(stderr);
+    }
 
     init_custom_shims();
     // Debug switch: fall back to raw bionic printf/scanf (old, crashing behavior) for A/B comparison.
@@ -4049,6 +4620,36 @@ extern "C" int loader_main(int argc, char** argv) {
             uint8_t* dst = image_base + (s.vmaddr - min_vm);
             std::memcpy(dst, file_data + s.fileoff, s.filesize);
             printf("  Copied segment %-14s to %p (%zu bytes)\n", s.name.c_str(), dst, (size_t)s.filesize);
+        }
+    }
+
+    // Mapping assertion. The guest must see, at each segment's address, exactly the bytes the Mach-O tables put there.
+    // A mismatch here means every symbol, IMP and branch target points at the wrong code, so print the arithmetic that
+    // was actually used (min_vm, image_base, slide) and compare words on both sides of every file-backed segment.
+    if (std::getenv("LOADER_MAP_ASSERT")) {
+        auto word_at = [](const uint8_t* p) { uint32_t v; std::memcpy(&v, p, 4); return v; };
+        printf("[map] min_vm=0x%lx image_base=%p slide=0x%lx\n", (unsigned long)min_vm,
+               static_cast<void*>(image_base), (unsigned long)slide);
+        for (auto& s : segments) {
+            if (s.filesize < 8) continue;
+            uint8_t* dst = image_base + (s.vmaddr - min_vm);
+            const uint32_t gf = word_at(dst), ff = word_at(file_data + s.fileoff);
+            const uint32_t gl = word_at(dst + s.filesize - 4), fl = word_at(file_data + s.fileoff + s.filesize - 4);
+            printf("[map] %-12s vmaddr=0x%06lx fileoff=0x%06lx dst=image+0x%06lx first guest=%08x file=%08x %s  last guest=%08x file=%08x %s\n",
+                   s.name.c_str(), (unsigned long)s.vmaddr, (unsigned long)s.fileoff,
+                   (unsigned long)(dst - image_base), gf, ff, gf == ff ? "OK" : "MISMATCH",
+                   gl, fl, gl == fl ? "OK" : "MISMATCH");
+        }
+        // Probe the exact code address the cond-trace reported, and the same word from the file at the two candidate file
+        // offsets, so the [condmem] lines and these numbers can be reconciled without arithmetic in the head.
+        const uint64_t probes[3] = {0x9d6e8, 0x9d6ac, 0x9d7ec};
+        for (uint64_t v : probes) {
+            const uint8_t* p = image_base + (v - min_vm);
+            const uint32_t g = word_at(p);
+            const uint32_t a = word_at(file_data + (v - min_vm));
+            const uint32_t b = word_at(file_data + (v - min_vm - 0x4000));
+            printf("[map] probe vmaddr=0x%llx guest=(image+0x%llx) mem=%08x  file[v-min_vm]=%08x  file[v-min_vm-0x4000]=%08x\n",
+                   (unsigned long long)v, (unsigned long long)(v - min_vm), g, a, b);
         }
     }
 
@@ -4236,6 +4837,29 @@ extern "C" int loader_main(int argc, char** argv) {
     apply_bind_stream(bind_off, bind_size, "regular");
     apply_bind_stream(lazy_off, lazy_size, "lazy");
 
+    // Post-relocation sweep: an unapplied `dyld_chained_ptr_arm64e` bind word keeps bit 62 set (isBind) and reads as
+    // 0x4000000000000000 for ordinal 0 with no next. Those words show up later as isas and metadata pointers, so any
+    // survivor in a writable segment means a page chain was never walked. Report them instead of letting the guest
+    // fault on one far from here.
+    {
+        size_t suspects = 0;
+        for (const auto& s : segments) {
+            if (s.name.rfind("__DATA", 0) != 0 && s.name.rfind("__AUTH", 0) != 0) continue;
+            const uint64_t seg_vm = s.vmaddr, seg_size = s.vmsize & ~7ull;
+            if (seg_size < 8 || seg_vm < min_vm) continue;
+            auto* words = reinterpret_cast<const uint64_t*>(image_base + (seg_vm - min_vm));
+            for (uint64_t i = 0; i < seg_size / 8; ++i) {
+                if ((words[i] & 0xc000000000000000ull) != 0x4000000000000000ull) continue;
+                ++suspects;
+                if (suspects <= 12)
+                    printf("[!] unrelocated fixup word at %s+0x%llx (vmaddr 0x%llx) = 0x%016llx\n", s.name.c_str(),
+                           static_cast<unsigned long long>(i * 8), static_cast<unsigned long long>(seg_vm + i * 8),
+                           static_cast<unsigned long long>(words[i]));
+            }
+        }
+        if (suspects) printf("[!] %zu fixup-shaped words survived relocation\n", suspects);
+    }
+
     // Addend self-check: every bind with an addend must satisfy slot == resolved symbol + addend.
     {
         size_t n_addend = 0, n_ok = 0, n_nonzero_bad = 0, n_name_hi = 0, n_name_noncanon = 0;
@@ -4277,18 +4901,27 @@ extern "C" int loader_main(int argc, char** argv) {
     // never imports _UIApplicationMain and the app-mode heuristic would leave it to crash. LOADER_ALLOW_UNRESOLVED=1
     // keeps the old degrade-and-run behaviour for experiments.
     if (lc_main_entryoff && !getenv("LOADER_ALLOW_UNRESOLVED")) {
-        size_t swift_abi = 0, swift_rt = 0;
+        size_t swift_abi = 0, swift_rt = 0, served = 0;
         for (const auto& n : g_unresolved_imports) {
             if (n.rfind("_$s", 0) == 0) ++swift_abi;
             else if (n.rfind("_swift_", 0) == 0) ++swift_rt;
+            else continue;
+            // Ask the side-loaded Android Swift runtime whether it answers this import. A symbol missing from the static
+            // bind is still served at call time when libswiftCore.so & friends are pushed next to the loader, so the
+            // count of unresolved names alone does not say whether the guest can run.
+            if (app::swift_runtime_symbol(n.c_str())) ++served;
         }
-        if (swift_abi || swift_rt) {
+        const size_t swift_total = swift_abi + swift_rt;
+        if (swift_total && served * 10 >= swift_total * 9) {
+            fprintf(stderr, "[preflight] %zu of %zu Swift imports are served by the side-loaded runtime; booting\n", served,
+                    swift_total);
+        } else if (swift_total) {
             fprintf(stderr,
-                    "[preflight] Swift runtime required: %zu unresolved Swift imports (%zu mangled _$s, %zu _swift_ entries)\n"
-                    "[preflight] this loader carries no Swift runtime, so every one of those calls would return nil and the\n"
+                    "[preflight] Swift runtime required: %zu unresolved Swift imports (%zu mangled _$s, %zu _swift_ entries),\n"
+                    "[preflight] only %zu of them resolve into a side-loaded runtime, so the rest would hand back nil and the\n"
                     "[preflight] guest would fault later, away from the real cause\n"
                     "[preflight] refusing to boot this bundle (LOADER_ALLOW_UNRESOLVED=1 runs it anyway)\n",
-                    swift_abi + swift_rt, swift_abi, swift_rt);
+                    swift_total, swift_abi, swift_rt, served);
             return 3;
         }
     }
@@ -4316,14 +4949,20 @@ extern "C" int loader_main(int argc, char** argv) {
     int64_t tsd_diff = g_tsd_tprel_diff;
     int64_t tsd_hi = tsd_diff / 4096;
     int64_t tsd_lo = tsd_diff % 4096;
-    if (tsd_hi > 4095 || tsd_hi < -4095) {
-        g_tsd_slot = find_tls_app_slot();
-        if (g_tsd_slot < 0) {
-            fprintf(stderr, "[FATAL] TSD offset %ld out of immediate range and no TLS_SLOT_APP found\n", static_cast<long>(tsd_diff));
-            return 1;
-        }
-        printf("[*] TSD offset %ld out of immediate range: veneers load it from TLS slot %d\n", static_cast<long>(tsd_diff), g_tsd_slot);
+    // The Apple TSD block is thread_local, so a fixed delta from the main thread's TPIDR_EL0 is only valid on that
+    // thread. Any other guest thread has its own thread pointer and the delta lands outside its TLS area: JellyCar
+    // Worlds faulted at image+0x3c9298 reading [tpidr_el0 + delta + 8] on its first non-main thread. Prefer bionic's
+    // TLS_SLOT_APP, which every thread that runs guest code fills in with its own block (bind_apple_tsd), and keep
+    // the immediate-offset form only when that slot cannot be located at all.
+    if (g_tsd_slot < 0) g_tsd_slot = find_tls_app_slot();
+    if (g_tsd_slot >= 0) {
+        printf("[*] TLS veneers read the Apple TSD from bionic TLS slot %d (per thread)\n", g_tsd_slot);
         bind_apple_tsd();
+    } else if (tsd_hi > 4095 || tsd_hi < -4095) {
+        fprintf(stderr, "[FATAL] TSD offset %ld out of immediate range and no TLS_SLOT_APP found\n", static_cast<long>(tsd_diff));
+        return 1;
+    } else {
+        printf("[*] no TLS_SLOT_APP: veneers add the fixed TSD offset %ld (main thread only)\n", static_cast<long>(tsd_diff));
     }
 
     for (size_t off = 0; off < text_seg->filesize; off += 4) {
@@ -4374,6 +5013,11 @@ extern "C" int loader_main(int argc, char** argv) {
     mprotect(g_trampoline_code, TRAMPOLINE_POOL_SIZE, PROT_READ | PROT_EXEC);
     __builtin___clear_cache(reinterpret_cast<char*>(g_trampoline_code),
                             reinterpret_cast<char*>(g_trampoline_code) + TRAMPOLINE_POOL_SIZE);
+    // The stubs are entered with `bl` and branch on without touching sp or x30, so one frameless row covers the pool:
+    // an exception raised inside a shim can then unwind past the stub into the guest frame that made the call.
+    guest_fde::register_frameless_range(reinterpret_cast<uintptr_t>(g_trampoline_code),
+                                        reinterpret_cast<uintptr_t>(g_trampoline_code) +
+                                            MAX_TRAMPOLINES * TRAMPOLINE_STUB_WORDS * 4);
     printf("[*] Page protections set and instruction caches cleared.\n");
     if (g_custom_shims.count("_snprintf")) selftest_variadic_snprintf(g_custom_shims["_snprintf"]);
     selftest_setjmp();

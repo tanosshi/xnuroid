@@ -10,11 +10,41 @@
 //     unless clip_control is available, remaps Metal's [0,1] clip-space depth to GL's [-1,1].
 #pragma once
 
+#include <cstdlib>
 #include <string>
 #include <utility>
 #include <vector>
 
+#if defined(__ANDROID__)
+#include <sys/system_properties.h>
+#endif
+
 namespace msl {
+
+// The highest GLES 3.x minor version the device's EGL hands out. The Android emulator's GLES translator reports
+// ro.opengles.version 3.1 (196609) and rejects both a 3.2 context and "#version 320 es" shaders, so the translated
+// shaders have to declare 310 there.
+inline int gl_minor_version() {
+#if defined(__ANDROID__)
+    char prop[PROP_VALUE_MAX] = {0};
+    if (__system_property_get("ro.opengles.version", prop) > 0) {
+        const int v = std::atoi(prop);   // encoded major << 16 | minor
+        const int minor = v & 0xffff;
+        if (minor < 2) return minor;
+    }
+#endif
+    return 2;
+}
+
+inline std::string gl_version_line() {
+    if (gl_minor_version() >= 2) return "#version 320 es\n";
+    // ES 3.10 has no firstBitLow/countBits/interpolateAtOffset of its own: Unity's HLSLcc output uses them, so the
+    // shader needs the extension that back-ports them (ES 3.20 made them core).
+    return "#version 310 es\n"
+           "#extension GL_EXT_gpu_shader5 : enable\n"
+           "#extension GL_EXT_shader_io_blocks : enable\n"
+           "#extension GL_EXT_texture_cube_map_array : enable\n";
+}
 
 enum class TexKind { Tex2D, Tex2DArray, Tex3D, TexCube, TexCubeArray, Depth2D, Depth2DArray, DepthCube };
 

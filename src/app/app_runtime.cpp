@@ -1,3 +1,5 @@
+#include <set>
+#include <mutex>
 // App-mode Objective-C runtime: classes (guest + native), selectors, dispatch, reference counting, autorelease
 // pools, weak references, associated objects, blocks and the objc_* / class_* C API the guest imports.
 #include "app.hpp"
@@ -87,6 +89,9 @@ struct Cache {
     Slot slots[1];
 };
 
+static bool (*g_guest_read)(uint32_t, uint32_t*) = nullptr;
+void set_guest_u32_reader(bool (*fn)(uint32_t, uint32_t*)) { g_guest_read = fn; }
+static bool guest_u32(uint32_t addr, uint32_t* out) { return g_guest_read && addr && g_guest_read(addr, out); }
 struct RClass {
     uint64_t magic = kClassMagic;
     std::string name;
@@ -132,7 +137,11 @@ static std::atomic<uintptr_t> g_alias_lo{1}, g_alias_hi{0};
 
 void set_guest_identity(Class host, uint32_t guest) {
     RClass* r = rc_of_class(host);
-    if (!r || !guest) return;
+    if (!r || !guest) {
+        fprintf(stderr, "[armv7] guest identity NOT set: class=0x%08lx guest=0x%08x rclass=%p\n",
+                static_cast<unsigned long>(host), guest, static_cast<void*>(r));
+        return;
+    }
     std::lock_guard<std::recursive_mutex> l(g_rt);
     guest_of_host()[reinterpret_cast<uintptr_t>(r)] = guest;
     by_addr()[guest] = r;
@@ -146,16 +155,20 @@ static inline uintptr_t rd(uintptr_t a);   // defined with the class-image reade
 
 
 static RClass* rc_of_class_exact(Class c) {
-    // Reject null, misaligned and low (tagged-pointer / small-integer) values before dereferencing: a class
-    // pointer is always 8-byte aligned and well above the first page.
-    if (c < 0x1000 || (c & 7)) return nullptr;
+    if (!c) return nullptr;
     // Every class this runtime knows is registered under the address its objects carry, so answer from the table first:
-    // that is the whole cost of a lookup for a 64-bit guest whose classes live far above the 32-bit range.
+    // that is the whole cost of a lookup for a 64-bit guest whose classes live far above the 32-bit range. This has to
+    // precede the alignment guard below: a 32-bit class_t in the guest image is only 4-byte aligned (0x…9c), and
+    // rejecting it for not being 8-byte aligned hid every other armv7 class from the runtime ("bad isa" on a freshly
+    // allocated guest view controller).
     {
         std::lock_guard<std::recursive_mutex> l(g_rt);
         auto it = by_addr().find(reinterpret_cast<uintptr_t>(c));
         if (it != by_addr().end()) return it->second;
     }
+    // Reject misaligned and low (tagged-pointer / small-integer) values before dereferencing: a host class pointer is
+    // 8-byte aligned and well above the first page.
+    if (c < 0x1000 || (c & 7)) return nullptr;
     // A metadata accessor that could not complete answers with a placeholder, and 32-bit guest classes arrive as
     // truncated words: neither is a mapped host object. Reading class_t.cache through one is an unmapped load, so
     // reject anything the kernel does not have a page for and let the caller report "?" instead.
@@ -204,7 +217,32 @@ Class class_named(const char* name) {
     auto it = by_name().find(name);
     return it == by_name().end() ? 0 : it->second->cls;
 }
-Class class_of(id o) { return o ? o->isa : 0; }
+
+// Darwin keeps NSNumber/NSString/NSDate/NSIndexPath instances as *tagged pointers*: bit 63 set, the class chosen by the
+// tag bits, and no object behind the pointer at all. Dereferencing one yields literal payload (a tagged NSNumber's value
+// is the number itself), which is how `isa & _swift_isaMask` ended up zero and the next load faulted at 0x90.
+bool is_tagged_pointer(const void* p) { return (reinterpret_cast<uintptr_t>(p) >> 63) != 0; }
+
+Class tagged_pointer_class(const void* p) {
+    const uintptr_t bits = reinterpret_cast<uintptr_t>(p);
+    const int tag = static_cast<int>((bits >> 60) & 7);   // objc_tag_index_t, as on Darwin arm64
+    const char* name = "NSObject";
+    switch (tag) {
+        case 3: name = "NSNumber"; break;
+        case 5: name = "NSString"; break;
+        case 6: name = "NSDate"; break;
+        case 7: name = "NSIndexPath"; break;
+        default: break;
+    }
+    if (Class c = class_named(name)) return c;
+    return class_named("NSObject");
+}
+
+Class class_of(id o) {
+    if (!o) return 0;
+    if (app::is_tagged_pointer(o)) return app::tagged_pointer_class(o);
+    return o->isa;
+}
 Class superclass_of(Class c) { RClass* r = rc_of_class(c); return r && r->super ? r->super->cls : 0; }
 const char* class_name(Class c) { RClass* r = rc_of_class(c); return r ? r->name.c_str() : "?"; }
 bool is_meta(Class c) { RClass* r = rc_of_class(c); return r && r->is_meta; }
@@ -226,6 +264,22 @@ static std::mutex g_low_mu;
 static uint8_t* g_low_cur = nullptr;
 static size_t g_low_left = 0;
 static uintptr_t g_low_hint = 0x50000000u;
+// Every chunk ever mapped. A 32-bit guest starts after the app has already built objects here, so those chunks have to be
+// replayed into the interpreter's region list when it takes over (`low_arena_ranges`), not only reported as they appear.
+static std::vector<std::pair<uintptr_t, uintptr_t>> g_low_chunks;
+
+void low_arena_ranges(void (*fn)(uint64_t, uint64_t)) {
+    if (!fn) return;
+    std::lock_guard<std::mutex> l(g_low_mu);
+    for (const auto& c : g_low_chunks) fn(c.first, c.second);
+}
+
+static bool in_low_arena(uintptr_t a) {
+    std::lock_guard<std::mutex> l(g_low_mu);
+    for (const auto& c : g_low_chunks)
+        if (a >= c.first && a < c.second) return true;
+    return false;
+}
 
 static void* low_alloc(size_t n) {
     if (!n) n = 1;
@@ -252,6 +306,7 @@ static void* low_alloc(size_t n) {
             return fallback;
         }
         // 32-bit guest code may touch these objects directly, so the interpreter has to treat the block as guest memory.
+        g_low_chunks.emplace_back(reinterpret_cast<uintptr_t>(p), reinterpret_cast<uintptr_t>(p) + chunk);
         if (armv7bridge::add_region)
             armv7bridge::add_region(reinterpret_cast<uintptr_t>(p), reinterpret_cast<uintptr_t>(p) + chunk);
         g_low_hint = reinterpret_cast<uintptr_t>(p) + chunk;
@@ -353,13 +408,34 @@ static SwiftValueWitnessTable g_objc_vwt = {
 extern "C" void* app_swift_objc_vwt_addr() { return &g_objc_vwt; }
 // Value metadata for a plain 8-byte Foundation value (Date, URL, IndexPath...). The Android image has no
 // libswiftFoundation, so these accessors are absent; the layout answers keep the guest's generic machinery running.
+extern "C" void* app_bridge_key_metadata();
+extern "C" void* app_bridge_value_metadata();
+
 extern "C" void* app_swift_struct_metadata() {
     // [-16] = destructor slot, [-8] = value witness table, [0..] = metadata. Eight-byte POD with extra inhabitants
     // so Optional<Date> and friends pack their tag into the value itself.
-    static struct { void* dtor; void* vwt; uintptr_t meta[8]; } block = {
+    //
+    // The block is deliberately larger than the struct's own fields. Any unknown `/Ma/` accessor answers with this one
+    // record, and generic stdlib code then reads the class-metadata generic-argument slots at +0x90/+0x98 (that is
+    // what `_DictionaryStorage.allocate` does: `ldp x10, x9, [x20, #0x90]`, then `ldur x10, [x10, #-8]`). With an
+    // eight-word block those reads landed in the loader's neighbouring statics and produced `0x4000000000000000`,
+    // which is the `fault_addr=0x3ffffffffffffff8` this process kept dying on. The two slots now hold real String and
+    // Any metadata, so a generic read finds a usable type instead of adjacent data.
+    static struct { void* dtor; void* vwt; uintptr_t meta[32]; } block = {
         reinterpret_cast<void*>(&app_swift_objc_destroy_trap),
         &g_objc_vwt,
         {0x201, 0, 0, 0, 8, 8, 0, 0}};
+    static std::once_flag once;
+    std::call_once(once, [] {
+        const uintptr_t self = reinterpret_cast<uintptr_t>(block.meta);
+        const auto key = reinterpret_cast<uintptr_t>(app_bridge_key_metadata());     // String metadata
+        const auto val = reinterpret_cast<uintptr_t>(app_bridge_value_metadata());   // Any metadata
+        // A null slot would be dereferenced as `[0 + 0x90]`; point it back at this record, which is always mapped.
+        block.meta[0x90 / 8] = key ? key : self;
+        block.meta[0x98 / 8] = val ? val : self;
+        if (!key || !val) log("bridge: generic argument metadata missing (key %p, value %p)",
+                              reinterpret_cast<void*>(key), reinterpret_cast<void*>(val));
+    });
     return block.meta;
 }
 
@@ -456,6 +532,9 @@ Class def_class(const char* name, const char* super_name, uint32_t size) {
     by_addr()[rc->cls] = rc;
     by_addr()[rm->cls] = rm;
     by_name()[name] = rc;
+    if (std::getenv("LOADER_RT_CLASSES"))
+        log("def_class %s cls=%p meta=%p sup=%s", name, static_cast<void*>(c), static_cast<void*>(m),
+            sup ? sup->name.c_str() : "-");
     if (!g_nsobject && std::strcmp(name, "NSObject") == 0) g_nsobject = rc;
     return rc->cls;
 }
@@ -463,7 +542,15 @@ Class def_class(const char* name, const char* super_name, uint32_t size) {
 void def(Class c, const char* s, IMP imp) {
     std::lock_guard<std::recursive_mutex> l(g_rt);
     RClass* r = rc_of_class(c);
-    if (!r) return;
+    if (!r) {
+        if (std::getenv("LOADER_RT_CLASSES")) log("def %s on unknown class %p dropped", s,
+                                                   reinterpret_cast<void*>(static_cast<uintptr_t>(c)));
+        return;
+    }
+    if (std::getenv("LOADER_RT_CLASSES") &&
+        (!std::strcmp(s, "loadView") || !std::strcmp(s, "viewDidLoad") || !std::strcmp(s, "view")))
+        log("def %s -%s = %p (class %p)", r->name.c_str(), s, reinterpret_cast<void*>(imp),
+            reinterpret_cast<void*>(static_cast<uintptr_t>(c)));
     add_method_locked(r, sel(s), imp, nullptr);
     invalidate_caches();
 }
@@ -538,6 +625,7 @@ Ext*& ext_slot(id o) {
 }
 
 static bool g_no_free = false;
+void set_no_free(bool on) { g_no_free = on; }
 static bool g_zombies = false;
 
 // The compiler emits .cxx_construct / .cxx_destruct for classes whose ivars need it (C++ members, ARC strong
@@ -560,8 +648,23 @@ id alloc(Class c) { return alloc_extra(c, 0); }
 // `extra` bytes follow the instance variables (object_getIndexedIvars)
 id alloc_extra(Class c, size_t extra) {
     RClass* r = rc_of_class(c);
+    if (!r && c && reinterpret_cast<uintptr_t>(c) < 0x100000000ull) {
+        // A guest class pointer this runtime never registered: every object minted here would carry that raw pointer
+        // as its isa, so log the address once (with a backtrace hint from the interpreter trace when enabled).
+        static std::atomic<int> bad_alloc{0};
+        if (bad_alloc.fetch_add(1) < 10)
+            log("alloc: unregistered class pointer %p (%zu extra bytes)", reinterpret_cast<void*>(c), extra);
+    }
+    // The block is the inline instance size resolved from class metadata, but never shorter than the isa word: the
+    // `o->isa = c` store below is 8 bytes, so a shorter block would overwrite the next object's header. A metadata
+    // defect that asks for less is reported and raised, not trusted.
     size_t size = r ? r->inst_size : 8;
-    if (size < 8) size = 8;
+    if (size < 8) {
+        static std::atomic<int> short_size{0};
+        if (short_size.fetch_add(1) < 10)
+            log("alloc: class %s reports instance size %zu, raised to 8", r ? r->name.c_str() : "?", size);
+        size = 8;
+    }
     auto* mem = static_cast<uint8_t*>(low_alloc(sizeof(Header) + size + extra));
     auto* h = reinterpret_cast<Header*>(mem);
     h->magic = kObjMagic;
@@ -576,6 +679,82 @@ id alloc_extra(Class c, size_t extra) {
         auto it = guest_of_host().find(reinterpret_cast<uintptr_t>(r));
         if (it != guest_of_host().end()) o->isa = reinterpret_cast<Class>(static_cast<uintptr_t>(it->second));
     }
+    // Every instance this runtime mints has to round-trip: the handle the guest stores must read back, through the
+    // 32-bit view of the object, as the very isa written here. Print that pair for the first allocations of a session so a
+    // handle that later arrives odd or truncated can be checked against what was actually minted.
+    {
+        // First sighting per class: the resolved instance size, the class and how it was resolved. A plain counter is
+        // exhausted by foundation churn long before the app's own classes are allocated.
+        static std::mutex seen_mu;
+        static std::set<std::string> seen;
+        bool first = false;
+        {
+            std::lock_guard<std::mutex> l(seen_mu);
+            if (seen.size() < 400) first = seen.insert(r ? r->name : std::string("?")).second;
+        }
+        if (first) {
+            const uint32_t handle = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(o));
+            const uint32_t isa_slot = *reinterpret_cast<const uint32_t*>(o);
+            const uint32_t ro_start = (r && r->ro) ? *reinterpret_cast<const uint32_t*>(r->ro + 4) : 0;
+            std::printf("[mint] class=%s size=%zu handle=0x%08x isa=0x%08x slot-readback=0x%08x%s meta=%s "
+                        "super-inline=%u own=%u total=%zu\n",
+                        r ? r->name.c_str() : "?", size, handle,
+                        static_cast<uint32_t>(reinterpret_cast<uintptr_t>(o->isa)), isa_slot,
+                        isa_slot == static_cast<uint32_t>(reinterpret_cast<uintptr_t>(o->isa)) ? "" : " MISMATCH",
+                        r ? (r->swift ? "swift" : "objc-ro") : "none",
+                        ro_start, static_cast<uint32_t>(size) - ro_start, size);
+        }
+    }
+        // Read-only diagnostic: the guest class object this instance carries as its isa, its class_ro_t, and the ivar
+        // list, read through the loader so a field an initialiser must fill can be named from the guest's own layout.
+        if (o && o->isa && g_guest_read) {
+            uint32_t cls = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(o->isa));
+            for (int depth = 0; cls && depth < 6; ++depth) {
+                uint32_t isa = 0, sup = 0, ro = 0;
+                if (!guest_u32(cls + 0, &isa) || !guest_u32(cls + 4, &sup) || !guest_u32(cls + 0x10, &ro)) break;
+                ro &= ~7u;   // the class data word carries its flags in the low bits
+                uint32_t w[10] = {0};
+                bool ok = ro != 0;
+                for (int i = 0; i < 10 && ok; ++i) ok = guest_u32(ro + 4u * i, &w[i]);
+                char name[128] = {0};
+                if (ok && w[4]) {
+                    for (int i = 0; i < 127; ++i) {
+                        uint32_t ch = 0;
+                        if (!guest_u32(w[4] + i, &ch) || !(ch & 0xff)) break;
+                        name[i] = static_cast<char>(ch & 0xff);
+                    }
+                }
+                std::printf("[ro] class=0x%08x super=0x%08x ro=0x%08x w=%08x %08x %08x %08x %08x %08x %08x %08x %08x %08x name=%s\n",
+                            cls, sup, ro, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9], name);
+                const uint32_t ivp = w[7];
+                uint32_t ents = 0, cnt = 0;
+                if (ok && ivp && guest_u32(ivp, &ents) && guest_u32(ivp + 4, &cnt) && cnt < 64) {
+                    std::printf("[ro]   ivars entsize=%u count=%u\n", ents, cnt);
+                    for (uint32_t i = 0; i < cnt; ++i) {
+                        uint32_t e[5] = {0};
+                        bool eok = true;
+                        for (int k = 0; k < 5 && eok; ++k) eok = guest_u32(ivp + 8 + i * (ents ? ents : 20) + 4u * k, &e[k]);
+                        if (!eok) break;
+                        uint32_t offv = 0;
+                        if (e[0]) guest_u32(e[0], &offv);
+                        char nm[96] = {0}, tp[96] = {0};
+                        for (int k = 0; k < 95 && e[1]; ++k) {
+                            uint32_t ch = 0;
+                            if (!guest_u32(e[1] + k, &ch) || !(ch & 0xff)) break;
+                            nm[k] = static_cast<char>(ch & 0xff);
+                        }
+                        for (int k = 0; k < 95 && e[2]; ++k) {
+                            uint32_t ch = 0;
+                            if (!guest_u32(e[2] + k, &ch) || !(ch & 0xff)) break;
+                            tp[k] = static_cast<char>(ch & 0xff);
+                        }
+                        std::printf("[ro]     ivar[%u] off=0x%x name=%s type=%s\n", i, offv, nm, tp);
+                    }
+                }
+                cls = sup;
+                if (cls == isa) break;
+            }
+        }
     if (r && !r->is_meta) {
         cxx_structors(r);
         SEL s = sel(".cxx_construct");
@@ -880,7 +1059,8 @@ static IMP slow_lookup(RClass* r, SEL s, id obj, bool forward) {
             if (r->zombie) {
                 log("*** message -%s sent to deallocated instance %p", s, static_cast<void*>(obj));
             } else {
-                log("MISSING %c[%s %s]", r->is_meta ? '+' : '-', r->name.c_str(), s);
+                log("MISSING %c[%s %s] recv=%p isa=%p", r->is_meta ? '+' : '-', r->name.c_str(), s,
+                    static_cast<void*>(obj), reinterpret_cast<void*>(obj->isa));
             }
         }
         cache_insert_locked(r, s, nil_imp());
@@ -889,12 +1069,154 @@ static IMP slow_lookup(RClass* r, SEL s, id obj, bool forward) {
 }
 
 static inline RClass* receiver_class(id obj) {
+    // A class message may arrive addressed at either struct: the class (0x…c078) or its metaclass (0x…c108). Guest
+    // Swift code hands us the metaclass, and its isa is the *root* metaclass, so looking the receiver up through isa
+    // landed on NSObject and every class method (sharedApplication, mainScreen, blackColor, standardUserDefaults)
+    // reported MISSING. When the receiver pointer is itself a registered class struct, its own lookup chain applies.
+    {
+        std::lock_guard<std::recursive_mutex> l(g_rt);
+        auto it = by_addr().find(reinterpret_cast<Class>(obj));
+        if (it != by_addr().end()) {
+            RClass* own = it->second;
+            if (own->is_meta) return own;
+            return own->meta ? own->meta : own;
+        }
+    }
     RClass* r = rc_of_class(obj->isa);
     if (!r) {
         static std::atomic<int> bad{0};
         if (bad.fetch_add(1) < 20) log("bad isa %p for object %p", reinterpret_cast<void*>(obj->isa), static_cast<void*>(obj));
     }
     return r;
+}
+
+// A handle that reaches the runtime with its low bit set is the same object carrying a stale tag: every object this
+// runtime mints lives in a low-arena block at a 16-byte boundary, so the untagged address names that object whenever it
+// falls inside one of those blocks (and, for a class/metatype handle, whenever it is already a registered address).
+// Masking it here keeps a tagged reference from being dereferenced as an odd pointer, which is how a window's
+// rootViewController slot ended up holding a …801 value and reporting "bad isa" on every later message.
+// Whatever an address names, if this runtime knows it, this returns the 32-bit handle that names it back: a registered
+// class/metatype address, an object, or the object that belongs to a header block (the header sits sizeof(Header) before
+// its object and carries kObjMagic). Returns 0 when the address names nothing.
+static uint32_t handle_for_base(uintptr_t base) {
+    if (base < 0x1000) return 0;
+    {
+        std::lock_guard<std::recursive_mutex> l(g_rt);
+        if (by_addr().count(base)) return static_cast<uint32_t>(base);
+    }
+    if (!in_low_arena(base)) return 0;
+    id o = reinterpret_cast<id>(base);
+    if (o->isa && rc_of_class(o->isa)) return static_cast<uint32_t>(base);
+    const Header* h = reinterpret_cast<const Header*>(base);
+    if (h->magic == kObjMagic) {
+        const uintptr_t obj = base + sizeof(Header);
+        id at = reinterpret_cast<id>(obj);
+        if (at->isa && rc_of_class(at->isa)) return static_cast<uint32_t>(obj);
+    }
+    return 0;
+}
+
+// A handle that reaches the runtime carrying bits its address cannot use is the same object with a tag on top. Only the
+// low bits an address could never occupy are dropped, and only when what survives actually names something here, so a
+// value that names nothing is returned untouched instead of being turned into an invented object.
+uint32_t normalize_object_handle(uint32_t v) {
+    if (!v || !(v & 1u)) return v;
+    const uintptr_t bits = v;
+    for (int drop = 1; drop <= 4; ++drop) {
+        const uintptr_t base = bits & ~static_cast<uintptr_t>((1u << drop) - 1u);
+        if (base < 0x1000) return v;
+        const uint32_t resolved = handle_for_base(base);
+        if (!resolved) continue;
+        static std::atomic<int> shown{0};
+        if (shown.fetch_add(1) < 12) {
+            const char* what = "object";
+            if (const RClass* r = rc_of_class(reinterpret_cast<Class>(static_cast<uintptr_t>(resolved)))) what = r->name.c_str();
+            std::printf("[handle] tagged 0x%08x names 0x%08x (%s), %d low bit%s dropped\n", v, resolved, what, drop,
+                        drop == 1 ? "" : "s");
+        }
+        return resolved;
+    }
+    return v;
+}
+
+// ---- Host objects that live above the 32-bit range --------------------------------------------------------------
+// 32-bit guest code keeps every reference in a 32-bit register, an ivar or a struct slot, so a host object above 4 GB
+// cannot cross the boundary as its own address: the guest would keep the low half and later read the rest of a heap
+// address as an object, a metadata record or a vtable entry. Such a pointer crosses as a proxy instead - an ordinary
+// object minted in the low arena whose payload is the native address - memoised in both directions, so one host object
+// always answers one handle (identity comparisons, ivar round-trips and `isEqual:`-style checks then agree with the
+// identity the host itself uses). Every host entry point that takes or returns an object translates here.
+struct HostProxy {
+    Class isa;          // the proxy class; the guest sees this word as its isa
+    uintptr_t native;   // the object the host actually holds; never read by guest code
+    uint32_t magic;
+    uint32_t reserved;
+};
+constexpr uint32_t kHostProxyMagic = 0x9a0b1ec7u;
+
+static std::recursive_mutex g_proxy_mu;
+static std::unordered_map<uintptr_t, uint32_t>* g_proxy_of;    // native address -> handle the guest holds
+static std::unordered_map<uint32_t, uintptr_t>* g_native_of;   // handle -> native address
+static Class g_proxy_class;
+
+// One class for every boxed host object. NSObject, so the messages a guest may legitimately send to an opaque object
+// (`class`, `description`, `isEqual:`, `hash`, retain/release) have an answer, while the messages that need the real
+// object are dispatched through host_object_pointer() before any lookup happens.
+static Class host_proxy_class() {
+    if (!g_proxy_class) g_proxy_class = def_class("_XNHostObjectProxy", "NSObject", sizeof(HostProxy));
+    return g_proxy_class;
+}
+
+// Set by the loader: true for a 32-bit value inside one of the guest's own mapped regions. Without it the runtime only
+// trusts the addresses it minted itself, which is the conservative answer rather than a wrong one.
+static bool (*g_guest_names)(uint32_t) = nullptr;
+
+void set_guest_address_predicate(bool (*fn)(uint32_t)) { g_guest_names = fn; }
+
+static bool guest_can_name(uintptr_t a) {
+    if (a > 0xFFFFFFFFull) return false;
+    const uint32_t v = static_cast<uint32_t>(a);
+    if (in_low_arena(v)) return true;   // a handle this runtime minted, whatever the loader knows
+    if (g_guest_names) return g_guest_names(v);
+    return in_image(reinterpret_cast<const void*>(static_cast<uintptr_t>(v)));
+}
+
+uint32_t host_object_handle(uintptr_t native) {
+    if (!native) return 0;
+    // An object crosses as its own address only when the guest can actually name that address: a guest image, its heap
+    // or stack, or a low-arena handle this runtime minted. Living below 4 GB is not the same test: the Foundation fakes
+    // sit in the host's own heap below 4 GB, and handing one over raw made guest code dereference host memory (a Swift
+    // init reading `[bundle + 0x14]` landed outside the guest's mapping), so those cross as proxies now.
+    if (guest_can_name(native)) return static_cast<uint32_t>(native);
+    std::lock_guard<std::recursive_mutex> l(g_proxy_mu);
+    if (!g_proxy_of) g_proxy_of = new std::unordered_map<uintptr_t, uint32_t>();
+    if (auto it = g_proxy_of->find(native); it != g_proxy_of->end()) return it->second;
+    Class c = host_proxy_class();
+    if (!c) return 0;
+    id o = alloc(c);
+    if (!o) return 0;
+    auto* p = reinterpret_cast<HostProxy*>(o);
+    p->native = native;
+    p->magic = kHostProxyMagic;
+    if (!g_native_of) g_native_of = new std::unordered_map<uint32_t, uintptr_t>();
+    const uint32_t handle = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(o));
+    (*g_proxy_of)[native] = handle;
+    (*g_native_of)[handle] = native;
+    return handle;
+}
+
+uintptr_t host_object_pointer(uint32_t handle) {
+    if (!handle) return 0;
+    std::lock_guard<std::recursive_mutex> l(g_proxy_mu);
+    if (!g_native_of || g_native_of->empty()) return handle;
+    auto it = g_native_of->find(handle);
+    return it == g_native_of->end() ? handle : it->second;
+}
+
+bool host_object_is_proxy(uint32_t handle) {
+    if (!handle) return false;
+    std::lock_guard<std::recursive_mutex> l(g_proxy_mu);
+    return g_native_of && g_native_of->find(handle) != g_native_of->end();
 }
 
 IMP lookup(id obj, SEL s) {
@@ -933,7 +1255,9 @@ IMP method_imp(id obj, SEL s) {
     RClass* r = rc_of_class(obj ? obj->isa : 0);
     if (!r) return nullptr;
     auto it = r->methods.find(s);
-    return it == r->methods.end() ? nullptr : reinterpret_cast<IMP>(it->second);
+    // The entry's IMP, not the entry: callers use this to call the method (app_text.cpp does), so handing back the
+    // MethodEntry* made them jump into the runtime's own tables.
+    return it == r->methods.end() ? nullptr : it->second->imp;
 }
 
 IMP lookup_super(Class from, SEL s) {
@@ -942,6 +1266,23 @@ IMP lookup_super(Class from, SEL s) {
     std::lock_guard<std::recursive_mutex> l(g_rt);
     MethodEntry* m = find_method_locked(r->super, s);
     return m ? m->imp : nullptr;
+}
+
+// Reverse lookup for the 32-bit loader's stop reports: an address on the guest stack or in a register usually belongs to
+// one of the app's own methods, and "0x10016f34" on its own does not say where the run was.
+extern "C" const char* app_armv7_describe_imp(uint32_t addr) {
+    static char buf[192];
+    std::lock_guard<std::recursive_mutex> l(g_rt);
+    for (const auto& kv : by_addr()) {
+        RClass* r = kv.second;
+        if (!r) continue;
+        for (const auto& m : r->methods) {
+            if (static_cast<uint32_t>(reinterpret_cast<uintptr_t>(m.second->imp) & ~1ull) != addr) continue;
+            std::snprintf(buf, sizeof buf, "%s %c%s", r->name.c_str(), r->is_meta ? '+' : '-', m.first ? m.first : "?");
+            return buf;
+        }
+    }
+    return nullptr;
 }
 
 }  // namespace app
@@ -1106,9 +1447,32 @@ static RClass* register_guest_class_locked(uintptr_t cls) {
         const char* nm = nullptr;
         if (ro && (ro & 7) == 0 && in_image(reinterpret_cast<const void*>(ro))) {
             r->ro = ro;
+            // class_ro_t (32-bit): flags, instanceStart, instanceSize. instanceStart is where this class's own ivars
+            // begin, i.e. the inline footprint its superclass must already occupy; instanceSize is the total.
+            const uint32_t start = rd32(ro + 4);
             const uint32_t sz = rd32(ro + 8);
+            // Measured on JellyCar Worlds (engine mode: a real 64-bit image with consistent class_ro_t): accepting
+            // `sz >= start` and widening superclasses to a subclass's ivar start both broke the title — 3,832
+            // `abnormal mesh bounds ... NaN` lines and a paper-only screen, against 2 lines and a fully drawn title UI
+            // with the plain `sz >= 8` rule. The widening stays behind LOADER_INST_WIDEN=1 for apps whose classes were
+            // laid out against a bridged host superclass.
+            static const bool inst_widen = getenv("LOADER_INST_WIDEN") != nullptr;
             if (sz >= 8 && sz < 0x100000) r->inst_size = sz;
             nm = safe_class_name(rd(ro + 24));
+            // A class's realised inline size has to cover the ivar start of every subclass it has, whatever that
+            // subclass was compiled against: a bridged host superclass whose own stand-in is smaller than the offset
+            // the guest's class was laid out at would otherwise hand the guest a block shorter than its own layout.
+            if (inst_widen && start >= 8 && start < 0x100000) {
+                uintptr_t sup_slot = rd(c + 4);
+                for (int depth = 0; depth < 32 && sup_slot; ++depth) {
+                    auto sit = by_addr().find(sup_slot);
+                    if (sit == by_addr().end()) break;
+                    RClass* s = sit->second;
+                    if (s->inst_size >= start) break;
+                    s->inst_size = start;
+                    sup_slot = rd(sup_slot + 4);
+                }
+            }
         }
         if (nm) {
             r->name = nm;
@@ -1186,8 +1550,9 @@ void boot_guest(const ImageInfo& im) {
         if (!c) continue;
         RClass* r = register_guest_class_locked(c);
         if (getenv("LOADER_TRACE_CLASS"))
-            log("guest class %p \"%s\" super %p%s", reinterpret_cast<void*>(c), r->name.c_str(),
-                reinterpret_cast<void*>(rd(c + 8)), r->swift ? " (swift)" : "");
+            log("guest class %p \"%s\" super %p \"%s\"%s", reinterpret_cast<void*>(c), r->name.c_str(),
+                reinterpret_cast<void*>(rd(c + 8)), class_name(reinterpret_cast<Class>(rd(c + 8))),
+                r->swift ? " (swift)" : "");
         if (r->swift) ++n_swift;
         guest.push_back(r);
         guest.push_back(r->meta);
@@ -1564,10 +1929,16 @@ static void rt_remove_assocs(id o) {
 
 static Class rt_get_class(const char* name) { return name ? app::class_named(name) : 0; }
 static Class rt_get_meta_class(const char* name) { return app::metaclass_of(app::class_named(name)); }
-static Class rt_object_get_class(id o) { return o ? o->isa : 0; }
-static Class rt_object_set_class(id o, Class c) { if (!o) return 0; Class old = o->isa; o->isa = c; return old; }
+static Class rt_object_get_class(id o) { return app::class_of(o); }
+static Class rt_object_set_class(id o, Class c) {
+    // A tagged pointer has no isa to overwrite, and writing through it would corrupt the value it encodes.
+    if (!o || app::is_tagged_pointer(o)) return 0;
+    Class old = o->isa;
+    o->isa = c;
+    return old;
+}
 static const char* rt_class_get_name(Class c) { return c ? app::class_name(c) : "nil"; }
-static const char* rt_object_get_class_name(id o) { return o ? app::class_name(o->isa) : "nil"; }
+static const char* rt_object_get_class_name(id o) { return o ? app::class_name(app::class_of(o)) : "nil"; }
 static Class rt_class_get_superclass(Class c) { return app::superclass_of(c); }
 static bool rt_class_is_meta(Class c) { return app::is_meta(c); }
 static size_t rt_class_get_instance_size(Class c) { return app::instance_size(c); }
@@ -1870,11 +2241,19 @@ static void* swift_get_witness_table_checked(void* conformance, void* type, void
     using Fn = void* (*)(void*, void*, void*);
     static Fn real = nullptr;
     if (!real) real = reinterpret_cast<Fn>(app::swift_runtime_symbol("swift_getWitnessTable"));
-    Dl_info info;
-    if (conformance && dladdr(conformance, &info) && info.dli_fname && *info.dli_fname && real)
-        return real(conformance, type, args);
-    if (getenv("LOADER_TRACE_MSG"))
-        log("swift_getWitnessTable: foreign conformance %p type %p -> dummy", conformance, type);
+    Dl_info info{};
+    const char* file = (conformance && dladdr(conformance, &info) && info.dli_fname) ? info.dli_fname : nullptr;
+    // Only a conformance that lives in the runtime's own image is one this runtime can complete. Anything else is a
+    // guest-image record (its protocol/type metadata is Darwin-laid-out) or a loader placeholder, and handing it over
+    // faults inside the runtime (observed at libswiftCore+0x4b8cc4, `fault_addr=0x8`).
+    Dl_info tinfo{};
+    const char* tfile = (type && dladdr(type, &tinfo) && tinfo.dli_fname) ? tinfo.dli_fname : nullptr;
+    const bool runtime_owned = file && std::strstr(file, "libswiftCore");
+    const bool type_owned = tfile && std::strstr(tfile, "libswiftCore");
+    if (getenv("LOADER_TRACE_WT") || getenv("LOADER_TRACE_MSG"))
+        log("swift_getWitnessTable: conformance %p type %p in %s/%s -> %s", conformance, type, file ? file : "(unmapped)",
+            tfile ? tfile : "(unmapped)", runtime_owned && type_owned && real ? "runtime" : "dummy");
+    if (runtime_owned && type_owned && real) return real(conformance, type, args);
     static uintptr_t dummy[8] = {0};
     return dummy;
 }
@@ -2024,10 +2403,28 @@ extern "C" const uint8_t* app_guard_string_shared_utf8(uint64_t w0, uint64_t w1)
     }
     return *reinterpret_cast<const uint8_t**>(reinterpret_cast<char*>(object) + 0x18);
 }
-static void* swift_get_object_type(id o) {
-    return reinterpret_cast<void*>(o ? class_of(o) : 0);
+// A class/metadata reference is a 32-bit word the guest keeps in an object field, a vtable slot or a type argument, and
+// it dereferences it (a Swift type argument reads `[metadata + 0x14]`). A host class record is not guest data: it lives
+// in this process's heap, outside every guest region, so handing one over produced a stop where guest code read
+// `[0x9b675c70 + 0x14]`. Answer what the guest can name instead: the handle the guest was given for that class when it
+// has one, the address unchanged when it is already guest data, and a boxed handle otherwise, which is the same
+// translation every other host object crosses by.
+static uintptr_t guest_metadata_handle(uintptr_t c) {
+    if (!c) return 0;
+    if (guest_can_name(c)) return c;
+    if (RClass* r = rc_of_class(reinterpret_cast<Class>(c))) {
+        std::lock_guard<std::recursive_mutex> l(g_rt);
+        auto it = guest_of_host().find(reinterpret_cast<uintptr_t>(r));
+        if (it != guest_of_host().end()) return it->second;
+    }
+    return host_object_handle(c);
 }
-static void* swift_objc_class_metadata(void* metadata) { return metadata; }
+
+static void* swift_get_object_type(id o) {
+    return reinterpret_cast<void*>(guest_metadata_handle(o ? reinterpret_cast<uintptr_t>(class_of(o)) : 0));
+}static void* swift_objc_class_metadata(void* metadata) {
+    return reinterpret_cast<void*>(guest_metadata_handle(reinterpret_cast<uintptr_t>(metadata)));
+}
 
 }  // extern "C"
 
@@ -2058,6 +2455,16 @@ static void* swift_rt_retain_n(void* p, size_t) { return p; }
 static void swift_rt_release(void*) {}
 static void swift_rt_release_n(void*, size_t) {}
 static void swift_rt_noop(...) {}
+// `swift_task_isCurrentExecutor(SerialExecutorRef, flags)`: the loader runs every MainActor job on the main thread, so
+// the answer is always yes. The executor argument is a two-word value the loader does not need to decode.
+static bool swift_rt_is_current_executor(void*, void*, uint64_t) {
+    static const bool trace = getenv("LOADER_TRACE_ISOLATION") != nullptr;
+    if (trace) {
+        static int logged = 0;
+        if (logged++ < 5) fprintf(stderr, "[APP] isolation: isCurrentExecutor -> true\n");
+    }
+    return true;
+}
 static void* swift_rt_begin_access(void* address, void*, uint32_t, void*) { return address; }
 static void swift_rt_end_access(void*) {}
 static void* swift_rt_weak_load(void* addr) { return addr ? *static_cast<void**>(addr) : nullptr; }
@@ -2336,6 +2743,57 @@ static void* swift_rt_weak_init(void* addr, void* value) { if (addr) *static_cas
 static void swift_rt_weak_destroy(void* addr) { if (addr) *static_cast<void**>(addr) = nullptr; }
 }
 
+// ---- Swift -> Objective-C interop entry points ----------------------------------------------------------
+// The side-loaded Android libswiftCore is built without SWIFT_OBJC_INTEROP, so the interop casting and error
+// boxing entry points a guest app imports stay unbound and app mode terminated the process when the guest
+// first called one (shim_unresolved). Implement the Darwin semantics against this port's object model.
+// Casting.h: swift_dynamicCastObjCClass(object, targetType) -> object or nil (nil in, nil out).
+extern "C" void* app_swift_dynamic_cast_objc_class(void* object, void* target) {
+    if (!object) return nullptr;
+    Class cls = class_of(reinterpret_cast<id>(object));
+    if (!target || is_subclass(cls, reinterpret_cast<Class>(target))) return object;
+    return nullptr;
+}
+// Casting.h: the unconditional variant does NOT abort for a nil object, only for a wrong type. An abort is
+// never the answer on this port: a failed class lookup here is usually our class hierarchy being incomplete
+// (a guest class that did not register), not a genuine type error, so hand the object back and log once per target.
+extern "C" void* app_swift_dynamic_cast_objc_class_uncond(void* object, void* target, const char* file,
+                                                           unsigned line, unsigned column) {
+    if (!object) return nullptr;
+    Class cls = class_of(reinterpret_cast<id>(object));
+    if (!target || is_subclass(cls, reinterpret_cast<Class>(target))) return object;
+    static std::mutex mu;
+    static std::unordered_set<uintptr_t> logged;
+    {
+        std::lock_guard<std::mutex> l(mu);
+        if (logged.insert(reinterpret_cast<uintptr_t>(target)).second)
+            fprintf(stderr, "[APP] dynamicCastObjCClassUnconditional: object %p is %s, target %s -- handing it back (class hierarchy incomplete?)\n",
+                    object, class_name(cls), class_name(reinterpret_cast<Class>(target)));
+    }
+    return object;
+}
+// RuntimeFunctions.def: MetadataDependency swift_updateClassMetadata2(metadata, flags, numFields, fieldTypes,
+// fieldOffsets) -- completes class field offsets. Our metadata is complete at load time, so answer "no
+// dependency" ({0,0}) instead of the terminating stub.
+extern "C" void app_swift_update_class_metadata2(void* self, unsigned long flags, unsigned long numFields,
+                                                  const void* const* fieldTypes, unsigned long* fieldOffsets) {
+    static std::once_flag once;
+    std::call_once(once, [] { fprintf(stderr, "[APP] swift_updateClassMetadata2 -> no dependencies\n"); });
+}
+// swift_stdlib_bridgeErrorToNSError(error, type) -> NSError: an ObjC-bridged error already is an NSError;
+// anything else is boxed into a generic NSError so the caller's error path has a valid object.
+extern "C" void* app_swift_bridge_error_to_nserror(void* swiftError, void* type) {
+    if (!swiftError) return nullptr;
+    Class cls = class_of(reinterpret_cast<id>(swiftError));
+    const char* n = cls ? class_name(cls) : nullptr;
+    if (n && strcmp(n, "NSError") == 0) return swiftError;
+    return send_cls(class_named("NSError"), "errorWithDomain:code:userInfo:",
+                    str("SwiftRuntimeError"), 0L, static_cast<id>(nullptr));
+}
+
+// A callable nil answer for data-like imports bound as functions (dyld_stub_binder never runs on this port).
+extern "C" void* swift_rt_null_answer() { return nullptr; }
+
 void register_runtime_symbols(std::unordered_map<std::string, void*>& m) {
     auto r = [&](const char* n, auto f) { m[n] = reinterpret_cast<void*>(f); };
     r("_objc_msgSend", &app_objc_msgSend);
@@ -2478,6 +2936,75 @@ void register_runtime_symbols(std::unordered_map<std::string, void*>& m) {
     // object words Darwin's bridged representation produces.
     g_swift_real_retain = reinterpret_cast<void* (*)(void*)>(swift_runtime_symbol("swift_retain"));
     g_swift_real_release = reinterpret_cast<void* (*)(void*)>(swift_runtime_symbol("swift_release"));
+    // Swift's ObjC interop reads this *variable* before every isa comparison and dynamic cast (`isa & swift_isaMask`,
+    // then `metadata[+0x90]`). Through the generic binding path the guest's slot ended up pointing at a code stub, so
+    // the guest read the stub's first instruction words as the mask: `0xd280000158000080 & isa` keeps only bit 62, and
+    // the next load faults at `0x4000000000000090`. Answer it with our own storage instead: Darwin arm64 uses
+    // 0x007ffffffffffff8 (bits 3..54, PAC and flags masked off), and a value that keeps fewer bits can only lose
+    // metadata, never gain it.
+    static uint64_t g_swift_isa_mask = 0x007ffffffffffff8ull;
+    m["_swift_isaMask"] = reinterpret_cast<void*>(&g_swift_isa_mask);
+    // ObjC-interop casting and error boxing that the Android libswiftCore does not export (see implementations above).
+    r("_swift_dynamicCastObjCClass", &app_swift_dynamic_cast_objc_class);
+    r("_swift_dynamicCastObjCClassUnconditional", &app_swift_dynamic_cast_objc_class_uncond);
+    r("_swift_updateClassMetadata2", &app_swift_update_class_metadata2);
+    r("__swift_stdlib_bridgeErrorToNSError", &app_swift_bridge_error_to_nserror);
+    // ObjC's own class mask (only in the arm64e runtime; bound anyway so an optional lookup never lands on a stub).
+    static uint64_t g_objc_isa_class_mask = 0x00007ffffffffff8ull;
+    m["_objc_debug_isa_class_mask"] = reinterpret_cast<void*>(&g_objc_isa_class_mask);
+    m["_objc_debug_isa_magic_mask"] = reinterpret_cast<void*>(&g_objc_isa_class_mask);
+    // Actor isolation checks. A @MainActor job here *is* on the main thread (the run loop runs it), but the checked
+    // concurrency runtime tracks the current executor through the enqueue path it owns, and a job driven by the
+    // dispatcher's block callback rather than by libswift_Concurrency does not mark one. The check then takes its
+    // "unexpected executor" path, which on this port walks a fake executor object and faulted inside
+    // `isa & _swift_isaMask` at image+0x6908 -- the crash that kept the app on its launch screen. Answering the check
+    // from the loader is the correct answer for a single-threaded UIKit app: the main thread is the main actor.
+    m["_swift_task_isCurrentExecutor"] = reinterpret_cast<void*>(&swift_rt_is_current_executor);
+    m["_swift_task_isCurrentExecutorWithFlags"] = reinterpret_cast<void*>(&swift_rt_is_current_executor);
+    // Same class of symbol: a byte the runtime tests to decide whether an object's refcount is immortal.
+    static uint32_t g_swift_immortal_refcount = 0;
+    m["__swiftImmortalRefCount"] = reinterpret_cast<void*>(&g_swift_immortal_refcount);
+    // ---- libc data guests read directly (they used to land on poison pages, Agent 1 request) ----
+    // __DefaultRuneLocale: the Darwin LP64 _RuneLocale. Magic + encoding, one sgetrune/sputrune pair, ASCII
+    // classification with the real Darwin _CTYPE_* bits, and identity case maps; ext ranges are empty and
+    // everything past the cached tables is zero, which is the correct answer for an ASCII-only port.
+    static uint8_t g_rune_locale[4096];
+    {
+        constexpr uint32_t kA = 0x00000100, kC = 0x00000200, kD = 0x00000400, kG = 0x00000800, kL = 0x00001000,
+            kP = 0x00002000, kS = 0x00004000, kU = 0x00008000, kX = 0x00010000, kB = 0x00020000, kR = 0x00040000;
+        memcpy(g_rune_locale, "RuneMagA", 8);
+        memcpy(g_rune_locale + 8, "US-ASCII", 9);
+        const int32_t invalid = -1;
+        memcpy(g_rune_locale + 56, &invalid, 4);          // __invalid_rune
+        auto* rt = reinterpret_cast<uint32_t*>(g_rune_locale + 64);
+        auto* ml = reinterpret_cast<int32_t*>(g_rune_locale + 1088);
+        auto* mu = reinterpret_cast<int32_t*>(g_rune_locale + 2112);
+        for (int i = 0; i < 256; ++i) {
+            ml[i] = i;
+            mu[i] = i;
+            uint32_t f = 0;
+            if (i < 0x20 || i == 0x7F) f |= kC;
+            if (i == ' ' || (i >= 0x09 && i <= 0x0D)) f |= kS | kB;
+            if (i == ' ' || (i > 0x20 && i < 0x7F)) f |= kR;                 // printable
+            if (i > ' ' && i < 0x7F) f |= kG;
+            if (i >= 'A' && i <= 'Z') { f |= kU | kA; ml[i] = i - 'A' + 'a'; }
+            if (i >= 'a' && i <= 'z') { f |= kL | kA; mu[i] = i - 'a' + 'A'; }
+            if (i >= '0' && i <= '9') f |= kD;
+            if ((i >= '0' && i <= '9') || (i >= 'A' && i <= 'F') || (i >= 'a' && i <= 'f')) f |= kX;
+            if (i > ' ' && i < 0x7F && !((i >= 'A' && i <= 'Z') || (i >= 'a' && i <= 'z') || (i >= '0' && i <= '9')))
+                f |= kP;
+            rt[i] = f;
+        }
+    }
+    m["__DefaultRuneLocale"] = reinterpret_cast<void*>(g_rune_locale);
+    // __FE_DFL_ENV: the default floating-point environment, a pointer to an all-clear fenv_t.
+    static uint64_t g_fe_dfl_env = 0;
+    m["__FE_DFL_ENV"] = reinterpret_cast<void*>(&g_fe_dfl_env);
+    // _NDR_record: the all-zeros NDR record mach_msg stubs pass by address.
+    static uint32_t g_ndr_record[6] = {0};
+    m["_NDR_record"] = reinterpret_cast<void*>(g_ndr_record);
+    // dyld_stub_binder only runs if a lazy stub executes; the loader binds eagerly, so a nil-answer shim.
+    m["dyld_stub_binder"] = reinterpret_cast<void*>(&swift_rt_null_answer);
     m["_swift_retain"] = reinterpret_cast<void*>(&swift_tag_retain);
     m["_swift_release"] = reinterpret_cast<void*>(&swift_tag_release);
     m["_swift_bridgeObjectRetain"] = reinterpret_cast<void*>(&swift_tag_retain);

@@ -49,8 +49,15 @@ struct Ext { virtual ~Ext() {} };
 struct RClass;
 
 SEL sel(const char* name);                       // canonical selector pointer
+// The 32-bit guest keeps raw object pointers in its own registers and ivars and its retain/release are answered by
+// the interpreter, so this runtime's reference count never sees those references. Freeing a host object the guest
+// still points at turns it into a header with 0xdeadbeef in it ("bad isa 0x20000000deadbe"), so the armv7 host main
+// keeps every object alive for the whole run.
+void set_no_free(bool on);
 Class class_named(const char* name);             // 0 if unknown
-Class class_of(id obj);                          // isa (instances) / metaclass (class objects)
+Class class_of(id obj);                          // isa (instances) / metaclass (class objects); tagged pointers resolved by tag
+bool is_tagged_pointer(const void* obj);         // Darwin tagged NSNumber/NSString/NSDate/NSIndexPath: bit 63 set
+Class tagged_pointer_class(const void* obj);     // the class a tagged pointer stands for
 Class superclass_of(Class c);
 const char* class_name(Class c);
 bool is_class_object(id obj);
@@ -242,17 +249,59 @@ void timer_set_next(uint64_t timer, double delay_s);
 void run_loop_once(double max_wait_s);           // main thread: run due work, waiting up to max_wait_s
 [[noreturn]] void run_loop_forever();
 void mark_main_thread();
+// LOADER_KEEP_ALIVE=1: a fault inside a guest callback (dispatch block, timer, frame hook, Swift concurrency job)
+// abandons that callback and returns to the run loop instead of ending the process. Called from the signal handler
+// and from the std::terminate handler.
+bool recover_to_loop();
+// A recovery point for one host-side call that runs guest code (nib instantiation, the launch sequence). Arm it inside
+// the function that owns the sigjmp_buf, then sigsetjmp it; `recover_to_loop` jumps back there. Only when
+// LOADER_KEEP_ALIVE is set. `fault_guard_arm` answers false when recovery is off, so the call runs unguarded.
+bool fault_guard_arm(void* jb);
+void fault_guard_disarm();
 void add_dealloc_hook(void (*hook)(id));
 void set_frame_hook(void (*hook)());             // called once per main-loop pass (touch delivery)
 void run_loop_wake();                            // ends the main loop's current sleep (any thread)
 // spawns a thread that can run guest code (Apple TSD bound, autorelease pool)
 void spawn_thread(std::function<void()> fn, const char* name = nullptr);
 
+// ---- paths, drawing contexts and the CoreGraphics rasterizer (app_cg.cpp) ----
+// A path in user space, attached to whatever object the app made a UIBezierPath or CGPath out of.
+void path_move(id p, CGPoint pt);
+void path_line(id p, CGPoint pt);
+void path_curve(id p, CGPoint c1, CGPoint c2, CGPoint to);
+void path_quad(id p, CGPoint c, CGPoint to);
+void path_arc(id p, double cx, double cy, double r, double a0, double a1, bool clockwise);
+void path_rect(id p, CGRect r);
+void path_ellipse(id p, CGRect r);
+void path_round_rect(id p, CGRect r, double radius);
+void path_close(id p);
+void path_clear(id p);
+bool path_empty(id p);
+// An offscreen bitmap context (autoreleased) whose bitmap holds `scale` pixels per point.
+id cg_bitmap_context(int w, int h, double scale);
+// Its pixels, top-down premultiplied RGBA, for the compositor.
+bool cg_context_pixels(id ctx, const uint8_t** rgba, int* w, int* h);
+id cg_context_image(id ctx);     // autoreleased CGImage of what the context holds
+id cg_path_new();                // autoreleased mutable CGPath
+void cg_fill_path_obj(id ctx, id path, bool evenodd, const double col[4], double alpha);
+void cg_stroke_path_obj(id ctx, id path, const double col[4], double line_width, double alpha);
+void cg_clip_path_obj(id ctx, id path, bool evenodd);
+id cg_color(double r, double g, double b, double a);   // autoreleased CGColor carrying its components
+bool cg_color_components(id c, double out[4]);         // its four components (false when `c` is not a CGColor)
+// UIGraphics: the context stack UIKit drawing goes to (UILabel/UIImageView/UIView, image contexts).
+id uigraphics_begin(CGSize size, double scale);        // pushes a top-left-origin context of size*scale pixels
+id uigraphics_current();
+id uigraphics_end();                                    // pops; autoreleased UIImage of the drawing, or nil
+void uigraphics_push(id ctx);
+void uigraphics_pop();
+
 // ---- registration hooks for each module ----
 void init_runtime_classes();     // app_runtime.cpp: NSObject, blocks
 void init_foundation();          // app_foundation.cpp
 void init_foundation2();         // app_foundation2.cpp
 void init_uikit();               // app_uikit.cpp
+void init_text();                // app_text.cpp: NSTextStorage / NSLayoutManager / NSTextContainer
+void init_scenekit();            // app_scenekit.cpp: SceneKit stand-ins + LOADER_FAKE_CALC_UI tree
 void init_gl();                  // app_gl.cpp
 void init_audio();               // app_audio.cpp
 void init_av();       // app_av.cpp: AVPlayer, AVAudioPlayer
@@ -289,6 +338,9 @@ uint32_t ios_version_packed();
 
 // Loader-facing entry points (android_loader.cpp)
 namespace app {
+// A UIImage's decoded pixels (premultiplied RGBA8, top-down), for the software compositor. app_cg.cpp.
+bool uiimage_bitmap(id img, const uint8_t** rgba, int* w, int* h);
+
 struct ImageInfo {
     uintptr_t base = 0, size = 0;
     int64_t slide = 0;
@@ -307,6 +359,20 @@ void prepare();                                   // register native classes + C
 void* resolve_symbol(const std::string& name);    // null if app mode does not provide it
 void boot(const ImageInfo& info);                 // after binds: register classes, attach categories, +load
 void swift_set_command_line(int argc, char** argv);   // what the guest's CommandLine.argc/unsafeArgv answer
+void low_arena_ranges(void (*fn)(uint64_t, uint64_t));   // replay the host's below-4GB blocks (app_runtime.cpp)
+uint32_t normalize_object_handle(uint32_t v);            // strip a stale low tag bit from a guest object handle
+// A host object above 4 GB cannot cross into 32-bit guest code as its own address: the low half of that pointer is not an
+// object at all. These box such a pointer into a low-arena proxy and resolve it back, so every reference the guest holds
+// names something real and every reference that comes back names the object the host knows.
+uint32_t host_object_handle(uintptr_t native);           // box a host pointer (identity below 4 GB / for 0)
+uintptr_t host_object_pointer(uint32_t handle);          // resolve a boxed pointer back to the host object
+bool host_object_is_proxy(uint32_t handle);              // true when the handle is a box, not a real guest pointer
+// Which 32-bit values guest code can name itself (its own images, heap, stack). Host code uses this to decide whether a
+// host object crosses the boundary as its own address or must be boxed, so `fits in 32 bits` is never taken as `the
+// guest can dereference it`.
+void set_guest_address_predicate(bool (*fn)(uint32_t));
+// Read-only window onto guest memory for diagnostics: the loader answers a 32-bit read at a guest address.
+void set_guest_u32_reader(bool (*fn)(uint32_t, uint32_t*));
 void* swift_runtime_symbol(const char* name);          // dlsym into the side-loaded Android Swift runtime
 [[noreturn]] void run_main(void* entry, int argc, char** argv);
 std::string bundle_executable(const std::string& bundle);   // CFBundleExecutable from Info.plist, "" if none

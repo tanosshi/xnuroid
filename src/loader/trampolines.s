@@ -10,9 +10,11 @@
 .globl callframe_trampoline
 .type callframe_trampoline, %function
 callframe_trampoline:
+    .cfi_startproc
     hint #34
 
     sub sp, sp, #192
+    .cfi_def_cfa_offset 192
 
     stp x0, x1, [sp, #0]
     stp x2, x3, [sp, #16]
@@ -26,6 +28,10 @@ callframe_trampoline:
 
     add x8, sp, #192
     stp x8, lr, [sp, #128]
+    // The return address the guest pushed with `bl` sits at CFA-56. Without this row the unwinder found no FDE for
+    // the trampoline, stopped before the guest frame that made the call and libc++abi called std::terminate on the
+    // first exception the game raised through any shim.
+    .cfi_offset 30, -56
 
     stp x0, x1, [sp, #144]
     str x8, [sp, #160]
@@ -41,7 +47,10 @@ callframe_trampoline:
     ldp x0, x1, [sp, #144]
     ldr lr, [sp, #136]
     add sp, sp, #192
+    .cfi_def_cfa_offset 0
+    .cfi_restore 30
     ret
+    .cfi_endproc
 
 .size callframe_trampoline, .-callframe_trampoline
 
@@ -345,3 +354,49 @@ objc_fallback_asm:
     ldp x29, x30, [sp], #128
     ret
 .size objc_fallback_asm, .-objc_fallback_asm
+
+// ---------------------------------------------------------------------------
+// Body-mesh division probe (LOADER_BODY_DIV_PROBE=1). The loader patches the single instruction at
+// image+0x13017b4 (`fmov w9, s9`, inside JellyBodyMeshUpdateSystem::OnUpdate) with a bl to a veneer page near the
+// image; the veneer jumps here. At that point both divisions (image+0x1301788 and +0x13017f0) have all four operands
+// live: s9 = camx - rect.x, s0 = rect.w, s8 = camy - rect.y, s11 = rect.h. The stub records them and then executes the
+// displaced instruction, so the guest sees no change.
+.globl body_div_probe_stub
+.type body_div_probe_stub, %function
+body_div_probe_stub:
+    adrp x16, g_body_div_vals
+    add  x16, x16, :lo12:g_body_div_vals
+    str  s9, [x16]
+    str  s0, [x16, #4]
+    str  s8, [x16, #8]
+    str  s11, [x16, #12]
+    adrp x16, g_body_div_hits
+    add  x16, x16, :lo12:g_body_div_hits
+    ldr  w17, [x16]
+    add  w17, w17, #1
+    str  w17, [x16]
+    fmov w9, s9
+    ret
+.size body_div_probe_stub, .-body_div_probe_stub
+
+// Body-mesh triangle-fan probe (LOADER_BODY_FAN_PROBE=1). The loader replaces the single instruction at
+// image+0x1302940 (`cmp w20, #1` in JellyBodyMeshUpdateSystem::_setupTriangleFan) with a bl to a veneer. At that point
+// x19 holds the point list the fan is built from and w20 its item count. The stub records both and re-executes the
+// displaced comparison; the flags survive the ret, so the guest's `b.lt` still sees the right condition codes.
+.globl body_fan_probe_stub
+.type body_fan_probe_stub, %function
+body_fan_probe_stub:
+    adrp x16, g_fan_probe
+    add  x16, x16, :lo12:g_fan_probe
+    str  x19, [x16]
+    str  x20, [x16, #8]
+    adrp x16, g_fan_hits
+    add  x16, x16, :lo12:g_fan_hits
+    ldr  w17, [x16]
+    add  w17, w17, #1
+    str  w17, [x16]
+    cmp  w20, #0x1
+    ret
+.size body_fan_probe_stub, .-body_fan_probe_stub
+
+
