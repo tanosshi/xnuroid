@@ -43,3 +43,16 @@ games/
 
 # Build-specific offset notes (kept locally, not published)
 docs/symbols_map.md
+# Local run captures and inspection output (not project source)
+/*.log
+/runs*.txt
+/sym_*.txt
+/dyld_info.txt
+/logcat*.txt
+/glv*.*
+/ui*.ppm
+/ui*.png
+/shot*.png
+/deepai*.png
+/shots/
+/calc324-bin
