@@ -277,9 +277,27 @@ bool is_number(id o) { return o && !is_class_object(o) && (o->isa == C_NSNumber 
 
 static id g_true, g_false;
 
+// The number record. ext_get answers null when the object has no loader header, or when its Ext slot already belongs to
+// another subsystem; the writers below then stored through that null, which is the fault that aborted a whole UIKit
+// layout pass (`num_make` inlined into +numberWithUnsignedLongLong:). Ask for a side record first and never hand a null
+// back to a writer: a number without a payload is recoverable, a store through address 8 is not.
+static NumExt* num_ext(id o) {
+    if (NumExt* e = ext_get<NumExt>(o)) return e;
+    if (NumExt* e = static_cast<NumExt*>(ext_side(o, &typeid(NumExt), [] { return static_cast<Ext*>(new NumExt()); })))
+        return e;
+    static std::atomic<int> shown{0};
+    if (shown.fetch_add(1) < 8)
+        std::printf("[num-diag] no payload for 0x%08x hdr=%d isa=0x%08x cls=%s (number keeps no value)\n",
+                    static_cast<uint32_t>(reinterpret_cast<uintptr_t>(o)), o && has_header(o) ? 1 : 0,
+                    o && has_header(o) ? static_cast<uint32_t>(reinterpret_cast<uintptr_t>(o->isa)) : 0u,
+                    o ? class_name(class_of(o)) : "(nil)");
+    return nullptr;
+}
+
 static id num_make(char t, int64_t i, double d) {
     id o = alloc(C_NSNumber);
-    auto* e = ext_get<NumExt>(o);
+    auto* e = num_ext(o);
+    if (!e) return autorelease(o);
     e->type = t;
     if (t == 'f' || t == 'd') { e->d = d; e->i = static_cast<int64_t>(d); }
     else { e->i = i; e->d = t == 'Q' ? static_cast<double>(static_cast<uint64_t>(i)) : static_cast<double>(i); }
@@ -537,6 +555,26 @@ size_t obj_hash(id a) {
 // ---------------------------------------------------------------------------------------------------------------
 // formatting
 // ---------------------------------------------------------------------------------------------------------------
+// The guest can only read bytes the loader mapped for it, so a C string that crosses the boundary is copied into the
+// guest arena and the *guest* address is returned. Returning cstr()'s host-heap pointer gave the guest an address like
+// 0x7f49abe0e071 that is in no guest mapping, so the copy produced no bytes and every bridged string was empty.
+static uint32_t (*g_guest_alloc)(uint32_t) = nullptr;
+static std::vector<char*>* g_guest_cstrs = nullptr;   // kept for the life of the process: the guest may hold them
+extern "C" void app_set_guest_alloc(uint32_t (*fn)(uint32_t)) { g_guest_alloc = fn; }
+
+const char* guest_cstr(id o) {
+    if (!is_string(o)) return nullptr;   // nil stays nil
+    const std::string s = utf8(o);
+    if (!g_guest_alloc) return cstr(o);
+    const uint32_t n = static_cast<uint32_t>(s.size()) + 1u;
+    const uint32_t base = g_guest_alloc(n);
+    if (!base) return cstr(o);
+    std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(base)), s.c_str(), n);
+    if (!g_guest_cstrs) g_guest_cstrs = new std::vector<char*>();
+    g_guest_cstrs->push_back(reinterpret_cast<char*>(static_cast<uintptr_t>(base)));
+    return reinterpret_cast<const char*>(static_cast<uintptr_t>(base));
+}
+
 std::string describe(id o) {
     if (!o) return "(null)";
     if (is_string(o)) return utf8(o);
@@ -1173,7 +1211,7 @@ static void init_strings() {
         std::memcpy(buf, s.data() + r.location, r.length * 2);
     });
     def(S, "getCharacters:", +[](id self, SEL, char16_t* buf) { const auto& s = u16(self); std::memcpy(buf, s.data(), s.size() * 2); });
-    def(S, "UTF8String", +[](id self, SEL) -> const char* { return cstr(self); });
+    def(S, "UTF8String", +[](id self, SEL) -> const char* { return guest_cstr(self); });
     def(S, "fileSystemRepresentation", +[](id self, SEL) -> const char* { return cstr(self); });
     def(S, "cString", +[](id self, SEL) -> const char* { return cstr(self); });
     def(S, "lossyCString", +[](id self, SEL) -> const char* { return cstr(self); });
@@ -1460,14 +1498,16 @@ static void init_numbers() {
     declare_protocol(C_NSNumber, "NSCopying");
     Class N = C_NSNumber, V = C_NSValue;
     {
-        id t = alloc(C_NSNumber); auto* e = ext_get<NumExt>(t); e->type = 'c'; e->i = 1; e->d = 1;
-        id f = alloc(C_NSNumber); auto* g = ext_get<NumExt>(f); g->type = 'c';
+        id t = alloc(C_NSNumber); auto* e = num_ext(t); e->type = 'c'; e->i = 1; e->d = 1;
+        id f = alloc(C_NSNumber); auto* g = num_ext(f); g->type = 'c';
         g_true = t; g_false = f;
     }
 #define NUM_CTOR(selname, T, code, isf)                                                                         \
     defc(N, "numberWith" selname ":", +[](id, SEL, T v) -> id { return isf ? num_make(code, 0, static_cast<double>(v)) : num_make(code, static_cast<int64_t>(v), 0); }); \
     def(N, "initWith" selname ":", +[](id self, SEL, T v) -> id {                                               \
-        auto* e = ext_get<NumExt>(self); e->type = code;                                                          \
+        auto* e = num_ext(self);                                                                                  \
+        if (!e) return self;                                                                                      \
+        e->type = code;                                                                                           \
         if (isf) { e->d = static_cast<double>(v); e->i = static_cast<int64_t>(v); } else { e->i = static_cast<int64_t>(v); e->d = static_cast<double>(v); } \
         return self; });
     NUM_CTOR("Char", signed char, 'c', false)

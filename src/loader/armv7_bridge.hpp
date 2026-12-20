@@ -51,6 +51,13 @@ inline const char* (*guest_super)(uint32_t guest_class) = nullptr;
 // CGAffineTransform are returned in the armv7 VFP registers; NSRange through the sret pointer; float in s0).
 // Answers a shape id: 0 unclassified, 1 rect, 2 point, 3 size, 4 transform, 5 range, 6 float.
 inline int (*value_shape)(const char* selector) = nullptr;
+
+// Delivers the TextKit notifications the host deferred while a guest construction path was on the stack.
+inline void (*flush_text_notifications)() = nullptr;
+
+// Answers an integer-valued selector straight from the host model, before the generic host dispatch: a bitmask/count/
+// delta must never come back as a boxed host object (that made `-editedMask` answer an _XNHostObjectProxy).
+inline int (*scalar_reply)(uint64_t receiver, const char* selector, uint64_t* out) = nullptr;
 // Answers one classified selector: writes the words the guest register file needs into `out`, returns their count.
 // `args` always carries six guest words in this fixed order: s0, s1, s2, s3 (the VFP argument registers, which is
 // where armv7 passes CGRect/CGPoint/CGSize), then r2, r3 (the first two integer argument registers).

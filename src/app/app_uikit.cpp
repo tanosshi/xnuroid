@@ -139,6 +139,9 @@ struct LayerExt : Ext {
     }
 };
 
+struct ViewExt;                                       // defined below
+static ViewExt* vx_find(id v);                        // lookup only, over both the Ext slot and the side map
+
 struct ViewExt : Ext {
     CGRect bounds{{0, 0}, {0, 0}};
     CGPoint center{0, 0};
@@ -159,7 +162,7 @@ struct ViewExt : Ext {
     uint64_t drawn_hash = 0;
     ~ViewExt() override {
         release(drawn_ctx);
-        for (id v : subviews) { if (ViewExt* e = ext_as<ViewExt>(v)) e->superview = nullptr; release(v); }
+        for (id v : subviews) { if (ViewExt* e = vx_find(v)) e->superview = nullptr; release(v); }
         for (id g : recognizers) release(g);
         release(layer);
         release(background);
@@ -175,31 +178,115 @@ struct VCExt : Ext {
     bool loading = false, did_load = false;
     NSUInteger selected = 0;   // UITabBarController: index of the child on screen
     ~VCExt() override {
-        if (view) if (ViewExt* e = ext_as<ViewExt>(view)) e->controller = nullptr;
+        if (view) if (ViewExt* e = vx_find(view)) e->controller = nullptr;
         release(view); release(presented); release(title); release(nib_name); release(storyboard);
         for (id c : children) release(c);
         for (auto& kv : props) release(kv.second);
     }
 };
 
+static VCExt* cx(id vc);   // defined below; a controller's state lives here, never in a view ext
+
+static Ext* make_plain_view_ext() { return new ViewExt(); }
+static Ext* make_window_ext() { return new WindowExt(); }
+
+// Lookup only: the view record for v, including one minted beside a foreign Ext. Never creates, so readers (layout,
+// destructors, hit-testing) cannot invent state for an object they were merely asked about.
+static ViewExt* vx_find(id v) {
+    if (!v || !has_header(v)) return nullptr;
+    if (ViewExt* x = dynamic_cast<ViewExt*>(ext_checked(v))) return x;
+    if (Ext* w = ext_side_find(v, &typeid(WindowExt))) return static_cast<ViewExt*>(w);
+    return static_cast<ViewExt*>(ext_side_find(v, &typeid(ViewExt)));
+}
+
 static ViewExt* vx(id v) {
     if (!v || !has_header(v)) return nullptr;
+    // A view controller is not a view: its state lives in VCExt. Attaching a plain ViewExt to one (which happens when it
+    // is messaged with a UIView selector) made `cx` answer null afterwards, and the controller bookkeeping then called
+    // `std::vector<AppObj*>::push_back` through that null - the fault at loader +0x2c5e9c. Route the view selectors to
+    // the controller's own view instead, which is what UIKit does.
+    if (is_kind(v, C_UIViewController)) {
+        VCExt* c = cx(v);
+        return c && c->view ? vx(c->view) : nullptr;
+    }
     Ext*& e = ext_slot(v);
-    if (ViewExt* x = dynamic_cast<ViewExt*>(e)) return x;
-    if (e) return nullptr;
-    ViewExt* x = is_kind(v, C_UIWindow) ? new WindowExt() : new ViewExt();
-    e = x;
-    return x;
+    if (ViewExt* x = dynamic_cast<ViewExt*>(ext_checked(v))) return x;
+    if (!e) {
+        ViewExt* x = is_kind(v, C_UIWindow) ? static_cast<ViewExt*>(new WindowExt()) : new ViewExt();
+        e = x;
+        return x;
+    }
+    // The slot already belongs to another subsystem. Keep that record and mint the view record beside it, exactly as
+    // `cx` does for controllers: answering null here is the fault inside `view_set_frame` (ViewExt::bounds, +0x28) for
+    // the UIView the app allocates in -init immediately after setRootViewController: (frame-diag: hdr=1 ext=other
+    // isa=<UIView> cls=UIView kindView=1).
+    return static_cast<ViewExt*>(is_kind(v, C_UIWindow) ? ext_side(v, &typeid(WindowExt), &make_window_ext)
+                                                       : ext_side(v, &typeid(ViewExt), &make_plain_view_ext));
 }
 static WindowExt* wx(id v) { return dynamic_cast<WindowExt*>(vx(v)); }
-static VCExt* cx(id vc) { return ext_get<VCExt>(vc); }
+static VCExt* cx(id vc) {
+    if (!vc) return nullptr;
+    if (VCExt* c = ext_as<VCExt>(vc)) return c;
+    // The object's Ext slot can already belong to another subsystem (the run showed a controller whose slot held a
+    // foreign ext, so `ext_get<VCExt>` answered null and the child was pushed through a null vector). Keep that ext and
+    // give the controller its own bookkeeping alongside it, rather than dropping the controller or the child.
+    static std::unordered_map<id, VCExt*> side;
+    auto it = side.find(vc);
+    if (it != side.end()) return it->second;
+    VCExt* c = new VCExt();
+    // A controller always has a view: give it the default one here so `vx(controller)` (which answers the controller's
+    // own view) can never hand a null view to the frame setter - the fault at fault=0x18 in the frame hook.
+    const Screen& s0 = screen();
+    c->view = send(send_cls(C_UIView, "alloc"), "initWithFrame:", CGRect{{0, 0}, {s0.w_pt, s0.h_pt}});
+    side[vc] = c;
+    return c;
+}
 static LayerExt* lx(id l) { return ext_get<LayerExt>(l); }
+
+// Names the object that arrives at a parent/child or recognizer call without the Ext the code needs: pointer, isa,
+// resolved class, whether our header is present and what the Ext slot actually holds. Lookup only, no creation.
+static const char* ext_kind_name(Ext* e) {
+    if (!e) return "none";
+    if (dynamic_cast<WindowExt*>(e)) return "WindowExt";
+    if (dynamic_cast<VCExt*>(e)) return "VCExt";
+    if (dynamic_cast<ViewExt*>(e)) return "ViewExt";
+    if (dynamic_cast<LayerExt*>(e)) return "LayerExt";
+    return "other";
+}
+static void ext_diag(const char* site, id owner, id child, const char* need) {
+    static std::atomic<int> shown{0};
+    if (shown.fetch_add(1) > 60) return;
+    const uintptr_t o = reinterpret_cast<uintptr_t>(owner);
+    const uintptr_t c = reinterpret_cast<uintptr_t>(child);
+    Ext* oe = nullptr;
+    if (owner && has_header(owner)) oe = ext_slot(owner);
+    Ext* ce = nullptr;
+    if (child && has_header(child)) ce = ext_slot(child);
+    std::printf("[ext-diag] %s need=%s owner=0x%08x isa=0x%08x hdr=%d ext=%s | child=0x%08x hdr=%d ext=%s\n", site,
+                need, static_cast<uint32_t>(o), owner && has_header(owner) ? owner->isa : 0u,
+                owner && has_header(owner) ? 1 : 0, ext_kind_name(oe), static_cast<uint32_t>(c),
+                child && has_header(child) ? 1 : 0, ext_kind_name(ce));
+}
 
 static CGRect view_frame(ViewExt* e) {
     return {{e->center.x - e->bounds.size.width / 2, e->center.y - e->bounds.size.height / 2}, e->bounds.size};
 }
 static void view_set_frame(id v, CGRect r) {
     ViewExt* e = vx(v);
+    // A null here is the fault at 0x18 (ViewExt::bounds), so state which of the three reasons produced it instead of
+    // letting the fault address stand in for the cause: no header, a slot owned by another subsystem, or a controller
+    // whose own view is still null.
+    if (!e) {
+        static std::atomic<int> shown{0};
+        if (shown.fetch_add(1) < 8) {
+            Ext* own = (v && has_header(v)) ? ext_slot(v) : nullptr;
+            std::printf("[frame-diag] v=0x%08x hdr=%d ext=%s isa=0x%08x cls=%s kindVC=%d kindView=%d\n",
+                        static_cast<uint32_t>(reinterpret_cast<uintptr_t>(v)), v && has_header(v) ? 1 : 0,
+                        ext_kind_name(own), v && has_header(v) ? v->isa : 0u,
+                        v ? class_name(class_of(v)) : "(nil)", v ? is_kind(v, C_UIViewController) : 0,
+                        v ? is_kind(v, C_UIView) : 0);
+        }
+    }
     e->bounds.size = r.size;
     e->center = {r.origin.x + r.size.width / 2, r.origin.y + r.size.height / 2};
     if (e->layer) { LayerExt* l = lx(e->layer); l->bounds = e->bounds; l->position = e->center; }
@@ -503,9 +590,25 @@ static id view_layer(id v) {
 // UIColor / UIFont
 // ---------------------------------------------------------------------------------------------------------------
 struct ColorExt : Ext { double r = 0, g = 0, b = 0, a = 1; id pattern = nullptr; ~ColorExt() override { release(pattern); } };
+
+    // A color can reach these selectors without our initialiser (class-cluster member, copy, guest-built constant), so a
+    // plain lookup answered null and the component store faulted at offset 0x8 - the frame-hook fault at
+    // module+0x2cd0f0. Mint the record on first use, in the Ext slot or beside a foreign ext.
+    static auto clx = [](id col) -> ColorExt* {
+        if (!col || !has_header(col)) return nullptr;
+        if (ColorExt* e = ext_as<ColorExt>(col)) return e;
+        Ext*& slot = ext_slot(col);
+        if (!slot) { ColorExt* e = new ColorExt(); slot = e; return e; }
+        static std::unordered_map<id, ColorExt*> side;
+        auto it = side.find(col);
+        if (it != side.end()) return it->second;
+        ColorExt* e = new ColorExt();
+        side[col] = e;
+        return e;
+    };
 static id color(double r, double g, double b, double a) {
     id c = alloc(C_UIColor);
-    auto* e = ext_get<ColorExt>(c);
+    auto* e = clx(c);
     e->r = r; e->g = g; e->b = b; e->a = a;
     return autorelease(c);
 }
@@ -1012,7 +1115,7 @@ id ui_view_draw(id v, ViewExt* e, int pw, int ph, double scale) {
 }
 
 void ui_paint(id v, std::vector<uint8_t>& px, int w, int h, double ox, double oy, double scale, int depth) {
-    ViewExt* e = ext_as<ViewExt>(v);
+    ViewExt* e = vx_find(v);
     if (!e || e->hidden || e->alpha <= 0.004 || depth > 32) return;
     static const bool trace_paint = getenv("LOADER_UI_TRACE") != nullptr;
     CGRect f = view_frame(e);
@@ -1061,7 +1164,7 @@ void ui_paint(id v, std::vector<uint8_t>& px, int w, int h, double ox, double oy
 // Everything the compositor reads, folded into one value: the cache below then repaints exactly when the tree or a
 // property the painter uses has changed (a new `text` object is a new pointer), so live values update frame to frame.
 uint64_t ui_hash(id v, uint64_t seed) {
-    ViewExt* e = ext_as<ViewExt>(v);
+    ViewExt* e = vx_find(v);
     if (!e) return seed;
     auto mix = [&seed](uint64_t x) { seed = (seed ^ x) * 1099511628211ull; };
     mix(reinterpret_cast<uint64_t>(class_of(v)));
@@ -1101,7 +1204,7 @@ uint64_t ui_hash(id v, uint64_t seed) {
 }
 
 void ui_log_tree(id v, int depth) {
-    ViewExt* e = ext_as<ViewExt>(v);
+    ViewExt* e = vx_find(v);
     if (!e || depth > 24) return;
     CGRect f = view_frame(e);
     std::string pad(static_cast<size_t>(depth) * 2, ' ');
@@ -1145,7 +1248,7 @@ void ui_draw_label(std::vector<uint8_t>& px, int w, int h, id v, const ViewExt* 
 // LOADER_UI_OVERLAY: draw each visible view's frame as a one-pixel outline and its class name in the corner. A composed
 // frame then shows the whole tree, which is how a layout problem is spotted without a debugger.
 void ui_overlay(id v, std::vector<uint8_t>& px, int w, int h, double ox, double oy, double scale, int depth) {
-    ViewExt* e = ext_as<ViewExt>(v);
+    ViewExt* e = vx_find(v);
     if (!e || e->hidden || depth > 32) return;
     CGRect f = view_frame(e);
     const double x = ox + f.origin.x * scale, y = oy + f.origin.y * scale;
@@ -1177,7 +1280,7 @@ void ui_overlay(id v, std::vector<uint8_t>& px, int w, int h, double ox, double 
 static static void al_solve(id v, const CGRect& sb, int depth);   // Auto Layout solver, defined with the constraint classes
 
 void ui_layout(id v, int depth) {
-    ViewExt* e = ext_as<ViewExt>(v);
+    ViewExt* e = vx_find(v);
     if (!e || depth > 32) return;
     send<void>(v, "layoutSubviews");
     for (id s : e->subviews) ui_layout(s, depth + 1);
@@ -1234,8 +1337,13 @@ void ui_present() {
             any = true;
             for_each_controller(we->root, [](id vc) {
                 if (getenv("LOADER_UI_LIFECYCLE")) log("lifecycle: viewWillAppear %s", class_name(class_of(vc)));
-                send<void>(vc, "viewWillAppear:", false);
-                send<void>(vc, "viewWillLayoutSubviews");
+                // Each callback gets its own recovery point: one fault in a controller's appearance code used to longjmp
+                // out of the frame hook and discard the whole pass, which left the keypad half-built for the rest of the
+                // session. Now the faulting controller is named and the remaining ones still receive their callbacks.
+                if (!guarded_call("viewWillAppear", [&] { send<void>(vc, "viewWillAppear:", false); }))
+                    log("lifecycle: viewWillAppear faulted on %s; continuing with the rest", class_name(class_of(vc)));
+                if (!guarded_call("viewWillLayoutSubviews", [&] { send<void>(vc, "viewWillLayoutSubviews"); }))
+                    log("lifecycle: viewWillLayoutSubviews faulted on %s; continuing with the rest", class_name(class_of(vc)));
             });
         }
         appeared = any;
@@ -1245,9 +1353,10 @@ void ui_present() {
     // appearance callbacks above stay skipped - those are what never returned.
     (void)compose_only;
     for (id w : g_windows) {   // constraints place the views, then each view lays out its own subviews
-        ViewExt* we = ext_as<ViewExt>(w);
+        ViewExt* we = vx_find(w);
         if (we) al_solve(w, view_frame(we), 0);
-        ui_layout(w, 0);
+        if (!guarded_call("ui layout", [&] { ui_layout(w, 0); }))
+            log("present: -layoutSubviews faulted; this pass keeps the tree it already has");
     }
     static bool did_layout = false;
     if (!did_layout && !compose_only) {
@@ -1258,8 +1367,10 @@ void ui_present() {
             any = true;
             for_each_controller(we->root, [](id vc) {
                 if (getenv("LOADER_UI_LIFECYCLE")) log("lifecycle: viewDidLayoutSubviews/viewDidAppear %s", class_name(class_of(vc)));
-                send<void>(vc, "viewDidLayoutSubviews");
-                send<void>(vc, "viewDidAppear:", false);
+                if (!guarded_call("viewDidLayoutSubviews", [&] { send<void>(vc, "viewDidLayoutSubviews"); }))
+                    log("lifecycle: viewDidLayoutSubviews faulted on %s; continuing with the rest", class_name(class_of(vc)));
+                if (!guarded_call("viewDidAppear", [&] { send<void>(vc, "viewDidAppear:", false); }))
+                    log("lifecycle: viewDidAppear faulted on %s; continuing with the rest", class_name(class_of(vc)));
                 if (getenv("LOADER_UI_TREE")) {
                     id v = send(vc, "view");
                     log("lifecycle: %s.view=%p subviews in window tree=%d", class_name(class_of(vc)),
@@ -1268,7 +1379,8 @@ void ui_present() {
                 }
             });
             if (we) al_solve(w, view_frame(we), 0);
-            ui_layout(w, 0);
+            if (!guarded_call("ui layout (after did-appear)", [&] { ui_layout(w, 0); }))
+                log("present: second -layoutSubviews pass faulted; keeping the tree as it stands");
         }
         did_layout = any;
     }
@@ -1307,8 +1419,11 @@ void ui_present() {
         }
         if (getenv("LOADER_UI_OVERLAY"))
             for (id w : wins) ui_overlay(w, px, tw, th, s.content_x, s.content_y, s.content_w / s.w_pt, 0);
+        // A pixel counts as painted when the compositor gave it coverage, which includes an opaque black fill (a
+        // window's or a black view's background). Counting only non-black channels reported a correctly filled black
+        // screen as "painted 0 px".
         size_t lit = 0;
-        for (size_t i = 0; i < px.size(); i += 4) if (px[i] || px[i + 1] || px[i + 2]) ++lit;
+        for (size_t i = 0; i < px.size(); i += 4) if (px[i] || px[i + 1] || px[i + 2] || px[i + 3]) ++lit;
         log("ui compositor: painted %zu px of %d x %d over %zu windows, content %.0fx%.0f at %.0f,%.0f", lit, tw, th,
             wins.size(), s.content_w, s.content_h, s.content_x, s.content_y);
         WindowExt* top = wx(wins.back());
@@ -1337,16 +1452,26 @@ void ui_present() {
         // first few distinct frames of a run and then left alone, which is enough to see the first screen.
         static int written = 0;
         const int want = getenv("LOADER_UI_DUMP_FRAMES") ? std::atoi(getenv("LOADER_UI_DUMP_FRAMES")) : 1;
+        // LOADER_UI_DUMP_FRAMES=0 keeps the file at the newest lit frame instead of stopping after the first one, which
+        // is what a run that has to be inspected after a tap needs.
+        const bool newest = want <= 0;
         // Frames compose before the app has laid anything out, so the first ones are all black. Only a frame with pixels
         // counts: otherwise the budget is spent on the pre-content frames and the dump is useless.
         size_t dump_lit = 0;
         for (size_t i = 0; i < px.size(); i += 4) if (px[i] || px[i + 1] || px[i + 2]) ++dump_lit;
-        if (dump_lit > 0 && written < std::max(1, want)) {
-            if (FILE* f = fopen(dump, "wb")) {
+        if (dump_lit > 0 && (newest || written < std::max(1, want))) {
+            // Rewriting the newest frame is a write the run's own timeout can interrupt halfway, which leaves a
+            // truncated PPM; write beside it and rename, so the file on disk is always a whole frame.
+            std::string dump_path(dump);
+            if (newest) dump_path += ".tmp";
+            if (FILE* f = fopen(dump_path.c_str(), "wb")) {
                 fprintf(f, "P6\n%d %d\n255\n", tw, th);
                 for (int i = 0; i < tw * th; ++i) fwrite(px.data() + static_cast<size_t>(i) * 4, 1, 3, f);
                 fclose(f);
-                log("ui dump: wrote %s (%dx%d, frame %d)", dump, tw, th, written + 1);
+                if (newest) rename(dump_path.c_str(), dump);
+                if (!newest || written == 0 || written % 30 == 0)
+                    log("ui dump: wrote %s (%dx%d, frame %d)", dump, tw, th, written + 1);
+                ++written;
                 if (compose_only) {
                     // The selftest exists to produce this frame; once it is on disk the run is done, so it must not sit
                     // in the guest's run loop until the external timeout kills it.
@@ -1356,8 +1481,8 @@ void ui_present() {
                 }
             } else {
                 log("ui dump: cannot open %s", dump);
+                ++written;
             }
-            ++written;
         }
     }
     if (!win) return;
@@ -1434,7 +1559,7 @@ static void link_unschedule(id link) {
 struct AlertExt : ViewExt { id title = nullptr, message = nullptr, delegate = nullptr; std::vector<id> buttons; long cancel = -1; ~AlertExt() override { release(title); release(message); for (id b : buttons) release(b); } };
 static AlertExt* ax(id a) {
     Ext*& e = ext_slot(a);
-    if (auto* x = dynamic_cast<AlertExt*>(e)) return x;
+    if (auto* x = dynamic_cast<AlertExt*>(ext_checked(a))) return x;
     delete e;
     auto* x = new AlertExt();
     e = x;
@@ -1774,8 +1899,12 @@ extern "C" id app_nsstring_from_swift_string(uint64_t w0, uint64_t w1) {
         }
     } else {
         // Native large string: 48-bit count in the first word, storage pointer tagged in the second, bytes at +0x20.
+        // The pointer word carries tag bits: a compiler-emitted immortal literal ORs 0x8000000000000000 into it (this
+        // was the fault on the "calculator-appstate" key, a 19-byte immortal literal whose data pointer we kept at
+        // 0x8000_0001_00.. and then read). Android user addresses fit in 48 bits, so mask to that before adding the
+        // +0x20 object offset.
         const uint64_t count = w0 & 0xFFFFFFFFFFFFull;
-        const uintptr_t p = static_cast<uintptr_t>(w1 & 0xFF0FFFFFFFFFFFFFull) + 0x20;
+        const uintptr_t p = static_cast<uintptr_t>(w1 & 0x0000FFFFFFFFFFFFull) + 0x20;
         if (count > 0 && count < (1 << 22)) out.assign(reinterpret_cast<const char*>(p), static_cast<size_t>(count));
     }
     if (getenv("LOADER_TRACE_SWIFT_STR")) log("swift String -> NSString: '%s'", out.c_str());
@@ -1829,6 +1958,10 @@ struct PendingGuestClass {
     std::vector<std::pair<std::string, uint64_t>> meta_methods;
 };
 std::vector<PendingGuestClass> g_pending_classes;
+// Set once the queued classes have been defined at UIApplicationMain. From then on a class announced by the loader - a
+// Swift class whose metadata libswiftCore instantiated into the guest heap at run time - has to be defined immediately:
+// nothing flushes the queue again, so leaving it pending would keep its instances an unknown class ("bad isa").
+bool g_guest_classes_live = false;
 
 struct PendingForeignMethod {
     std::string cls, sel;
@@ -1887,8 +2020,15 @@ void flush_guest_classes() {
         }
         pending = std::move(deferred);
     }
-    for (const PendingGuestClass& pc : pending)
-        log("armv7: class %s dropped: superclass %s never registered", pc.name.c_str(), pc.super.c_str());
+    if (g_guest_classes_live) {
+        // A class announced after startup may name a superclass that is still being registered; keep it queued for the
+        // next announcement instead of dropping it (dropping is what made a dynamic Swift class permanently unknown).
+        for (PendingGuestClass& pc : pending) g_pending_classes.push_back(std::move(pc));
+    } else {
+        for (const PendingGuestClass& pc : pending)
+            log("armv7: class %s dropped: superclass %s never registered", pc.name.c_str(), pc.super.c_str());
+    }
+    g_guest_classes_live = true;
     // Categories on host classes (UIColor/UIFont/UIView/...) were queued while only guest classes could be defined;
     // the host classes exist now, so their methods can land on the real classes and metaclasses.
     for (const auto& m : g_pending_foreign_methods) {
@@ -1916,6 +2056,7 @@ extern "C" void app_armv7_register_class(const char* name, const char* super_nam
     pc.size = instance_size;
     pc.guest = guest_class;
     for (int i = 0; i < count; ++i) pc.methods.emplace_back(sels[i], imps[i]);
+    if (g_guest_classes_live) flush_guest_classes();
     if (std::getenv("LOADER_TRACE_CLASS")) {
         std::string list;
         for (int i = 0; i < count; ++i) {
@@ -1972,8 +2113,11 @@ extern "C" void app_armv7_host_send_stret(uint64_t receiver, uint64_t selector, 
         return;
     }
     const std::string sel(name);
-    if (sel == "frame" || sel == "bounds") {
-        const CGRect r = send<CGRect>(obj, name);
+    if (sel == "frame" || sel == "bounds" || sel == "_referenceBounds") {
+        // `_referenceBounds` is UIScreen's reference-coordinate bounds, the rectangle UIKit builds its layout against.
+        // The host model has no implementation of that private selector, so answer it from the same screen's `bounds`:
+        // one rectangle, the one this loader models, instead of a zero rect the guest then divides into.
+        const CGRect r = send<CGRect>(obj, sel == "_referenceBounds" ? "bounds" : name);
         log("armv7 stret %s on %s -> %g,%g %gx%g", name, class_name(class_of(obj)), r.origin.x, r.origin.y, r.size.width,
             r.size.height);
         const float f[4] = {static_cast<float>(r.origin.x), static_cast<float>(r.origin.y),
@@ -1993,7 +2137,15 @@ extern "C" void app_armv7_host_send_stret(uint64_t receiver, uint64_t selector, 
                             static_cast<float>(t.d),  static_cast<float>(t.tx), static_cast<float>(t.ty)};
         std::memcpy(out, f, sizeof f);
     } else {
-        std::memset(out, 0, 32);
+        // An unknown struct selector has no known guest size. Writing a host `sizeof(CGRect)` here is 32 bytes, and a
+        // 16-byte guest aggregate followed by a live frame then loses its saved registers: this zero-filled the words at
+        // 0x703fffb0.. while the swift_once initializer of __TMaC10Calculator15CalculationView held {r4,r5,r7,lr} there,
+        // its `pop {r4,r5,r7,pc}` loaded the zeroed return address 0 and branched to pc = 0 (run_emu_04.log:3060-3120).
+        // A wrong size is corruption, not a zero answer, so leave the guest's buffer alone and name the selector.
+        static std::atomic<int> said{0};
+        if (said.fetch_add(1) < 16)
+            log("armv7 stret %s on %s: unknown struct shape, guest buffer 0x%08x left untouched", name,
+                class_name(class_of(obj)), static_cast<uint32_t>(buffer));
     }
 }
 
@@ -2010,6 +2162,20 @@ extern "C" uint64_t app_armv7_host_send(uint64_t receiver, uint64_t selector, co
     auto a0 = reinterpret_cast<void*>(static_cast<uintptr_t>(host_argument(args ? args[0] : 0)));
     auto a1 = reinterpret_cast<void*>(static_cast<uintptr_t>(host_argument(args ? args[1] : 0)));
     id r = nargs >= 2 ? send<id>(obj, name, a0, a1) : (nargs == 1 ? send<id>(obj, name, a0) : send<id>(obj, name));
+    // LOADER_STR_TRACE: the string accessors a guest bridge asks for, with the receiver's class and the raw answer. The
+    // Swift 2 String(cocoaString:) path builds its core out of these calls, so a missing or zero-answering accessor is
+    // visible here instead of only as an empty String several frames later.
+    if (std::getenv("LOADER_STR_TRACE") &&
+        (!std::strcmp(name, "length") || !std::strcmp(name, "getCharacters:range:") ||
+         !std::strcmp(name, "characterAtIndex:") || !std::strcmp(name, "UTF8String") ||
+         !std::strcmp(name, "isEqualToString:") || !std::strcmp(name, "hash") ||
+         !std::strcmp(name, "copy") || !std::strcmp(name, "description"))) {
+        static std::atomic<int> shown{0};
+        if (shown.fetch_add(1) < 150)
+            log("str-trace %s on %s(0x%08x) -> 0x%llx", name, class_name(obj ? obj->isa : 0),
+                static_cast<uint32_t>(reinterpret_cast<uintptr_t>(obj)),
+                static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(r)));
+    }
     return host_answer(r);
 }
 
@@ -2420,13 +2586,13 @@ static double al_value(int attr, const CGRect& r) {
 static void al_solve(id v, const CGRect& sb, int depth);
 
 static void al_solve_children(id v, const CGRect& bounds, int depth) {
-    ViewExt* e = ext_as<ViewExt>(v);
+    ViewExt* e = vx_find(v);
     if (!e) return;
     for (id s : e->subviews) al_solve(s, bounds, depth + 1);
 }
 
 static void al_solve(id v, const CGRect& sb, int depth) {
-    ViewExt* e = ext_as<ViewExt>(v);
+    ViewExt* e = vx_find(v);
     if (!e || depth > 32) return;
     CGRect f = view_frame(e);
     double lead = kUnset, trail = kUnset, cx = kUnset, w = kUnset;
@@ -2446,7 +2612,7 @@ static void al_solve(id v, const CGRect& sb, int depth) {
             CGRect basis;
             if (!o || o == e->superview) {
                 basis = sb;                                         // the superview, or a layout guide on it
-            } else if (ViewExt* oe = ext_as<ViewExt>(o)) {
+            } else if (ViewExt* oe = vx_find(o)) {
                 basis = view_frame(oe);                             // a sibling frame is already in superview space
             } else {
                 basis = sb;
@@ -2678,7 +2844,7 @@ static void define_view_class() {
     def(V, "sizeThatFits:", +[](id self, SEL, CGSize) -> CGSize { return vx(self)->bounds.size; });
     def(V, "intrinsicContentSize", +[](id, SEL) -> CGSize { return {-1, -1}; });
     def(V, "endEditing:", +[](id, SEL, bool) -> bool { return true; });
-    def(V, "addGestureRecognizer:", +[](id self, SEL, id g) { vx(self)->recognizers.push_back(retain(g)); ext_get<GRExt>(g)->view = self; });
+    def(V, "addGestureRecognizer:", +[](id self, SEL, id g) { ext_diag("addGesture", self, g, "ViewExt"); vx(self)->recognizers.push_back(retain(g)); ext_get<GRExt>(g)->view = self; });
     def(V, "removeGestureRecognizer:", +[](id self, SEL, id g) {
         auto& r = vx(self)->recognizers; auto it = std::find(r.begin(), r.end(), g);
         if (it != r.end()) { r.erase(it); release(g); }
@@ -3249,30 +3415,46 @@ static void define_controls() {
     def_class("NSMutableAttributedString", "NSAttributedString");
     // one run: the string and a single attribute dictionary covering all of it
     struct AttrExt : Ext { id s = nullptr, attrs = nullptr; ~AttrExt() override { release(s); release(attrs); } };
-    def(AT, "initWithString:", +[](id self, SEL, id s) -> id { ext_get<AttrExt>(self)->s = send(s, "copy"); return self; });
+    // An attributed string can reach these selectors without having gone through one of our initialisers (a class
+    // cluster member, `mutableCopy`, an object built by the guest's own Swift code), so a plain lookup answered null and
+    // the field write faulted at offset 0x8 - the frame-hook fault at module+0x2c41e0. Mint the record on first use.
+    // Attributed strings are plain objects: the record goes into their Ext slot, or beside a foreign ext.
+    static auto atx = [](id str) -> AttrExt* {
+        if (!str || !has_header(str)) return nullptr;
+        if (AttrExt* e = ext_as<AttrExt>(str)) return e;
+        Ext*& slot = ext_slot(str);
+        if (!slot) { AttrExt* e = new AttrExt(); slot = e; return e; }
+        static std::unordered_map<id, AttrExt*> side;
+        auto it = side.find(str);
+        if (it != side.end()) return it->second;
+        AttrExt* e = new AttrExt();
+        side[str] = e;
+        return e;
+    };
+    def(AT, "initWithString:", +[](id self, SEL, id s) -> id { atx(self)->s = send(s, "copy"); return self; });
     def(AT, "initWithString:attributes:", +[](id self, SEL, id s, id a) -> id {
-        auto* e = ext_get<AttrExt>(self);
+        auto* e = atx(self);
         e->s = send(s, "copy");
         e->attrs = send(a, "copy");
         return self;
     });
     def(AT, "attributesAtIndex:effectiveRange:", +[](id self, SEL, NSUInteger, NSRange* r) -> id {
-        auto* e = ext_get<AttrExt>(self);
+        auto* e = atx(self);
         if (r) *r = {0, u16(e->s).size()};
         return e->attrs;
     });
     def(AT, "attribute:atIndex:effectiveRange:", +[](id self, SEL, id name, NSUInteger, NSRange* r) -> id {
-        auto* e = ext_get<AttrExt>(self);
+        auto* e = atx(self);
         if (r) *r = {0, u16(e->s).size()};
         return e->attrs ? dict_get(e->attrs, name) : nullptr;
     });
-    def(AT, "string", +[](id self, SEL) -> id { return ext_get<AttrExt>(self)->s; });
-    def(AT, "length", +[](id self, SEL) -> NSUInteger { return u16(ext_get<AttrExt>(self)->s).size(); });
+    def(AT, "string", +[](id self, SEL) -> id { return atx(self)->s; });
+    def(AT, "length", +[](id self, SEL) -> NSUInteger { return u16(atx(self)->s).size(); });
     def(AT, "addAttribute:value:range:", +[](id, SEL, id, id, NSRange) {});
     def(AT, "addAttributes:range:", +[](id, SEL, id, NSRange) {});
     def(AT, "setAttributes:range:", +[](id, SEL, id, NSRange) {});
-    def(AT, "boundingRectWithSize:options:context:", +[](id self, SEL, CGSize max, NSUInteger, id) -> CGRect { return {{0, 0}, text_size(ext_get<AttrExt>(self)->s, nullptr, max.width)}; });
-    def(AT, "size", +[](id self, SEL) -> CGSize { return text_size(ext_get<AttrExt>(self)->s, nullptr, 0); });
+    def(AT, "boundingRectWithSize:options:context:", +[](id self, SEL, CGSize max, NSUInteger, id) -> CGRect { return {{0, 0}, text_size(atx(self)->s, nullptr, max.width)}; });
+    def(AT, "size", +[](id self, SEL) -> CGSize { return text_size(atx(self)->s, nullptr, 0); });
 }
 
 // UIDocumentPickerViewController: presenting it opens the system picker; the delegate gets file URLs for what was
@@ -3375,7 +3557,12 @@ static void define_window_vc_app() {
     Class VC = C_UIViewController;
     def(VC, "init", +[](id self, SEL) -> id { return send(self, "initWithNibName:bundle:", static_cast<id>(nullptr), static_cast<id>(nullptr)); });
     def(VC, "initWithNibName:bundle:", +[](id self, SEL, id nib, id) -> id {
-        cx(self)->nib_name = retain(nib);
+        // A guest-minted controller instance has no ControllerExt of ours yet (its Ext slot may hold another type), and
+        // dereferencing the null that `cx` then returns faulted inside this initialiser. An initialiser must hand the
+        // same instance back regardless; only the bookkeeping is skipped when there is no ext to record it in.
+        VCExt* ce = cx(self);
+        if (!ce) return self;
+        ce->nib_name = retain(nib);
         // A controller initialiser hands its own instance back. Print the class and both handles so a caller that stores a
         // different object can be traced to the initialiser that answered it.
         static std::atomic<int> shown{0};
@@ -3395,7 +3582,21 @@ static void define_window_vc_app() {
     });
     def(VC, "view", +[](id self, SEL) -> id {
         auto* e = cx(self);
-        if (!e->view && !e->loading) {
+        // The view must exist before `loadView` runs: the guest's loadView asks for `self.view` (and sets its frame)
+        // while it is still inside this getter, and the re-entrant call used to answer nil - which is the null `x0`
+        // of `app::view_set_frame` at app_uikit.cpp:250. Create it first, then let loadView replace it if it wants to.
+        if (!e->view) {
+            const Screen& s = screen();
+            e->view = send(send_cls(C_UIView, "alloc"), "initWithFrame:", CGRect{{0, 0}, {s.w_pt, s.h_pt}});
+        }
+        // The load decision is `did_load`, not `view == nil`. Creating the placeholder above is what makes a reentrant
+        // `self.view` inside `loadView` safe, but using it as the gate made the whole block unreachable: every controller
+        // got the placeholder and neither its own `-loadView` nor `-viewDidLoad` ever ran. With that, Calculator's
+        // DisplayViewController never built its view tree (so no token update ever reached the text storage) and
+        // KeypadViewController never built its keypads, and their later layout callbacks force-unwrapped stored
+        // properties those builders assign - the udf traps at guest 0x100bf2a0 (initialLayout/basicKeypad nil) and
+        // 0x100db2a4 (ExpressionTextStorage.editedString nil, set only by updateWithTokens:precomputedDisplayString:).
+        if (!e->did_load && !e->loading) {
             e->loading = true;
             if (getenv("LOADER_TRACE_VC"))
                 log("view getter %s cls=0x%08lx loadView IMP %p", class_name(class_of(self)),
@@ -3526,7 +3727,7 @@ static void define_window_vc_app() {
         return p["navItem"];
     });
     def(VC, "addChildViewController:", +[](id self, SEL, id c) {
-        cx(self)->children.push_back(retain(c));
+        ext_diag("addChild", self, c, "VCExt"); cx(self)->children.push_back(retain(c));
         cx(c)->parent = self;
         g_child_parent_vc = retain(self);   // see launch: a launch that aborts leaves this controller unrooted
     });
@@ -3543,7 +3744,7 @@ static void define_window_vc_app() {
     Class NC = def_class("UINavigationController", "UIViewController");
     def(NC, "initWithRootViewController:", +[](id self, SEL, id root) -> id {
         send(self, "initWithNibName:bundle:", static_cast<id>(nullptr), static_cast<id>(nullptr));
-        if (root) { cx(self)->children.push_back(retain(root)); cx(root)->parent = self; }
+        if (root) { ext_diag("addChild", self, root, "VCExt"); cx(self)->children.push_back(retain(root)); cx(root)->parent = self; }
         return self;
     });
     def(NC, "loadView", +[](id self, SEL) {
@@ -3555,7 +3756,7 @@ static void define_window_vc_app() {
         if (!ch.empty()) { id cv = send(ch.back(), "view"); view_set_frame(cv, {{0, 0}, {s.w_pt, s.h_pt}}); add_subview(v, cv); }
     });
     def(NC, "pushViewController:animated:", +[](id self, SEL, id vc, bool) {
-        cx(self)->children.push_back(retain(vc));
+        ext_diag("addChild", self, vc, "VCExt"); cx(self)->children.push_back(retain(vc));
         cx(vc)->parent = self;
         if (id v = cx(self)->view) { const Screen& s = screen(); id cv = send(vc, "view"); view_set_frame(cv, {{0, 0}, {s.w_pt, s.h_pt}}); add_subview(v, cv); }
         view_will_appear(vc, true);
@@ -3600,8 +3801,8 @@ static void define_window_vc_app() {
     def(NC, "navigationBar", +[](id, SEL) -> id { return autorelease(alloc(class_named("UINavigationBar"))); });
     def(NC, "setDelegate:", +[](id, SEL, id) {});
     Class TBC = def_class("UITabBarController", "UIViewController");
-    def(TBC, "setViewControllers:", +[](id self, SEL, id vcs) { for (id v : arr_items(vcs)) cx(self)->children.push_back(retain(v)); });
-    def(TBC, "setViewControllers:animated:", +[](id self, SEL, id vcs, bool) { for (id v : arr_items(vcs)) cx(self)->children.push_back(retain(v)); });
+    def(TBC, "setViewControllers:", +[](id self, SEL, id vcs) { for (id v : arr_items(vcs)) { ext_diag("tabVC", self, v, "VCExt"); cx(self)->children.push_back(retain(v)); } });
+    def(TBC, "setViewControllers:animated:", +[](id self, SEL, id vcs, bool) { for (id v : arr_items(vcs)) { ext_diag("tabVC", self, v, "VCExt"); cx(self)->children.push_back(retain(v)); } });
     def(TBC, "viewControllers", +[](id self, SEL) -> id { return arr(cx(self)->children); });
     // Selecting a tab puts that child's view on screen and runs the appearance callbacks of the one it replaces.
     def(TBC, "setSelectedIndex:", +[](id self, SEL, NSUInteger i) {
@@ -4001,7 +4202,7 @@ static void define_colors_fonts() {
         }
         return color(v[0], v[1], v[2], v[3]);
     });
-    defc(C, "colorWithPatternImage:", +[](id, SEL, id img) -> id { id c = color(0.5, 0.5, 0.5, 1); ext_get<ColorExt>(c)->pattern = retain(img); return c; });
+    defc(C, "colorWithPatternImage:", +[](id, SEL, id img) -> id { id c = color(0.5, 0.5, 0.5, 1); clx(c)->pattern = retain(img); return c; });
 #define NAMED_COLOR(name, r, g, b, a) defc(C, name, +[](id, SEL) -> id { return color(r, g, b, a); });
     NAMED_COLOR("blackColor", 0, 0, 0, 1)
     NAMED_COLOR("whiteColor", 1, 1, 1, 1)
@@ -4022,19 +4223,19 @@ static void define_colors_fonts() {
     NAMED_COLOR("scrollViewTexturedBackgroundColor", 0.4, 0.4, 0.4, 1)
 #undef NAMED_COLOR
     def(C, "initWithRed:green:blue:alpha:", +[](id self, SEL, double r, double g, double b, double a) -> id {
-        auto* e = ext_get<ColorExt>(self); e->r = r; e->g = g; e->b = b; e->a = a; return self;
+        auto* e = clx(self); e->r = r; e->g = g; e->b = b; e->a = a; return self;
     });
-    def(C, "initWithWhite:alpha:", +[](id self, SEL, double w, double a) -> id { auto* e = ext_get<ColorExt>(self); e->r = e->g = e->b = w; e->a = a; return self; });
+    def(C, "initWithWhite:alpha:", +[](id self, SEL, double w, double a) -> id { auto* e = clx(self); e->r = e->g = e->b = w; e->a = a; return self; });
     def(C, "CGColor", +[](id self, SEL) -> id {
         double c[4] = {0, 0, 0, 1};
         color_components(self, c);
         return cg_color(c[0], c[1], c[2], c[3]);
     });
-    def(C, "colorWithAlphaComponent:", +[](id self, SEL, double a) -> id { auto* e = ext_get<ColorExt>(self); return color(e->r, e->g, e->b, a); });
+    def(C, "colorWithAlphaComponent:", +[](id self, SEL, double a) -> id { auto* e = clx(self); return color(e->r, e->g, e->b, a); });
     def(C, "getRed:green:blue:alpha:", +[](id self, SEL, double* r, double* g, double* b, double* a) -> bool {
-        auto* e = ext_get<ColorExt>(self); if (r) *r = e->r; if (g) *g = e->g; if (b) *b = e->b; if (a) *a = e->a; return true;
+        auto* e = clx(self); if (r) *r = e->r; if (g) *g = e->g; if (b) *b = e->b; if (a) *a = e->a; return true;
     });
-    def(C, "getWhite:alpha:", +[](id self, SEL, double* w, double* a) -> bool { auto* e = ext_get<ColorExt>(self); if (w) *w = (e->r + e->g + e->b) / 3; if (a) *a = e->a; return true; });
+    def(C, "getWhite:alpha:", +[](id self, SEL, double* w, double* a) -> bool { auto* e = clx(self); if (w) *w = (e->r + e->g + e->b) / 3; if (a) *a = e->a; return true; });
     def(C, "isEqual:", +[](id self, SEL, id o) -> bool {
         ColorExt* a = ext_as<ColorExt>(self); ColorExt* b = ext_as<ColorExt>(o);
         return self == o || (a && b && a->r == b->r && a->g == b->g && a->b == b->b && a->a == b->a);
@@ -4333,6 +4534,31 @@ static id* new_const_string(const char* s) {
     id* slot = new id;
     *slot = str_new(s);
     return slot;
+}
+
+// `NSString *const` data constants the guest imports by symbol. The armv7 loader binds such an import to the address of
+// a guest-visible cell and needs the object to put in it, so it asks for the value by the import's own symbol instead
+// of walking this map itself.
+static std::unordered_map<std::string, id>* g_const_string_by_symbol = nullptr;
+
+static id* const_string_symbol(std::unordered_map<std::string, void*>& m, const char* symbol, const char* value) {
+    id* slot = new id;
+    *slot = str_new(value);
+    m[symbol] = slot;
+    if (!g_const_string_by_symbol) g_const_string_by_symbol = new std::unordered_map<std::string, id>();
+    (*g_const_string_by_symbol)[symbol] = *slot;
+    return slot;
+}
+
+extern "C" uint32_t app_armv7_data_const_string(const char* symbol) {
+    if (!symbol || !*symbol || !g_const_string_by_symbol) return 0;
+    auto it = g_const_string_by_symbol->find(symbol);
+    if (it == g_const_string_by_symbol->end()) return 0;
+    const uintptr_t p = reinterpret_cast<uintptr_t>(it->second);
+    // A 32-bit guest can only name a low address, and the object has to be one the interpreter already treats as guest
+    // memory (every host object is minted from the low arena, which shim registers). Anything else is not answerable.
+    if (!p || p > 0xFFFFFFFFull) return 0;
+    return static_cast<uint32_t>(p);
 }
 
 static bool app_swift_false_return(void*, void*, void*, void*) { return false; }
@@ -5341,21 +5567,21 @@ void register_uikit_symbols(std::unordered_map<std::string, void*>& m) {
                           "UIApplicationLaunchOptionsSourceApplicationKey", "UIScreenDidConnectNotification", "UIScreenDidDisconnectNotification",
                           "UIWindowDidBecomeKeyNotification", "UIApplicationSignificantTimeChangeNotification", "UIContentSizeCategoryDidChangeNotification",
                           "UIApplicationOpenSettingsURLString", "UITrackingRunLoopMode", "UIApplicationStatusBarOrientationUserInfoKey"})
-        m[std::string("_") + n] = new_const_string(n);
-    m["_NSFontAttributeName"] = new_const_string("NSFont");
-    m["_NSForegroundColorAttributeName"] = new_const_string("NSColor");
-    m["_NSParagraphStyleAttributeName"] = new_const_string("NSParagraphStyle");
-    m["_NSShadowAttributeName"] = new_const_string("NSShadow");
-    m["_NSBackgroundColorAttributeName"] = new_const_string("NSBackgroundColor");
-    m["_NSKernAttributeName"] = new_const_string("NSKern");
-    m["_NSStrokeColorAttributeName"] = new_const_string("NSStrokeColor");
-    m["_NSStrokeWidthAttributeName"] = new_const_string("NSStrokeWidth");
+        const_string_symbol(m, (std::string("_") + n).c_str(), n);
+    const_string_symbol(m, "_NSFontAttributeName", "NSFont");
+    const_string_symbol(m, "_NSForegroundColorAttributeName", "NSForegroundColor");
+    const_string_symbol(m, "_NSParagraphStyleAttributeName", "NSParagraphStyle");
+    const_string_symbol(m, "_NSShadowAttributeName", "NSShadow");
+    const_string_symbol(m, "_NSBackgroundColorAttributeName", "NSBackgroundColor");
+    const_string_symbol(m, "_NSKernAttributeName", "NSKern");
+    const_string_symbol(m, "_NSStrokeColorAttributeName", "NSStrokeColor");
+    const_string_symbol(m, "_NSStrokeWidthAttributeName", "NSStrokeWidth");
     for (const char* n : {"kCAFillModeForwards", "kCAFillModeBoth", "kCAFillModeRemoved", "kCAFillModeBackwards", "kCAMediaTimingFunctionLinear",
                           "kCAMediaTimingFunctionEaseIn", "kCAMediaTimingFunctionEaseOut", "kCAMediaTimingFunctionEaseInEaseOut", "kCAMediaTimingFunctionDefault",
                           "kCATransitionFade", "kCATransitionPush", "kCATransitionMoveIn", "kCATransitionReveal", "kCATransitionFromLeft", "kCATransitionFromRight",
                           "kCATransitionFromTop", "kCATransitionFromBottom", "kCAAnimationLinear", "kCAAnimationDiscrete", "kCAGravityResizeAspect",
                           "kCAGravityResizeAspectFill", "kCAGravityResize", "kCAGravityCenter", "kCAFilterLinear", "kCAFilterNearest"})
-        m[std::string("_") + n] = new_const_string(n);
+        const_string_symbol(m, (std::string("_") + n).c_str(), n);
     static uint64_t bg_task_invalid = 0;
     m["_UIBackgroundTaskInvalid"] = &bg_task_invalid;
     static double long_press = 0.5;

@@ -3931,13 +3931,79 @@ static void segv_handler(int sig, siginfo_t* info, void* ctx) {
     }
     // LOADER_KEEP_ALIVE: the fault happened inside a guest callback the run loop armed a recovery point around, so
     // abandon that callback and return to the loop (window, compositor and the next block stay alive).
-    if (app::recover_to_loop()) {
+    app::note_fault(pc, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(info->si_addr)));
+    // Walk the faulting stack now, while its registers are live: the recovery point (a siglongjmp away) can only log
+    // what was captured here, and inside a host shim the pc alone does not name the caller that passed a bad pointer.
+    // Every read goes through safe_read: a partial or corrupt frame pointer must not fault again inside the handler,
+    // which would turn a recovered fault into a fatal one (an earlier version dereferenced the chain directly and did
+    // exactly that at startup, where the recovered fault is the sharedApplication receiver).
+    app::note_fault_frame(pc);
+    {
+        uint64_t f = fp;
+        for (int i = 0; i < 11; ++i) {
+            if (!f || (f & 7) || f < sp) break;
+            uint64_t rec[2] = {0, 0};
+            if (!safe_read(f, rec, sizeof(rec))) break;
+            if (!rec[1]) break;
+            app::note_fault_frame(rec[1]);
+            if (rec[0] <= f) break;
+            f = rec[0];
+        }
+    }
+    // Log before jumping: recover_to_loop() siglongjmps and never returns, so anything after it is unreachable.
+    if (app::recovery_armed()) {
         static int recovered = 0;
-        if (++recovered <= 40)
+        if (++recovered <= 40) {
             fprintf(stderr, "[RECOVER] signal %d in guest callback at pc=0x%lx fault=%p; run loop continues\n",
                     sig, (unsigned long)pc, info->si_addr);
-        return;
+            // The recovered call is otherwise anonymous. Name the site, the caller and the frame chain so the log says
+            // which function trapped and which code called it, not just that something faulted.
+            wr_str(2, "[RECOVER]   pc -> "); describe_addr(2, pc); wr_str(2, "\n");
+            wr_str(2, "[RECOVER]   lr -> "); describe_addr(2, lr); wr_str(2, "\n");
+            char regs[256];
+            int n = snprintf(regs, sizeof(regs), "[RECOVER]   x0=%#lx x1=%#lx x8=%#lx x9=%#lx x10=%#lx\n",
+                             (unsigned long)uc->uc_mcontext.regs[0], (unsigned long)uc->uc_mcontext.regs[1],
+                             (unsigned long)uc->uc_mcontext.regs[8], (unsigned long)uc->uc_mcontext.regs[9],
+                             (unsigned long)uc->uc_mcontext.regs[10]);
+            if (n > 0) wr_str(2, regs);
+            n = snprintf(regs, sizeof(regs), "[RECOVER]   x19=%#lx x20=%#lx x21=%#lx x22=%#lx x23=%#lx x24=%#lx\n",
+                         (unsigned long)uc->uc_mcontext.regs[19], (unsigned long)uc->uc_mcontext.regs[20],
+                         (unsigned long)uc->uc_mcontext.regs[21], (unsigned long)uc->uc_mcontext.regs[22],
+                         (unsigned long)uc->uc_mcontext.regs[23], (unsigned long)uc->uc_mcontext.regs[24]);
+            if (n > 0) wr_str(2, regs);
+            // The instruction at pc, and what x20 points at: a null dispatch through a masked isa is only diagnosable
+            // from the word that faulted and the isa it read.
+            uint32_t insn = 0;
+            uint64_t obj = 0;
+            if (safe_read(pc, &insn, sizeof(insn))) {
+                n = snprintf(regs, sizeof(regs), "[RECOVER]   insn=%#010x x20->%s", insn,
+                             safe_read(static_cast<uint64_t>(uc->uc_mcontext.regs[20]), &obj, sizeof(obj))
+                                 ? "read" : "unmapped");
+                if (n > 0) wr_str(2, regs);
+                if (n > 0) {
+                    n = snprintf(regs, sizeof(regs), " = %#lx\n", (unsigned long)obj);
+                    if (n > 0) wr_str(2, regs);
+                }
+            }
+            // Only walk a frame pointer that sits above the fault stack and is word-aligned: a corrupt fp would fault
+            // again inside the handler.
+            uint64_t f = fp;
+            for (int i = 0; i < 8; ++i) {
+                if (f < sp || f > sp + 0x10000 || (f & 7)) break;
+                const uint64_t next = *reinterpret_cast<const uint64_t*>(static_cast<uintptr_t>(f));
+                const uint64_t ret = *reinterpret_cast<const uint64_t*>(static_cast<uintptr_t>(f + 8));
+                if (!ret) break;
+                char line[64];
+                int m = snprintf(line, sizeof(line), "[RECOVER]   #%d ret -> ", i);
+                if (m > 0) wr_str(2, line);
+                describe_addr(2, ret);
+                wr_str(2, "\n");
+                if (next <= f) break;
+                f = next;
+            }
+        }
     }
+    if (app::recover_to_loop()) return;
     fprintf(stderr, "\n[CRASH] Signal %d at fault_addr=%p, pc=0x%lx, lr=0x%lx, sp=0x%lx\n",
             sig, info->si_addr, (unsigned long)pc, (unsigned long)lr, (unsigned long)sp);
     {
@@ -4008,11 +4074,16 @@ static void segv_handler(int sig, siginfo_t* info, void* ctx) {
         // The guest's __TEXT exists decrypted only in this process, so print the instruction words around pc; they
         // decode offline with `llvm-mc -disassemble -triple=aarch64`, no gdb or root needed.
         char line[256];
-        const uintptr_t at_pc = pc & ~static_cast<uintptr_t>(3);
+        // A null pc has no instructions of its own, so report the call site that branched to it. Every address is
+        // range-checked before a read: with pc == 0 the old arithmetic wrapped to 0xffffffffffffff40 and faulted
+        // inside this handler, which truncated the whole crash report.
+        const uintptr_t anchor = pc >= 0x10000 ? (pc & ~static_cast<uintptr_t>(3)) : (lr & ~static_cast<uintptr_t>(3));
         for (int row = -12; row <= 2; ++row) {
-            const uintptr_t at = at_pc + static_cast<uintptr_t>(row) * 16;
-            if (at < 0x10000) continue;
-            const uint32_t* w = reinterpret_cast<const uint32_t*>(at);
+            if (anchor < 0x10000) break;
+            const uintptr_t at = anchor + static_cast<uintptr_t>(static_cast<intptr_t>(row) * 16);
+            if (at < 0x10000 || at < anchor - 0x400) continue;
+            uint32_t w[4] = {0, 0, 0, 0};
+            if (!safe_read(at, w, sizeof w)) continue;
             snprintf(line, sizeof line, "[CRASH] %s %p: %08x %08x %08x %08x\n",
                      row == 0 ? ">" : " ", reinterpret_cast<void*>(at), w[0], w[1], w[2], w[3]);
             wr_str(2, line);
@@ -4076,10 +4147,15 @@ static void segv_handler(int sig, siginfo_t* info, void* ctx) {
     for (int i = 0; i < 32; ++i) {
         fprintf(stderr, "  [sp + 0x%02x] = 0x%016lx\n", i * 8, sp_ptr[i]);
     }
-    uint32_t* pc_ptr = reinterpret_cast<uint32_t*>(pc & ~3ULL);
-    for (int i = -4; i <= 4; ++i) {
-        uint32_t* p = pc_ptr + i;
-        fprintf(stderr, "  %s %p: 0x%08x\n", (i == 0 ? "=>" : "  "), p, *p);
+    // Same guard as above: a null pc must not be dereferenced while reporting it.
+    if (pc >= 0x10000) {
+        const uintptr_t pc_at = pc & ~static_cast<uintptr_t>(3);
+        for (int i = -4; i <= 4; ++i) {
+            const uintptr_t p = pc_at + static_cast<uintptr_t>(static_cast<intptr_t>(i) * 4);
+            uint32_t insn = 0;
+            if (!safe_read(p, &insn, sizeof insn)) continue;
+            fprintf(stderr, "  %s %p: 0x%08x\n", (i == 0 ? "=>" : "  "), reinterpret_cast<void*>(p), insn);
+        }
     }
 
     fprintf(stderr, "\n--- All loaded ELF/Mappings ---\n");
@@ -5073,6 +5149,23 @@ extern "C" int loader_main(int argc, char** argv) {
         ai.protolist = rt(objc_protolist_vm); ai.protolist_size = objc_protolist_size;
         if (tlv_hi > tlv_lo) { ai.tlv_start = rt(tlv_lo); ai.tlv_size = tlv_hi - tlv_lo; ai.tlv_data = rt(tlv_data_vm); ai.tlv_data_size = tlv_data_size; }
         app::boot(ai);
+        // LOADER_DATA_PATCH="0x<vmaddr>=<value>;..." writes words into the image right after it is mapped. A guest
+        // global that the real runtime fills (a Swift actor's field-offset vector, say) can then be supplied without
+        // rebuilding the guest, which is how such a layout is checked before the loader computes it itself.
+        if (const char* patch_spec = getenv("LOADER_DATA_PATCH")) {
+            char* copy = strdup(patch_spec);
+            char* save = nullptr;
+            for (char* item = strtok_r(copy, ";", &save); item; item = strtok_r(nullptr, ";", &save)) {
+                unsigned long long vm = 0, val = 0;
+                if (sscanf(item, "%llx=%llx", &vm, &val) == 2 && vm >= min_vm) {
+                    *reinterpret_cast<unsigned long long*>(reinterpret_cast<uint8_t*>(image_base) + (vm - min_vm)) = val;
+                    printf("[*] data patch: %#llx = %#llx\n", vm, val);
+                } else {
+                    printf("[*] data patch: ignoring '%s'\n", item);
+                }
+            }
+            free(copy);
+        }
         if (mod_init_size_scan) {
             uint64_t* inits = reinterpret_cast<uint64_t*>(image_base + (mod_init_vm_scan - min_vm));
             size_t n = mod_init_size_scan / 8;

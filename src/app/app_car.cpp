@@ -8,6 +8,7 @@
 // this app's Assets.car (see build/car_proto/ and the plan doc).
 #include "app_car.hpp"
 
+#include <cctype>
 #include <cstdint>
 #include <cstdarg>
 #include <cstdio>
@@ -157,11 +158,21 @@ static bool decode_kcbc(const uint8_t* payload, uint32_t plen, uint32_t w, uint3
         if (memcmp(payload + off, "KCBC", 4) != 0) return false;
         uint32_t chunk_h = le32(payload + off + 12);
         uint32_t comp_len = le32(payload + off + 16);
+        const size_t next_off = off + 20 + comp_len;
         off += 20;
-        if (chunk_h == 0 || off + comp_len > plen) return false;
+        if (chunk_h == 0 || next_off > plen) return false;
+        // Xcode 16 catalogs (compression type 11) put a small "dmp2" descriptor in front of the LZFSE stream and count it
+        // inside comp_len. The block itself still starts with an LZFSE magic, so find it rather than assuming a fixed
+        // descriptor length (the launch art here uses 32 bytes: a 16-byte sub-header plus a 16-byte dmp2 record).
+        size_t skip = 0, stream_len = comp_len;
+        for (; skip + 4 <= comp_len && skip < 64; ++skip) {
+            const uint8_t* p = payload + off + skip;
+            if (!memcmp(p, "bvx2", 4) || !memcmp(p, "bvx-", 4) || !memcmp(p, "bvxn", 4) || !memcmp(p, "bvx$", 4)) break;
+        }
+        if (skip + 4 <= comp_len && skip < 64) { stream_len = comp_len - skip; off += skip; }
         std::vector<uint8_t> dst((size_t)chunk_h * w * bpp + 4096);
-        size_t decoded = lzfse_decode_buffer(dst.data(), dst.size(), payload + off, comp_len, scratch.data());
-        off += comp_len;
+        size_t decoded = lzfse_decode_buffer(dst.data(), dst.size(), payload + off, stream_len, scratch.data());
+        off = next_off;
         if (decoded == 0 || decoded < (size_t)chunk_h * w * bpp) return false;
         size_t rowbytes = decoded / chunk_h;
         for (uint32_t r = 0; r < chunk_h; r++) {
@@ -184,6 +195,7 @@ struct Registry {
     std::mutex mu;
     std::vector<Entry> entries;                       // in load order
     std::unordered_map<std::string, std::vector<size_t>> by_name;  // base name -> entry indexes
+    std::unordered_map<std::string, std::vector<size_t>> by_norm;  // base name with case/separators folded -> entry indexes
     // CSI payload pointers point into these buffers; they must outlive lookups.
     std::vector<std::vector<uint8_t>*> file_data;
 
@@ -194,6 +206,14 @@ struct Registry {
         if (dot != std::string::npos && dot > 0) s = s.substr(0, dot);
         size_t at = s.find_last_of('@');
         if (at != std::string::npos && at > 0) s = s.substr(0, at);
+        return s;
+    }
+
+    // Fallback key for imageNamed: the catalog, the compiled storyboard and the Swift call site do not always agree on
+    // separators or case ("Andy-Launch" vs "andy launch"), so an exact miss is retried on letters and digits alone.
+    static std::string norm_name(const std::string& n) {
+        std::string s;
+        for (char c : n) if (std::isalnum((unsigned char)c)) s += (char)std::tolower((unsigned char)c);
         return s;
     }
 };
@@ -274,6 +294,13 @@ int load(const char* car_path) {
                 g_reg.entries.push_back(ent);
                 std::string base = Registry::base_name(csi.name);
                 g_reg.by_name[base].push_back(idx);
+                g_reg.by_norm[Registry::norm_name(base)].push_back(idx);
+                if (car_trace() && g_reg.by_name.size() < 4000) {
+                    std::string low = base;
+                    for (char& c : low) c = (char)std::tolower((unsigned char)c);
+                    if (low.find("launch") != std::string::npos)
+                        car_log("[CAR] launch-ish name '%s'", base.c_str());
+                }
                 // Rendition names also carry an appearance/UUID suffix
                 // ("<asset>_<appearance>_<uuid>.png"); index the asset prefix
                 // so catalog keys like "chromaAppIcon1024x1024" resolve.
@@ -300,12 +327,27 @@ static const CarImage* decode_entry(Entry& ent) {
     std::lock_guard<std::mutex> l(g_reg.mu);
     if (ent.img) return ent.img;
     const Csi& csi = ent.csi;
+    // Why a rendition was not decodable: the launch art in this app is not compression type 4, so a bare "skipped" left
+    // no way to tell a format gap from a parsing bug.
+    auto skip = [&](const char* why) -> const CarImage* {
+        if (car_trace()) {
+            char head[9] = {0};
+            for (int i = 0; i < 8; ++i) snprintf(head + i * 2, 3, "%02x", i < (int)csi.payload_len ? csi.payload[i] : 0);
+            car_log("[CAR] skip '%s' %dx%d fmt=%c%c%c%c comp=%u len=%u head=%s: %s", csi.name.c_str(), csi.w, csi.h,
+                    (char)(csi.pixfmt & 0xff), (char)((csi.pixfmt >> 8) & 0xff), (char)((csi.pixfmt >> 16) & 0xff),
+                    (char)((csi.pixfmt >> 24) & 0xff), csi.payload_len >= 12 ? le32(csi.payload + 8) : 0u,
+                    csi.payload_len, head, why);
+        }
+        return nullptr;
+    };
     uint32_t bpp = bpp_for(csi.pixfmt);
-    if (!bpp || csi.w == 0 || csi.h == 0 || csi.payload_len < 16) return nullptr;
-    if ((memcmp(csi.payload, "MLEC", 4) != 0 && memcmp(csi.payload, "CELM", 4) != 0)) return nullptr;
-    if (csi.payload_len < 24) return nullptr;
-    if (le32(csi.payload + 8) != 4) return nullptr;   // compression type 4 = KCBC/LZFSE
-    if (csi.payload_len < 20 || memcmp(csi.payload + 16, "KCBC", 4) != 0) return nullptr;
+    if (!bpp) return skip("pixel format not decodable here");
+    if (csi.w == 0 || csi.h == 0 || csi.payload_len < 16) return skip("empty rendition");
+    if ((memcmp(csi.payload, "MLEC", 4) != 0 && memcmp(csi.payload, "CELM", 4) != 0)) return skip("payload is not MLEC/CELM");
+    if (csi.payload_len < 24) return skip("payload too short");
+    const uint32_t comp_type = le32(csi.payload + 8);
+    if (comp_type != 4 && comp_type != 11) return skip("unsupported compression type");
+    if (csi.payload_len < 20 || memcmp(csi.payload + 16, "KCBC", 4) != 0) return skip("no KCBC chunk stream");
     car_log("[CAR] decoding %s %dx%d fmt=%08x pay=%u", csi.name.c_str(), csi.w, csi.h, csi.pixfmt, csi.payload_len);
 
     std::vector<uint8_t> rows;
@@ -335,8 +377,13 @@ const CarImage* image_named(const char* name, int scale_hint) {
     {
         std::lock_guard<std::mutex> l(g_reg.mu);
         auto it = g_reg.by_name.find(base);
-        if (it == g_reg.by_name.end()) return nullptr;
-        idxs = it->second;
+        if (it != g_reg.by_name.end()) {
+            idxs = it->second;
+        } else {
+            auto norm = g_reg.by_norm.find(Registry::norm_name(base));
+            if (norm != g_reg.by_norm.end()) idxs = norm->second;
+        }
+        if (idxs.empty()) return nullptr;
     }
     // Prefer the scale closest to (and >=) the hint, else the largest.
     const CarImage* best = nullptr;
@@ -344,6 +391,11 @@ const CarImage* image_named(const char* name, int scale_hint) {
     for (size_t i : idxs) {
         Entry& e = g_reg.entries[i];
         const CarImage* img = decode_entry(e);
+        if (car_trace())
+            car_log("[CAR] candidate '%s' %dx%d fmt=%c%c%c%c size=%u -> %s", e.csi.name.c_str(), e.csi.w, e.csi.h,
+                    (char)(e.csi.pixfmt & 0xff), (char)((e.csi.pixfmt >> 8) & 0xff),
+                    (char)((e.csi.pixfmt >> 16) & 0xff), (char)((e.csi.pixfmt >> 24) & 0xff), e.csi.payload_len,
+                    img ? "ok" : "skipped");
         if (!img) continue;
         int score;
         if (scale_hint > 0)

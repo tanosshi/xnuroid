@@ -501,8 +501,10 @@ std::string g_storyboard_dir;
 static id load_nib_impl(const std::string& name, id owner, const std::string& extra_dir) {
     std::string path = find_nib(name, extra_dir);
     if (path.empty()) { log("nib %s not found", name.c_str()); return nullptr; }
+    if (trace_enabled("nib")) log("nib %s: loading %s", name.c_str(), path.c_str());
     std::string data;
     if (!read_file(path, data)) return nullptr;
+    if (trace_enabled("nib")) log("nib %s: %zu bytes", name.c_str(), data.size());
     if (data.size() >= 50 && std::memcmp(data.data(), "NIBArchive", 10) == 0) {
         NArchive a;
         if (!nib_archive_parse(data, a)) { log("nib %s: damaged NIBArchive", path.c_str()); return nullptr; }
@@ -553,6 +555,7 @@ id load_nib(const std::string& name, id owner, const std::string& extra_dir) {
     if (guarded && sigsetjmp(jb, 1) != 0) {
         fault_guard_disarm();
         log("nib %s: faulted while instantiating; continuing without it", name.c_str());
+        log_last_fault("nib");
         return nullptr;
     }
     id result = nullptr;

@@ -8,6 +8,7 @@
 // offsets and never collides with ours). Objects inside the image (constant strings, global blocks) and class
 // objects are immortal.
 #pragma once
+#include <typeinfo>
 
 #include <atomic>
 #include <cstdint>
@@ -85,11 +86,19 @@ int32_t retain_count(id o);
 void dealloc_object(id o);                       // NSObject -dealloc: drops Ext, associations, memory
 bool has_header(id o);
 Ext*& ext_slot(id o);                            // only for objects with a header
-template <class T> T* ext_as(id o) { return o && has_header(o) ? dynamic_cast<T*>(ext_slot(o)) : nullptr; }
+// The Ext of an object, only when the slot holds a pointer this process can actually dereference: a guest 32-bit word
+// or a tagged value in that slot used to reach dynamic_cast, which then died inside libc++abi's type_info walk.
+Ext* ext_checked(id o);
+template <class T> T* ext_as(id o) { return o && has_header(o) ? dynamic_cast<T*>(ext_checked(o)) : nullptr; }
+// One record per (object, Ext type) for objects whose slot already belongs to another subsystem: the Ext is kept, the
+// requested record is minted beside it. Answers null only for an object that carries no header at all.
+Ext* ext_side(id o, const void* type, Ext* (*make)());
+// Lookup-only counterpart of ext_side: the record it minted, or null. Never creates.
+Ext* ext_side_find(id o, const void* type);
 template <class T> T* ext_get(id o) {             // the Ext of type T, created on first use
     if (!o || !has_header(o)) return nullptr;
     Ext*& e = ext_slot(o);
-    if (T* t = dynamic_cast<T*>(e)) return t;
+    if (T* t = dynamic_cast<T*>(ext_checked(o))) return t;
     if (!e) { T* t = new T(); e = t; return t; }
     return nullptr;
 }
@@ -184,6 +193,12 @@ id str_new(const std::string& utf8);             // +1
 id str16(const std::u16string& s);               // autoreleased
 id str16_new(const std::u16string& s, bool mutable_ = false);
 const char* cstr(id s);                          // UTF-8 kept alive with the string
+// Same bytes, but in memory the guest can read. The armv7 loader installs the arena allocator through
+// app_set_guest_alloc; without it this falls back to cstr() (there is no guest to read the answer).
+const char* guest_cstr(id s);
+extern "C" void app_set_guest_alloc(uint32_t (*fn)(uint32_t));
+// Installed by the armv7 interpreter: arms its store watch on one instance field (class/offset selected by env).
+extern "C" void app_armv7_arm_ivar_watch(uint32_t addr) __attribute__((weak));
 std::u16string to16(const std::string& s);
 std::string to8(const std::u16string& s);
 std::string describe(id o);                      // -description as UTF-8
@@ -253,10 +268,23 @@ void mark_main_thread();
 // abandons that callback and returns to the run loop instead of ending the process. Called from the signal handler
 // and from the std::terminate handler.
 bool recover_to_loop();
+// Runs one guest callback under its own recovery point; false means it faulted and the caller should carry on with the
+// next one instead of losing the sequence (a whole UIKit layout pass is not worth discarding over one bad send).
+bool guarded_call(const char* what, const std::function<void()>& fn);
+// True when a fault would be recovered (a guard is armed); call before recover_to_loop(), which never returns.
+bool recovery_armed();
+// Records the pc and fault address of the fault the recovery point is about to abandon, so the log names it.
+void note_fault(uint64_t pc, uint64_t fault);
 // A recovery point for one host-side call that runs guest code (nib instantiation, the launch sequence). Arm it inside
 // the function that owns the sigjmp_buf, then sigsetjmp it; `recover_to_loop` jumps back there. Only when
 // LOADER_KEEP_ALIVE is set. `fault_guard_arm` answers false when recovery is off, so the call runs unguarded.
 bool fault_guard_arm(void* jb);
+// Names the last recovered fault (pc, module + offset, fault address): the generic guard line alone does not say where.
+void log_last_fault(const char* where);
+// Recorded by the signal handler while the faulting stack is still live: the return addresses of the frames that led to
+// the fault, replayed by the recovery point's log line (see guarded() in app_foundation2.cpp).
+void reset_fault_frames();
+void note_fault_frame(uint64_t addr);
 void fault_guard_disarm();
 void add_dealloc_hook(void (*hook)(id));
 void set_frame_hook(void (*hook)());             // called once per main-loop pass (touch delivery)

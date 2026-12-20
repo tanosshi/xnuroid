@@ -2,14 +2,17 @@
 // premultiplied "CgBI" PNGs that Android's decoder rejects) and JPEG through Android's AImageDecoder, plus the
 // CGGeometry helpers, color spaces, data providers and gradients a 2-D iOS game touches.
 #include "app.hpp"
+#include "app_car.hpp"
 
 #include <android/imagedecoder.h>
 #include <zlib.h>
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <initializer_list>
 #include <map>
+#include <mutex>
 
 // the host's text engine (android_app.cpp); absent in the command-line host
 extern "C" int host_text_measure(const uint16_t* text, int len, float size, float* width, float* ascent, float* descent, float* leading) __attribute__((weak));
@@ -268,6 +271,39 @@ std::shared_ptr<Bitmap> load_bitmap_file(const std::string& path) {
 }
 
 // imageNamed: tries @2x/@3x and the device idiom suffix, like UIKit
+// A rendition out of Assets.car, converted to the RGBA8 the painter and the GL uploader both read. The catalog keeps
+// the stored channel order, so the FourCC decides the swizzle; a format this does not understand is refused rather
+// than painted wrong, and the caller falls through to nothing.
+static std::shared_ptr<Bitmap> bitmap_from_car(const app_car::CarImage* ci) {
+    if (!ci || ci->w <= 0 || ci->h <= 0 || !ci->pixels) return nullptr;
+    auto b = std::make_shared<Bitmap>();
+    b->w = ci->w;
+    b->h = ci->h;
+    b->scale = ci->scale > 0 ? ci->scale / 100 : 1;
+    b->rgba.resize(static_cast<size_t>(ci->w) * ci->h * 4);
+    char f[5] = {0};
+    memcpy(f, &ci->pixfmt, 4);
+    const size_t n = static_cast<size_t>(ci->w) * ci->h;
+    const uint8_t* s = ci->pixels;
+    if (ci->bpp == 4 && std::strcmp(f, "BGRA") == 0) {
+        for (size_t i = 0; i < n; ++i, s += 4) {
+            b->rgba[i * 4 + 0] = s[2]; b->rgba[i * 4 + 1] = s[1]; b->rgba[i * 4 + 2] = s[0]; b->rgba[i * 4 + 3] = s[3];
+        }
+    } else if (ci->bpp == 4 && std::strcmp(f, "ABGR") == 0) {
+        for (size_t i = 0; i < n; ++i, s += 4) {
+            b->rgba[i * 4 + 0] = s[3]; b->rgba[i * 4 + 1] = s[2]; b->rgba[i * 4 + 2] = s[1]; b->rgba[i * 4 + 3] = s[0];
+        }
+    } else if (ci->bpp == 2 && std::strcmp(f, " 8AG") == 0) {
+        // 8-bit gray + alpha.
+        for (size_t i = 0; i < n; ++i, s += 2) {
+            b->rgba[i * 4 + 0] = s[0]; b->rgba[i * 4 + 1] = s[0]; b->rgba[i * 4 + 2] = s[0]; b->rgba[i * 4 + 3] = s[1];
+        }
+    } else {
+        return nullptr;
+    }
+    return b;
+}
+
 id image_named(const std::string& name) {
     std::string base = bundle_dir() + "/";
     std::string stem = name, ext;
@@ -282,6 +318,26 @@ id image_named(const std::string& name) {
         auto b = load_bitmap_file(base + cand);
         if (b) { scale = sc; return make_uiimage(b, scale); }
     }
+    // Most of this app's artwork exists only as asset-catalog renditions (the launch art among them), so imageNamed:
+    // has to fall through to Assets.car or every view using one of those images paints nothing.
+    static std::once_flag car_once;
+    static int car_count = 0;
+    std::call_once(car_once, [] {
+        const std::string dir = bundle_dir();
+        car_count = app_car::load_bundle_dir(dir.c_str());
+        log("asset catalog: %d bitmap renditions from %s", car_count, dir.c_str());
+    });
+    static const bool trace_img = getenv("LOADER_TRACE_IMAGE") != nullptr;
+    if (car_count > 0) {
+        if (const app_car::CarImage* ci = app_car::image_named(name.c_str(), 2)) {
+            if (auto b = bitmap_from_car(ci)) {
+                if (trace_img) log("imageNamed: %s -> Assets.car %dx%d @%dx", name.c_str(), ci->w, ci->h, ci->scale / 100);
+                return make_uiimage(b, double(ci->scale > 0 ? ci->scale : 100) / 100.0);
+            }
+            if (trace_img) log("imageNamed: %s found a rendition in an unsupported pixel format", name.c_str());
+        }
+    }
+    if (trace_img) log("imageNamed: %s unresolved", name.c_str());
     return nullptr;
 }
 

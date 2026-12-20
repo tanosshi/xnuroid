@@ -8,6 +8,7 @@
 #include <sys/mman.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <ctime>
 
@@ -29,6 +30,9 @@ namespace armv7 {
 
 // Diagnostics helper, defined with the class tables: names a guest-visible object by its isa.
 std::string describe_guest_object(uint32_t addr);
+bool register_dynamic_swift_class(uint32_t meta);
+// True when an address is inside a guest image's __TEXT (defined with the class tables, used by the null-page trap).
+bool is_guest_imp(uint64_t imp);
 namespace {
 
 constexpr uint32_t kImageHint = 0x10000000;
@@ -43,8 +47,8 @@ constexpr uint32_t kStackHint = 0x70000000;
 // libswiftCore frame (this launch reaches ~192 KB) then wrote over a nested call's saved return address: the guest
 // returned into whatever word had landed in that slot, which is how a `swift_conformsToProtocol` epilogue jumped into
 // host object memory. The two areas are separate windows now, and each nested call gets half a megabyte of its own.
-constexpr uint32_t kStackSize = 64u << 20;         // the whole mapped window
-constexpr uint32_t kNestedStackLimit = 32u << 20;  // bottom 32 MB: nested-call slots only
+constexpr uint32_t kStackSize = 128u << 20;        // the whole mapped window (sized for the slots below)
+constexpr uint32_t kNestedStackLimit = 96u << 20;  // bottom 96 MB: nested-call slots only
 // Each nested call gets its own slot, large enough for the deepest frame the app's Swift code reaches. A slot that is
 // too small does not fail where it overflows: the frame keeps pushing downward into the *neighbouring* slot and the
 // next return pops whatever the other frame left there - observed as `swift_conformsToProtocol` returning into a
@@ -76,6 +80,7 @@ struct Section {
 struct Image {
     uint8_t* base = nullptr;
     uint32_t base_addr = 0;
+    std::string path;   // as it was loaded, so a trap can name the image a guest pc belongs to
     uint32_t span = 0;
     uint32_t min_vm = 0;
     uint32_t entry = 0;
@@ -181,6 +186,34 @@ static uint32_t g_last_pc = 0, g_last_word = 0, g_last_prev_pc = 0, g_last_prev_
 // instead of spinning until the step budget runs out.
 static uint32_t g_trap_spin_pc = 0, g_trap_spin_hits = 0;
 
+// Branch ledger. Swift's trap trampolines are shared: the `udf` sits at the end of a release sequence
+// (`mov r0,r11; bl _swift_unknownRelease; udf`), so the instruction before the trap is the trampoline's own `bl`,
+// not the guard that jumped in. Recording every control transfer names the branch whose target is the trampoline,
+// and with it the guarded function whose register the failed check read.
+std::string describe_guest_address(uint32_t addr);
+struct BrEnt { uint32_t src, target, word; };
+static BrEnt g_br[32];
+static unsigned g_br_at = 0;
+void br_note(uint32_t src, uint32_t target, uint32_t word) {
+    BrEnt& e = g_br[g_br_at & 31];
+    e.src = src;
+    e.target = target;
+    e.word = word;
+    ++g_br_at;
+}
+void br_dump(unsigned n) {
+    if (!n) return;
+    const unsigned have = g_br_at < 32 ? g_br_at : 32;
+    if (n > have) n = have;
+    std::printf("[armv7]   branch ledger, last %u transfers:\n", n);
+    for (unsigned i = 0; i < n; ++i) {
+        const BrEnt& e = g_br[(g_br_at - n + i) & 31];
+        std::printf("[armv7]     %08x (%s) -> %08x (%s) word=%08x\n", e.src,
+                    describe_guest_address(e.src).c_str(), e.target,
+                    describe_guest_address(e.target).c_str(), e.word);
+    }
+}
+
 // A jump into a mapped image region that is not __TEXT (typically the zero-filled __bss) runs data as instructions and
 // then stops somewhere unrelated, which hides the instruction that made the jump. Name that instruction instead.
 bool in_regions(uint32_t addr, uint32_t len);
@@ -193,6 +226,9 @@ static void note_executing_data(uint32_t pc, uint32_t lr, uint32_t sp) {
                 pc, g_last_pc, g_last_word, g_last_prev_pc, g_last_prev_word, lr, sp);
 }
 static void note_fetch(uint32_t pc, uint32_t word) {
+    // A pc that is not the fall-through of the previous instruction is a control transfer. Recording it at the one
+    // place every executed instruction passes is what lets a trap inside a shared trampoline name its entry branch.
+    if (g_last_pc && pc != g_last_pc + 4u && pc != g_last_pc + 2u) br_note(g_last_pc, pc, g_last_word);
     g_last_prev_pc = g_last_pc;
     g_last_prev_word = g_last_word;
     g_last_pc = pc;
@@ -216,6 +252,7 @@ struct GuestCall {
 static std::vector<GuestCall> g_guest_calls;
 
 extern "C" const char* app_armv7_describe_imp(uint32_t addr) __attribute__((weak));
+extern "C" void app_set_guest_alloc(uint32_t (*fn)(uint32_t)) __attribute__((weak));
 
 // Which method an implementation address belongs to, as the host runtime names it ("Class -selector:..."). A guest call
 // can arrive with an unreadable selector (the caller passed 0), and the stop policy has to know whether the method is an
@@ -392,12 +429,23 @@ uint16_t mem16(uint32_t addr, bool* ok) {
 // materialised a bad value without depending on a stack address that shifts between runs.
 uint32_t g_watch = 0;
 uint32_t g_watch_value = 0;
+// The register file of the instruction currently executing. A store watch prints it so the instruction that writes a
+// field is reported with the source operand's *value* and not just its pc.
+static uint32_t g_step_r[16];
 void watch_note(uint32_t addr, uint32_t v) {
     if (g_watch_value && v == g_watch_value)
         std::printf("[watchv] store %08x = %08x from pc=%08x word=%08x\n", addr, v, g_last_pc, g_last_word);
     if (!g_watch) return;
     if (addr + 64 < g_watch || addr > g_watch + 64) return;
-    std::printf("[watch] store %08x = %08x from pc=%08x word=%08x\n", addr, v, g_last_pc, g_last_word);
+    // The store PC alone names the instruction but not the caller frame: printing the instruction before it, and
+    // resolving both to a symbol, is what names the call whose return built this word.
+    std::printf("[watch] store %08x = %08x from pc=%08x word=%08x prev=%08x %s call=%s\n", addr, v, g_last_pc,
+                g_last_word, g_last_prev_pc, describe_guest_address(g_last_prev_pc).c_str(),
+                describe_guest_address(g_last_pc).c_str());
+    std::printf("[watch]   regs r0=%08x r1=%08x r2=%08x r3=%08x r4=%08x r5=%08x r6=%08x r7=%08x r8=%08x r9=%08x "
+                "r10=%08x r11=%08x r12=%08x\n",
+                g_step_r[0], g_step_r[1], g_step_r[2], g_step_r[3], g_step_r[4], g_step_r[5], g_step_r[6],
+                g_step_r[7], g_step_r[8], g_step_r[9], g_step_r[10], g_step_r[11], g_step_r[12]);
 }
 
 // A bounded ring of the last executed instructions with the state each ran in: pc, the word at that pc, whether it ran
@@ -998,6 +1046,9 @@ static uint32_t zeroed_block(uint32_t bytes) {
     return addr;
 }
 
+// The host model's `NSString *const` data constants, by import symbol (implemented in app_uikit.cpp).
+extern "C" uint32_t app_armv7_data_const_string(const char* symbol);
+
 // Swift's `String : _ObjectiveCBridgeable` conformance lives in the Foundation overlay, which a 32-bit app never
 // carries. The only witness anything asks for is `_bridgeToObjectiveC`, so a table of thunks that all bridge a String
 // satisfies the call and leaves the conformance descriptor slots holding a harmless address.
@@ -1014,6 +1065,21 @@ uint32_t synthesized_data_target(const std::string& symbol) {
         static uint32_t b = zeroed_block(64);
         if (std::getenv("LOADER_ZBLK")) std::printf("[zblk] __objc_empty_vtable -> 0x%08x (64)\n", b);
         return b;
+    }
+    // A data import naming an NSString constant. The bind writes the symbol's *address* into the image's slot, so this
+    // answer has to be a guest-readable cell holding the object, never a code stub: a stub address read as an NSString
+    // is what made `[NSFontAttributeName: …, NSForegroundColorAttributeName: …, NSParagraphStyleAttributeName: …]`
+    // arrive with three equal (empty) String keys at the app's keypad label, and the dictionary literal trapped on the
+    // duplicate. The guest's own Swift overlay bridges whichever object it finds here.
+    if (const uint32_t object = app_armv7_data_const_string(symbol.c_str())) {
+        const uint32_t cell = zeroed_block(4);
+        bool ok = true;
+        if (cell) store32(cell, object, &ok);
+        if (!ok) return 0;
+        static std::unordered_set<std::string> said;
+        if (std::getenv("LOADER_ARMV7_BIND_TRACE") && said.size() < 48 && said.insert(symbol).second)
+            std::printf("[armv7] data constant %s -> cell 0x%08x holding 0x%08x\n", symbol.c_str(), cell, object);
+        return cell;
     }
     if (symbol == "__DefaultRuneLocale") { static uint32_t b = zeroed_block(1024); return b; }
     if (symbol == "___stdoutp" || symbol == "___stdinp" || symbol == "___stderrp") {
@@ -1035,6 +1101,34 @@ uint32_t synthesized_data_target(const std::string& symbol) {
         return armv7bridge::class_object
                    ? static_cast<uint32_t>(armv7bridge::class_object(symbol.c_str() + 17))
                    : 0;
+    }
+    // Swift type metadata and protocol witness/conformance tables are *data*: the app binds their address, then reads
+    // a slot out of the block - `ldr r2, [metadata, #0x34]` for a class vtable, `ldr r5, [witness, #4]` for a protocol
+    // requirement - and branches to it. An unresolved one used to bind to a loader *code* stub, so the slot read
+    // instruction bytes; a plain zeroed block reads as 0 and sends the guest into the null page. Answer with a real
+    // guest block instead, and give a witness table a named stub in every slot so a dispatch through it is reported
+    // (and answered) instead of jumping to zero. Definitions from a loaded overlay still win: this only runs for the
+    // imports no image defines (libswiftCoreGraphics owns `__TMdV12CoreGraphics7CGFloat` and its Comparable table).
+    static const char* const kSwiftDataPrefixes[] = {"__TMd", "__TMV", "__TMf", "__TMP", "__TMm",
+                                                     "__TWV", "__TWP", "__TWl", "__TWa", "__TWB"};
+    for (const char* prefix : kSwiftDataPrefixes) {
+        if (symbol.rfind(prefix, 0) != 0) continue;
+        const uint32_t block = zeroed_block(0x100);
+        if (!block) return 0;
+        const bool witness = symbol.size() > 3 && symbol[3] == 'W';
+        if (witness) {
+            const uint32_t thunk = add_stub(symbol + ":missing-witness");
+            for (uint32_t i = 0; thunk && i < 0x40; ++i) {
+                bool ok = true;
+                store32(block + i * 4u, thunk, &ok);
+                if (!ok) break;
+            }
+        }
+        static std::unordered_set<std::string> said;
+        if (said.size() < 40 && said.insert(symbol).second)
+            std::printf("[armv7] synthesized Swift %s %s at 0x%08x%s\n", witness ? "witness table" : "type metadata",
+                        symbol.c_str(), block, witness ? " (every slot -> a named stub)" : "");
+        return block;
     }
     if (symbol != "__TWPSSSs21_ObjectiveCBridgeable10Foundation") return 0;
     static uint32_t table = 0;
@@ -1265,7 +1359,7 @@ Cpu* g_cpu = nullptr;   // interpreter state, for calls that arrive from the hos
 // Stack slots are handed out per call, not per depth: a slot stays owned for the whole call and is only reused once that
 // call has finished, so two live calls can never share one region even when a call is abandoned and a new one starts at
 // the same nesting depth. `g_slot_cursor` rotates the search so a freed slot is not immediately handed out again.
-static constexpr uint32_t kStackSlots = 8;
+static constexpr uint32_t kStackSlots = 24;   // 24 * kCallStackBytes must stay <= kNestedStackLimit
 static bool g_stack_slot_busy[kStackSlots] = {};
 static uint32_t g_stack_slot_cursor = 0;
 
@@ -1690,7 +1784,11 @@ bool vfp_exec(Cpu& c, uint32_t instr, Stop& stop) {
     if ((instr & 0x0E000000u) == 0x04000000u && (instr & 0x00800000u) != 0)
         return unsupported("SIMD single-element lane transfer");
     // VLDR/VSTR (immediate offset, double or single precision).
-    if ((instr & 0x0F000F00u) == 0x0D000B00u || (instr & 0x0F000F00u) == 0x0D000A00u) {
+    // W (bit 21) must be 0 here: the VLDM/VSTM forms share these bits and set it, and without this test `vpush {d8}`
+    // (`ed2d8b02`, W=1) was read as a single-register store to sp-8 with no writeback, so sp never moved while the
+    // matching `vpop {d8}` still added 8. A frame that spills a double then returned one word above its own entry.
+    if (((instr & 0x0F000F00u) == 0x0D000B00u || (instr & 0x0F000F00u) == 0x0D000A00u) &&
+        (instr & 0x00200000u) == 0) {
         const bool is_double = (instr & 0x00000F00u) == 0x00000B00u;
         const bool load = (instr & 0x00100000u) != 0;
         const bool up = (instr & 0x00800000u) != 0;
@@ -1721,7 +1819,13 @@ bool vfp_exec(Cpu& c, uint32_t instr, Stop& stop) {
     // VLDM/VSTM (including the VFP push/pop forms). Bits 7-4 are always 0 in this class; without that constraint the
     // `vmov d16, r2, r2` form (`ec422b30`, bits 7-4 = 0011) was read as a 48-register load from rn = r2 and quietly
     // overwrote a large slice of VFP state with stack data.
-    if ((instr & 0x0F000010u) == 0x0C000000u) {
+    // Bits 27-25 = 110 is the whole coprocessor load/store class: 1100 holds the VLDM forms and 1101 the VSTM ones.
+    // Matching only 1100 left `vpush {d8}` (`ed2d8b02`, 1101 + P=1/U=0 = DB) unhandled while `vpop {d8}` (`ecbd8b02`)
+    // ran, so a function that spilled a double register gave 8 bytes of stack back that it never took: the epilogue
+    // popped its return address one slot too high and control left for a stack word (run_emu_08: the push at
+    // 0x20120164 wrote sp=0x737ffd58, the vpush moved nothing, the vpop added 8, and the pop at 0x2012018c read from
+    // 0x737ffd60). Bit 4 must stay 0 (the `vmov d16,r2,r2` form is not a transfer) and VLDR/VSTR is matched above.
+    if ((instr & 0x0E000010u) == 0x0C000000u) {
         const bool is_double = (instr & 0x00000F00u) == 0x00000B00u;
         const bool load = (instr & 0x00100000u) != 0;
         const bool wb = (instr & 0x00200000u) != 0;
@@ -1861,9 +1965,178 @@ bool vfp_step(Cpu& c, uint32_t instr, uint32_t pc, Stop& stop) {
     return true;
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Null-page branch trap.
+//
+// A 32-bit Swift app dispatches a class method through its metadata - `ldr r2, [r1, #0x34]` then `blx r2` - and a
+// protocol requirement through its witness table the same way (`ldr r5, [r1, #4]`). If the table was never built (a
+// data import the loader answered with a zeroed block, or a witness table that belongs to an overlay image that failed
+// to map) the slot reads 0 and the guest branches into the null page. On a device that is a fault; here it used to be
+// answered with nil, which hides the producer and lets the caller continue with a fabricated result.
+//
+// This names the branch, the whole register file, and - when the branch register was loaded from memory - the exact
+// slot it came from, resolved against the Mach-O symbol of the image it belongs to. LOADER_ARMV7_NULL_TRAP=1 stops the
+// guest call at the branch; without it the call is answered nil exactly as before, so a run keeps making progress.
+struct LoadSite {
+    uint32_t site = 0, rbase = 0, base = 0, off = 0, value = 0;
+    bool valid = false;
+};
+LoadSite g_last_load[16];
+// Register an indirect branch went through, so the trap above can report the slot the pointer came from.
+int g_branch_reg = -1;
+
+void note_load(int rd, uint32_t site, int rbase, uint32_t base, uint32_t off, uint32_t value) {
+    if (rd < 0 || rd > 15) return;
+    LoadSite& s = g_last_load[rd];
+    s.site = site;
+    s.rbase = static_cast<uint32_t>(rbase);
+    s.base = base;
+    s.off = off;
+    s.value = value;
+    s.valid = true;
+}
+
+const char* image_leaf_name(const std::string& path) {
+    const size_t at = path.find_last_of("/\\");
+    return at == std::string::npos ? path.c_str() : path.c_str() + at + 1;
+}
+
+// "Calculator!(sym+0x4)", "libswiftCore.dylib+0x1f320" or "heap+0x120" for a guest address.
+std::string describe_guest_address(uint32_t addr) {
+    for (const Image& im : g_loaded_images) {
+        if (addr < im.base_addr || addr - im.base_addr >= im.span) continue;
+        const char* best = nullptr;
+        uint32_t best_at = 0;
+        for (const auto& kv : im.defined) {
+            if (kv.second < im.min_vm) continue;
+            const uint32_t at = im.base_addr + (kv.second - im.min_vm);
+            if (at > addr) continue;
+            if (!best || at > best_at) { best = kv.first.c_str(); best_at = at; }
+        }
+        char buf[288];
+        if (best)
+            std::snprintf(buf, sizeof buf, "%s!(%s+0x%x)", image_leaf_name(im.path), best, addr - best_at);
+        else
+            std::snprintf(buf, sizeof buf, "%s+0x%x", image_leaf_name(im.path), addr - im.base_addr);
+        return buf;
+    }
+    if (const char* stub = stub_name(addr)) return std::string("stub:") + stub;
+    if (const char* istub = image_stub_name(addr)) return std::string("image-stub:") + istub;
+    if (const Region* r = region_at(addr)) {
+        char buf[96];
+        std::snprintf(buf, sizeof buf, "%s+0x%x", r->what && *r->what ? r->what : "region",
+                      static_cast<unsigned>(addr - r->lo));
+        return buf;
+    }
+    return "unmapped";
+}
+
+bool null_branch_trap(Cpu& c, uint32_t target, int reg, Stop& stop) {
+    static std::unordered_set<uint64_t> reported;
+    static const bool fatal = std::getenv("LOADER_ARMV7_NULL_TRAP") != nullptr;
+    const uint64_t key = (static_cast<uint64_t>(target) << 8) | static_cast<uint32_t>(reg < 0 ? 15 : reg);
+    if (reported.size() < 32 && reported.insert(key).second) {
+        std::printf("[armv7] NULL-PAGE BRANCH %s%s -> 0x%08x\n", reg >= 0 ? (c.thumb ? "blx/bx" : "bx") : "pc",
+                    reg >= 0 ? "" : " loaded", target);
+        std::printf("[armv7]   at pc=0x%08x %s  lr=0x%08x %s\n", g_last_pc, describe_guest_address(g_last_pc).c_str(),
+                    c.r[14], describe_guest_address(c.r[14]).c_str());
+        if (reg >= 0 && reg < 16 && g_last_load[reg].valid) {
+            const LoadSite& l = g_last_load[reg];
+            std::printf("[armv7]   slot: ldr r%d, [r%u, #0x%x] at pc=0x%08x %s  base=0x%08x -> value=0x%08x\n", reg,
+                        l.rbase, l.off, l.site, describe_guest_address(l.site).c_str(), l.base, l.value);
+            if (l.base && l.off && in_regions(l.base + l.off, 4))
+                std::printf("[armv7]   table: 0x%08x %s (+0x%x of its block)  word=0x%08x\n", l.base,
+                            describe_guest_address(l.base).c_str(), l.off, l.value);
+        }
+        std::printf("[armv7]   r0=%08x r1=%08x r2=%08x r3=%08x r4=%08x r5=%08x r6=%08x r7=%08x\n", c.r[0], c.r[1],
+                    c.r[2], c.r[3], c.r[4], c.r[5], c.r[6], c.r[7]);
+        std::printf("[armv7]   r8=%08x r9=%08x r10=%08x r11=%08x r12=%08x sp=%08x lr=%08x pc=%08x cpsr=%08x\n",
+                    c.r[8], c.r[9], c.r[10], c.r[11], c.r[12], c.r[13], c.r[14], g_last_pc, c.cpsr);
+        bool sok = true;
+        for (int i = 0; i < 8; ++i) {
+            const uint32_t w = mem32(c.r[13] + 4u * static_cast<uint32_t>(i), &sok);
+            std::printf("[armv7]   stack sp+%02x = 0x%08x %s\n", 4 * i, sok ? w : 0u,
+                        sok && is_guest_imp(w) ? "(guest code)" : "");
+        }
+        ring_dump();
+    }
+    if (fatal) {
+        char buf[128];
+        std::snprintf(buf, sizeof buf, "null-page branch to 0x%08x from pc=0x%08x", target, g_last_pc);
+        stop.hit = true;
+        stop.reason = buf;
+        return false;
+    }
+    c.r[0] = 0;
+    c.r[15] = c.r[14];
+    return true;
+}
+
+// LOADER_ARMV7_AT_PC=<hex>: at that guest pc, print the register file once and, for every register that points at
+// mapped guest memory, the object's identity and its first 16 words. An ivar whose contents decide a guest branch has
+// to be named by the object that holds it, not by the register number in a later dump.
+// LOADER_ARMV7_ENTRY_PC=<hex>: at the caller just before the guard, log the entry pointer, its first four words and
+// the return registers, so the entry add/return convention is read from machine state instead of inferred. Also reports
+// the symbol of lr (the addMetadataEntry return address) and of the instruction before it.
+void entry_pc_dump(Cpu& c, uint32_t pc) {
+    static const uint32_t want = env_pc("LOADER_ARMV7_ENTRY_PC", 0);
+    // The cache store executes in the bundled libswiftCore side image, not in the app image: the running pc is a side
+    // image address, so compare it in either image's own addressing rather than a Calculator-image offset.
+    if (!want || pc != want) return;
+    static int n = 0;
+    if (n++ >= 8) return;
+    const uint32_t ep = c.r[11];
+    bool ok = true;
+    std::printf("[entry] pc=%08x add=%s prev=%s r11=0x%08x r0=0x%08x r1=0x%08x r2=0x%08x r3=0x%08x "
+                "lr=0x%08x %s\n",
+                pc, describe_guest_address(c.r[14]).c_str(), describe_guest_address(g_last_prev_pc).c_str(), ep,
+                c.r[0], c.r[1], c.r[2], c.r[3], c.r[14], describe_guest_address(c.r[14]).c_str());
+    if (ep >= 0x1000 && in_regions(ep, 16)) {
+        std::printf("[entry]   words:");
+        for (int k = 0; k < 4; ++k) std::printf(" %08x", mem32(ep + 4u * static_cast<uint32_t>(k), &ok));
+        std::printf("\n[entry]   [r11,#0x10]=%08x\n", mem32(ep + 0x10, &ok));
+    }
+}
+
+void at_pc_dump(Cpu& c, uint32_t pc) {
+    static const uint32_t want = env_pc("LOADER_ARMV7_AT_PC", 0);
+    if (!want || pc != want) return;
+    static int n = 0;
+    if (n++ >= 6) return;
+    std::printf("[atpc] pc=%08x r0=%08x r1=%08x r2=%08x r3=%08x r4=%08x r5=%08x r6=%08x r7=%08x "
+                "r8=%08x r9=%08x r10=%08x r11=%08x r12=%08x sp=%08x lr=%08x\n",
+                pc, c.r[0], c.r[1], c.r[2], c.r[3], c.r[4], c.r[5], c.r[6], c.r[7], c.r[8], c.r[9],
+                c.r[10], c.r[11], c.r[12], c.r[13], c.r[14]);
+    {
+        // Name the import this instruction calls, from the loader's own image-stub table (never from the args).
+        bool ok = true;
+        const uint32_t w = mem32(pc, &ok);
+        if (ok && (w & 0xFF000000u) == 0xEB000000u) {
+            const uint32_t tgt = pc + 8u + static_cast<uint32_t>(static_cast<int32_t>(w << 8) >> 6);
+            const char* sym = image_stub_name(tgt);
+            std::printf("[atpc]   bl insn=%08x target=%08x image_stub=%s\n", w, tgt, sym ? sym : "(none)");
+        }
+    }
+    for (int i = 0; i < 13; ++i) {
+        const uint32_t v = c.r[i];
+        if (v < 0x1000 || !in_regions(v, 4)) continue;
+        std::printf("[atpc]   r%d=0x%08x %s\n", i, v, describe_guest_object(v).c_str());
+        bool ok = true;
+        std::printf("[atpc]   obj:");
+        for (int k = 0; k < 16; ++k) std::printf(" %08x", mem32(v + 4u * static_cast<uint32_t>(k), &ok));
+        std::printf("\n");
+    }
+}
+
 // Executes one ARM-state instruction. Returns false when the interpreter must stop (and fills stop).
 bool step_inner(Cpu& c, Stop& stop) {
     const uint32_t pc = c.r[15];
+    for (int i = 0; i < 16; ++i) g_step_r[i] = c.r[i];
+    at_pc_dump(c, pc);
+    entry_pc_dump(c, pc);
+    // The register the *previous* instruction branched through is what names a null-page target's producer.
+    const int branch_reg = g_branch_reg;
+    g_branch_reg = -1;
     // Report the object an instrumented indirect call returned, with its isa and the fields a Swift layout body reads.
     if (g_indirect_ret && pc == g_indirect_ret) {
         g_indirect_ret = 0;
@@ -1928,18 +2201,9 @@ bool step_inner(Cpu& c, Stop& stop) {
         return false;
     }
     if (pc < 0x1000u) {
-        // A call through a null/near-null function pointer. Answering it with nil hides the producer - a host stub that
-        // returned 0 where a function pointer belongs, or an uninitialised field read out of a mirrored object - so
-        // report the call site and fail it instead.
-        static std::unordered_set<uint32_t> reported;
-        if (reported.size() < 32 && reported.insert(c.r[14]).second)
-            std::printf("[armv7] call through null pc=0x%08x from lr=%08x (last %08x %08x, before that %08x %08x, "
-                        "r0=%08x r1=%08x r2=%08x r3=%08x sp=%08x)\n",
-                        pc, c.r[14], g_last_pc, g_last_word, g_last_prev_pc, g_last_prev_word, c.r[0], c.r[1], c.r[2],
-                        c.r[3], c.r[13]);
-        c.r[0] = 0;
-        c.r[15] = c.r[14];
-        return true;
+        // A branch into the null page: a Swift vtable or witness slot the loader never filled. Dump everything that
+        // identifies the producer; see null_branch_trap above.
+        return null_branch_trap(c, pc, branch_reg, stop);
     }
     if (pc == 0xFFFFFFFEu) {
         stop.reason = "guest returned";
@@ -1977,9 +2241,28 @@ bool step_inner(Cpu& c, Stop& stop) {
         // with no anchor in the log. A trap ends the call as a failure, with the state that tripped it.
         static std::unordered_set<uint32_t> traps;
         if (traps.insert(pc).second && traps.size() <= 24) {
+            // r6-r12 too: a Swift trap is often a nil check on a callee-saved register (r11 is the base the guest
+            // loaded from), and without those the dump cannot say which object the failing load used.
             std::printf("[armv7] UDF trap 0x%04x at pc=0x%08x lr=0x%08x r0=0x%08x r1=0x%08x r2=0x%08x r3=0x%08x "
-                        "r4=0x%08x r5=0x%08x sp=0x%08x\n",
-                        instr & 0xFFFF, pc, c.r[14], c.r[0], c.r[1], c.r[2], c.r[3], c.r[4], c.r[5], c.r[13]);
+                        "r4=0x%08x r5=0x%08x r6=0x%08x r7=0x%08x r8=0x%08x r9=0x%08x r10=0x%08x r11=0x%08x "
+                        "r12=0x%08x sp=0x%08x lastpc=0x%08x lastword=%08x prevpc=0x%08x prevword=%08x\n",
+                        instr & 0xFFFF, pc, c.r[14], c.r[0], c.r[1], c.r[2], c.r[3], c.r[4], c.r[5], c.r[6],
+                        c.r[7], c.r[8], c.r[9], c.r[10], c.r[11], c.r[12], c.r[13], g_last_pc, g_last_word,
+                        g_last_prev_pc, g_last_prev_word);
+            // The three control transfers that led here: a Swift trap is entered by a branch, so these name the guard's
+            // caller without needing a separate disassembly of the pc.
+            br_dump(3);
+            {
+                // The raw word, so the trap states its own instruction instead of relying on a separate disassembler:
+                // a decode printed later in this document is only as good as the bytes it was handed. pc must read back
+                // as 0xe7ffdefe for the trap site to be trusted; `vm = pc - 0x0FFFC000` is the slide, not pc - 0x10000000.
+                bool wok = true;
+                const uint32_t pword = mem32(pc, &wok);
+                const bool wok2 = wok;
+                const uint32_t lword = mem32(c.r[14], &wok);
+                std::printf("[armv7]   raw pc[0x%08x]=%08x%s lr[0x%08x]=%08x%s\n", pc, pword,
+                            wok2 ? "" : " (unreadable)", c.r[14], lword, wok ? "" : " (unreadable)");
+            }
             // Name the trap site itself. A trap inside a dylib is only actionable once you know whether the pc is real
             // code, an image's own import stub, this loader's named stub, or memory that is not code at all - and the
             // same for the link register, since a trap whose lr is an import stub is a stub that answered with a trap.
@@ -1993,10 +2276,46 @@ bool step_inner(Cpu& c, Stop& stop) {
             site(pc, spc, sizeof spc);
             site(c.r[14], slr, sizeof slr);
             std::printf("[armv7]   trap pc[%s] lr[%s]\n", spc, slr);
+            // The exclusive monitor as it stands when the trap fires: a reservation that survives an intervening
+            // guest call lets a STREX win or lose against a stale address, and the CAS then hands the caller an
+            // observed value that is not what memory holds. Printed wherever the trap fires, so the caller capture
+            // does not depend on guessing a side-image address.
+            std::printf("[armv7]   trap excl_valid=%d excl_addr=%08x trap_r11=%08x trap_sp=%08x\n",
+                        g_excl_valid ? 1 : 0, g_excl_addr, c.r[11], c.r[13]);
+            // Name the caller that transferred into this trampoline from the recorded branch ledger instead of from a
+            // guessed address, and print the callee-saved registers that boundary must preserve.
+            {
+                const unsigned have = g_br_at < 32 ? g_br_at : 32;
+                for (unsigned i = 0; i < have; ++i) {
+                    const BrEnt& e = g_br[(g_br_at - have + i) & 31];
+                    if (e.target < 0x1008ae4cu || e.target >= 0x1008ae98u) continue;
+                    std::printf("[armv7]   trap caller %08x (%s) -> %08x word=%08x r4=%08x r5=%08x r6=%08x r7=%08x "
+                                "r8=%08x r9=%08x r10=%08x r11=%08x\n",
+                                e.src, describe_guest_address(e.src).c_str(), e.target, e.word, c.r[4], c.r[5], c.r[6],
+                                c.r[7], c.r[8], c.r[9], c.r[10], c.r[11]);
+                }
+            }
             bool sok = true;
             for (int i = 0; i < 8; ++i) {
                 const uint32_t w = mem32(c.r[13] + 4u * static_cast<uint32_t>(i), &sok);
                 std::printf("[armv7]   trap stack sp+%02x = 0x%08x\n", 4 * i, sok ? w : 0u);
+            }
+            br_dump(12);
+            // A conditional trap is a bounds/overflow check that failed, and the object it checked is the evidence a
+            // reader needs: which collection, which header words (isa / refcount / count / capacity) and whether those
+            // words came out of the binary or out of this loader's own allocation. Dump every register that points at
+            // mapped guest memory, with its object identity and its first header words.
+            for (int i = 0; i < 13; ++i) {
+                const uint32_t v = c.r[i];
+                if (v < 0x1000 || !in_regions(v, 4)) continue;
+                std::printf("[armv7]   trap r%d=0x%08x %s\n", i, v, describe_guest_object(v).c_str());
+                bool wok = true;
+                std::printf("[armv7]   heap 0x%08x:", v);
+                // 16 words: a Swift instance's stored properties start after the NSTextStorage header, and a trap that
+                // force-unwraps one of them is only readable when the whole block is shown ("+0x28 is 0" needs the
+                // neighbours to tell an unassigned property from a wrong field offset).
+                for (int k = 0; k < 16; ++k) std::printf(" %08x", mem32(v + 4u * static_cast<uint32_t>(k), &wok));
+                std::printf("\n");
             }
         }
         // A trap on a real device ends the process: `udf` raises an exception and no instruction after it runs. Moving pc
@@ -2072,7 +2391,7 @@ bool step_inner(Cpu& c, Stop& stop) {
     // the decrementing forms must be the block start, and a `vpop {d8}` must raise sp by the encoding's word count (8
     // for two words), otherwise the epilogue that restores a spilled double pops its return address one slot too high.
     // Dispatching here keeps every one of them on the single implementation instead of a per-opcode special case.
-    if ((instr & 0x0F000000u) == 0x0C000000u && (instr & 0x000F0000u) != 0x000F0000u) {
+    if ((instr & 0x0E000000u) == 0x0C000000u && (instr & 0x000F0000u) != 0x000F0000u) {
         if (!vfp_exec(c, instr, stop)) return false;
         c.r[15] = pc + 4;
         return true;
@@ -2094,6 +2413,7 @@ bool step_inner(Cpu& c, Stop& stop) {
     if ((instr & 0x0FFFFFF0) == 0x012FFF10 || (instr & 0x0FFFFFF0) == 0x012FFF30) {
         const uint32_t rm = instr & 0xF;
         const uint32_t target = c.r[rm];
+        g_branch_reg = static_cast<int>(rm);
         // LOADER_ARMV7_INDIRECT=<guest pc>: name one indirect call site - the registers it passes, the target it calls -
         // and, at the return address, the object it produced with its isa and the word at +0xc. Instrumentation only.
         if (g_indirect_pc && pc == g_indirect_pc) {
@@ -2105,6 +2425,7 @@ bool step_inner(Cpu& c, Stop& stop) {
         if (std::getenv("LOADER_ARMV7_PC_TRACE")) std::printf("[bx] %08x lr=%08x\n", target, c.r[14]);
         c.thumb = (target & 1) != 0;
         c.r[15] = target & ~1u;
+        if (target < 0x1000u) return null_branch_trap(c, target, static_cast<int>(rm), stop);
         return true;
     }
 
@@ -2414,6 +2735,8 @@ bool step_inner(Cpu& c, Stop& stop) {
                 c.thumb = (v & 1) != 0;
                 c.r[15] = v & ~1u;
             } else {
+                // Remember which slot produced this word: a later `blx rN` to the null page is traceable to it.
+                note_load(static_cast<int>(rd), pc, static_cast<int>(rn), base, off, v);
                 c.r[rd] = v;
                 c.r[15] = pc + 4;
             }
@@ -2535,6 +2858,7 @@ bool step(Cpu& c, Stop& stop) {
 
 bool parse(const uint8_t* d, size_t size, const char* path, Image& img, uint32_t& rebase_off, uint32_t& rebase_size,
            uint32_t& bind_off, uint32_t& bind_size, uint32_t& lazy_off, uint32_t& lazy_size) {
+    img.path = path ? path : "";
     if (size < 28 || rd32(d) != 0xFEEDFACE) {
         std::fprintf(stderr, "[armv7] %s is not a 32-bit Mach-O\n", path);
         return false;
@@ -2685,6 +3009,11 @@ bool step_thumb(Cpu& c, Stop& stop) {
     // the interpreter store to a nonsensical address.
     if (c.r[15] & 1u) c.r[15] &= ~1u;
     const uint32_t pc = c.r[15];
+    if (pc < 0x1000u) {
+        const int branch_reg = g_branch_reg;
+        g_branch_reg = -1;
+        return null_branch_trap(c, pc, branch_reg, stop);
+    }
     // LOADER_ARMV7_ENTRY also has to fire for Thumb, which is where libswiftCore's entry points live; without this a
     // Thumb address never matches and the hook silently reports nothing.
     {
@@ -2952,7 +3281,11 @@ bool step_thumb(Cpu& c, Stop& stop) {
             if (op == 0) { const uint32_t v = rd_val + rm_val; if (rd == 15) thumb_set_pc(c, v); else c.r[rd] = v; }
             else if (op == 1) subf(rd_val, rm_val, 0);
             else if (op == 2) { if (rd == 15) thumb_set_pc(c, rm_val); else c.r[rd] = rm_val; }
-            else { if (hw & 0x80) c.r[14] = (pc + 2) | 1u; thumb_set_pc(c, rm_val); }
+            else {
+                if (hw & 0x80) c.r[14] = (pc + 2) | 1u;
+                thumb_set_pc(c, rm_val);
+                if ((rm_val & ~1u) < 0x1000u) return null_branch_trap(c, rm_val, static_cast<int>(rm), stop);
+            }
             return true;
         }
         if (hw < 0x5000) {   // ldr literal
@@ -2971,7 +3304,7 @@ bool step_thumb(Cpu& c, Stop& stop) {
                 case 1: store16(addr, static_cast<uint16_t>(c.r[rt]), &ok); break;
                 case 2: store8(addr, static_cast<uint8_t>(c.r[rt]), &ok); break;
                 case 3: v = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int8_t>(mem8(addr, &ok)))); write(rt, v); break;
-                case 4: v = mem32(addr, &ok); write(rt, v); break;
+                case 4: v = mem32(addr, &ok); note_load(static_cast<int>(rt), pc, static_cast<int>(rn), c.r[rn], c.r[rm], v); write(rt, v); break;
                 case 5: v = mem16(addr, &ok); write(rt, v); break;
                 case 6: v = mem8(addr, &ok); write(rt, v); break;
                 default: v = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(mem16(addr, &ok)))); write(rt, v); break;
@@ -2983,8 +3316,11 @@ bool step_thumb(Cpu& c, Stop& stop) {
             const uint32_t op = (hw >> 11) & 3, imm = (hw >> 6) & 0x1F, rn = (hw >> 3) & 7, rt = hw & 7;
             const uint32_t addr = c.r[rn] + ((op <= 1) ? imm << 2 : imm);   // word forms scale by 4
             if (op == 0) store32(addr, c.r[rt], &ok);
-            else if (op == 1) write(rt, mem32(addr, &ok));
-            else if (op == 2) store8(addr, static_cast<uint8_t>(c.r[rt]), &ok);
+            else if (op == 1) {
+                const uint32_t v = mem32(addr, &ok);
+                note_load(static_cast<int>(rt), pc, static_cast<int>(rn), c.r[rn], imm << 2, v);
+                write(rt, v);
+            } else if (op == 2) store8(addr, static_cast<uint8_t>(c.r[rt]), &ok);
             else write(rt, mem8(addr, &ok));
             if (!ok) { stop.reason = transfer_reason(addr, c.r[15], hw); return false; }
             return true;
@@ -3437,6 +3773,34 @@ bool step_thumb(Cpu& c, Stop& stop) {
     // Load/store exclusive: Swift's refcount fast path and the locks libswiftCore builds its caches on are written with
     // them, so the monitor has to behave like the hardware's. LDREX arms it for the address it read; STREX succeeds only
     // while it is still armed for its own address, and consumes it.
+    // LDREXD / STREXD: the 64-bit exclusive pair. libswiftCore's ConcurrentMap compares a (pointer, count) pair with a
+    // doubleword compare-exchange on armv7, and only the word forms above were modelled, so the pair form ran through the
+    // single-transfer decoder and the CAS read back a value that was not the one in memory. Same one-monitor model: the
+    // LDREXD arms it for the pair, and any plain store to either word disarms it.
+    if ((hw & 0xFFF0) == 0xE8D0 && (hw2 & 0x0FFF) == 0x0F9F) {   // LDREXD Rt, Rt2, [Rn]
+        const uint32_t rn = hw & 0xF, rt = (hw2 >> 12) & 0xF;
+        const uint32_t addr = c.r[rn];
+        const uint32_t lo = mem32(addr, &ok), hi = mem32(addr + 4, &ok);
+        if (ok) { g_excl_addr = addr; g_excl_valid = true; }
+        write(rt, lo);
+        if (rt < 15) write(rt + 1, hi);
+        if (!ok) { stop.reason = transfer_reason(addr, pc, hw); return false; }
+        return true;
+    }
+    if ((hw & 0xFFF0) == 0xE8C0 && (hw2 & 0x0FFF) == 0x0F9F) {   // STREXD Rd, Rt, Rt2, [Rn]
+        const uint32_t rn = hw & 0xF, rd = (hw2 >> 12) & 0xF, rt = hw2 & 0xF;
+        const uint32_t addr = c.r[rn];
+        if (!g_excl_valid || g_excl_addr != addr) {
+            if (rd != 15) write(rd, 1);   // monitor lost: report failure, do not write
+        } else {
+            const uint32_t hi = rt < 15 ? c.r[rt + 1] : 0u;
+            store32(addr, c.r[rt], &ok);
+            store32(addr + 4, hi, &ok);
+            if (rd != 15) write(rd, 0);
+        }
+        if (!ok) { stop.reason = transfer_reason(addr, pc, hw); return false; }
+        return true;
+    }
     if ((hw & 0xFFF0) == 0xE850 || (hw & 0xFFF0) == 0xE840) {
         const bool load = (hw & 0xFFF0) == 0xE850;
         const uint32_t rn = hw & 0xF, rt = (hw2 >> 12) & 0xF, rd = (hw2 >> 8) & 0xF;
@@ -3603,6 +3967,25 @@ bool in_host_region(uint32_t a);
 
 bool is_stub_address(uint32_t a) { return a >= kStubHint && a < kStubHint + kPage; }
 
+// Arm the interpreter's store watch on one instance field. The app runtime calls this when it mints an instance whose
+// class matches LOADER_WATCH_CLASS, so the field's write (or its absence) is visible in the same run as the mint.
+extern "C" void app_armv7_arm_ivar_watch(uint32_t addr) {
+    g_watch = addr;
+    std::printf("[ivar-watch] armed at 0x%08x\n", addr);
+}
+
+// Print the loader's own stub->symbol table, so a guest `bl` into the stub page is named from the loader's import
+// mapping instead of being guessed from the call's register shape.
+void dump_stub_map() {
+    static bool done = false;
+    if (done || !std::getenv("LOADER_STUB_MAP")) return;
+    done = true;
+    // The app's own __symbolstub1 entries: the loader stores these by guest address when it reads the image's stubs.
+    std::vector<std::pair<uint32_t, std::string>> v(g_image_stubs.begin(), g_image_stubs.end());
+    std::sort(v.begin(), v.end());
+    for (const auto& kv : v) std::printf("[stubmap] %08x %s\n", kv.first, kv.second.c_str());
+}
+
 // `_OBJC_CLASS_$_Name` binds land on stubs; a message to one really targets the class object.
 uint32_t stub_class_object(uint32_t addr) {
     const char* sym = stub_name(addr);
@@ -3636,6 +4019,18 @@ void return_to_caller(Cpu& cpu) {
             std::printf("[ret] 0x%08x handed to guest by %s(recv=0x%08x) host=%p r0=0x%08x lr=0x%08x\n", v,
                         g_pending_call && *g_pending_call ? g_pending_call : "(direct)", g_pending_recv,
                         reinterpret_cast<void*>(g_pending_host), v, cpu.r[14]);
+    }
+    // A handler must never hand the guest an address it cannot use. A host allocation lives above the guest's own
+    // mappings and outside the host object arena, so a return value that no guest region contains is a leaked host
+    // pointer (its low 32 bits) the guest will store into an object, a dictionary or a String buffer - which is how a
+    // Swift collection ends up with a bad isa and a count one short. Named here so one run enumerates every shim that
+    // leaks, instead of reading the damage out of [odd-store] later.
+    if (const uint32_t v = cpu.r[0]; v >= 0x60000001u && !in_regions(v, 4)) {
+        static std::atomic<int> leaks{0};
+        if (leaks.fetch_add(1) < 40)
+            std::printf("[leak] %s returned 0x%08x, which is not guest memory (recv=0x%08x lr=0x%08x)\n",
+                        g_pending_call && *g_pending_call ? g_pending_call : "(direct)", v, g_pending_recv,
+                        cpu.r[14]);
     }
     // What the guest is actually handed, and what the tag/normalise step would make of it: an id must already be its
     // canonical handle here, so a difference between the two readings is the runtime inventing a value, not the guest.
@@ -3726,6 +4121,101 @@ uint32_t sh_zero_block(uint32_t bytes) {   // zeroed guest heap (the heap is zer
 }
 
 }  // namespace
+
+// ---------------------------------------------------------------------------------------------------------------
+// CalculatePerformExpression (private Calculate.framework)
+//
+// Calculator does not add its own numbers: it asks Apple's private Calculate framework, which is not in the bundle
+// (it lived in the iOS 9.3 dyld shared cache). The Mach-O links /System/Library/PrivateFrameworks/Calculate.framework/
+// Calculate as ordinal 3 but imports **no** symbol from it - `nm`-style walk of its LC_SYMTAB shows 512 undefined
+// symbols and none from Calculate - and the only occurrence of the name is the __cstring `CalculatePerformExpression`
+// at vm 0xf54e2, next to the framework path. So the app reaches it with dlopen + dlsym, which is why the resolve has
+// to happen in the dlsym shim as well as under the import name.
+//
+// ABI (armv7 AAPCS, as described by the call shape this loader has to satisfy):
+//     r0 = const char* expression      ("12+7")
+//     r1 = int flags / precision
+//     r2 = char* result buffer (the caller's)
+//     r3 = size of that buffer
+//     r0 = status on return: 0 evaluated, -1 unparsable
+// The evaluator below covers what a keypad emits: + - * / % ( ), unary sign and decimals.
+struct CalcExpression {
+    const std::string& text;
+    size_t at = 0;
+    bool bad = false;
+
+    explicit CalcExpression(const std::string& t) : text(t) {}
+
+    void skip_space() {
+        while (at < text.size() && std::isspace(static_cast<unsigned char>(text[at]))) ++at;
+    }
+
+    double number() {
+        skip_space();
+        const size_t start = at;
+        while (at < text.size() && (std::isdigit(static_cast<unsigned char>(text[at])) || text[at] == '.')) ++at;
+        if (start == at) { bad = true; return 0.0; }
+        return std::strtod(text.substr(start, at - start).c_str(), nullptr);
+    }
+
+    double primary() {
+        skip_space();
+        if (at < text.size() && text[at] == '(') {
+            ++at;
+            const double v = sum();
+            skip_space();
+            if (at < text.size() && text[at] == ')') ++at;
+            else bad = true;
+            return v;
+        }
+        if (at < text.size() && (text[at] == '-' || text[at] == '+')) {
+            const bool neg = text[at] == '-';
+            ++at;
+            const double v = primary();
+            return neg ? -v : v;
+        }
+        return number();
+    }
+
+    double product() {
+        double v = primary();
+        for (;;) {
+            skip_space();
+            if (at >= text.size()) break;
+            const char op = text[at];
+            if (op != '*' && op != '/' && op != '%') break;
+            ++at;
+            const double r = primary();
+            if (op == '*') v *= r;
+            else if (op == '/') { if (r == 0.0) { bad = true; return 0.0; } v /= r; }
+            else { if (r == 0.0) { bad = true; return 0.0; } v = std::fmod(v, r); }
+        }
+        return v;
+    }
+
+    double sum() {
+        double v = product();
+        for (;;) {
+            skip_space();
+            if (at >= text.size()) break;
+            const char op = text[at];
+            if (op != '+' && op != '-') break;
+            ++at;
+            const double r = product();
+            v = op == '+' ? v + r : v - r;
+        }
+        return v;
+    }
+};
+
+bool eval_calc_expression(const std::string& text, double* out) {
+    CalcExpression e(text);
+    const double v = e.sum();
+    e.skip_space();
+    if (e.bad || e.at != text.size() || text.empty()) return false;
+    *out = v;
+    return true;
+}
 
 bool handle_guest_cg(Cpu& cpu, const char* name) {
 
@@ -3911,6 +4401,53 @@ bool handle_guest_cg(Cpu& cpu, const char* name) {
     if (!std::strcmp(name, "_CFNotificationCenterAddObserver") || !std::strcmp(name, "_CFNotificationCenterRemoveObserver"))
         return true;
     if (!std::strcmp(name, "_MGGetBoolAnswer")) { cpu.r[0] = 0; return true; }   // no optional hardware feature
+
+    // ---- private Calculate.framework (the app's arithmetic) --------------------------------------------------------
+    // Registered under the import name so a bind or a dlsym lookup reaches it; Calculator itself reaches it through
+    // dlsym (see the comment on CalcExpression). The status in r0 follows the classic 0 = success convention, and the
+    // text of the result goes into the caller's buffer at r2 when that is a guest address.
+    if (!std::strcmp(name, "_CalculatePerformExpression")) {
+        const std::string expr = guest_cstr(cpu.r[0], 512);
+        double value = 0.0;
+        const bool ok = eval_calc_expression(expr, &value);
+        char text[64] = {0};
+        if (ok) std::snprintf(text, sizeof text, "%g", value);
+        const uint32_t out = cpu.r[2];
+        bool wrote = false;
+        if (ok && out && in_regions(out, 2)) {
+            const uint32_t cap = cpu.r[3] ? cpu.r[3] : 32u;
+            size_t n = std::strlen(text);
+            if (n + 1 > cap) n = cap > 1 ? cap - 1 : 0;
+            bool sok = true;
+            for (size_t k = 0; k < n; ++k) store8(out + static_cast<uint32_t>(k), static_cast<uint8_t>(text[k]), &sok);
+            if (sok) store8(out + static_cast<uint32_t>(n), 0, &sok);
+            wrote = sok;
+        }
+        static int shown = 0;
+        if (std::getenv("LOADER_ARMV7_CALC_TRACE") || shown++ < 4)
+            std::printf("[armv7] CalculatePerformExpression(\"%s\", flags=0x%x, out=0x%08x, len=%u) -> %s%s\n",
+                        expr.c_str(), cpu.r[1], out, cpu.r[3], ok ? text : "(unparsable)",
+                        wrote ? "" : " [no guest buffer written]");
+        cpu.r[0] = ok ? 0u : 0xFFFFFFFFu;
+        return true;
+    }
+    // The lookup path itself: Calculator holds the framework path and the symbol name in __cstring and never imports
+    // them, so without these two the private function is unreachable no matter what the resolver knows.
+    if (!std::strcmp(name, "_dlopen")) {
+        const std::string path = guest_cstr(cpu.r[0], 512);
+        if (std::getenv("LOADER_ARMV7_CALC_TRACE")) std::printf("[armv7] dlopen(\"%s\") -> handle 1\n", path.c_str());
+        cpu.r[0] = 1;   // every framework this loader can answer is reachable through this one handle
+        return true;
+    }
+    if (!std::strcmp(name, "_dlsym")) {
+        const std::string wanted = guest_cstr(cpu.r[1], 256);
+        // The answer is a loader stub, so calling it re-enters this dispatcher under the same import name.
+        const uint32_t target = wanted.empty() ? 0u : add_stub("_" + wanted);
+        if (std::getenv("LOADER_ARMV7_CALC_TRACE") || !std::strcmp(wanted.c_str(), "CalculatePerformExpression"))
+            std::printf("[armv7] dlsym(handle=%u, \"%s\") -> 0x%08x\n", cpu.r[0], wanted.c_str(), target);
+        cpu.r[0] = target;
+        return true;
+    }
     if (!std::strcmp(name, "_UIAccessibilityIsBoldTextEnabled") || !std::strcmp(name, "_UIAccessibilityIsVoiceOverRunning")) {
         cpu.r[0] = 0;
         return true;
@@ -4322,22 +4859,36 @@ bool handle_process_stub(Cpu& cpu, const char* name) {
     } else if (!std::strcmp(name, "__ZNSt3__111__call_onceERVmPvPFvS2_E")) {
         // libc++'s call_once(flag, arg, fn). libswiftCore's lazy caches go through it, so the initializer has to run
         // for the cache and the metadata it builds to exist. Darwin marks a finished once-flag with all ones.
+        // A Darwin once-flag has three states, not two: 0 = untried, _ONCE_IN_PROGRESS while the initializer runs,
+        // ~0 only after it finished. Marking the flag done *before* the call made a re-entrant instantiation (a
+        // generic metadata cache whose initializer itself lazily builds another cache entry) see "done" and skip its
+        // own initializer, leaving that entry's metadata unbuilt - the run_emu_18.log watch put the app's trampoline
+        // inside MetadataCache<GenericCacheEntry>::addMetadataEntry (pc=20197b88) for exactly this path.
+        static constexpr uint32_t kOnceInProgress = 0xFFFFFFFEu, kOnceDone = 0xFFFFFFFFu;
         const uint32_t flag = cpu.r[0], arg = cpu.r[1], fn = cpu.r[2];
         bool ok = true;
-        if (flag && fn && mem32(flag, &ok) == 0) {
-            store32(flag, 0xFFFFFFFFu, &ok);
-            call_guest_method(fn, arg, 0, nullptr, 0);
+        if (flag && fn) {
+            const uint32_t state = mem32(flag, &ok);
+            if (state == 0) {
+                store32(flag, kOnceInProgress, &ok);
+                call_guest_method(fn, arg, 0, nullptr, 0);
+                store32(flag, kOnceDone, &ok);
+            }
         }
         cpu.r[0] = 0;
     } else if (!std::strcmp(name, "_pthread_once")) {
         // Darwin's pthread_once_t carries a signature word; the guest is single-threaded, so a visited set is the whole
         // implementation. libswiftCore hands its lazy caches to this and then dereferences what the initializer built,
         // so not running it leaves null metadata behind.
-        static std::unordered_set<uint32_t> done;
+        // Same three-state protocol as __call_once: record the token as running before the initializer and as done
+        // after it, so a nested pthread_once on the same token still runs its own initializer once.
+        static std::unordered_set<uint32_t> running, done;
         const uint32_t token = cpu.r[0], fn = cpu.r[1];
-        if (token && fn && done.insert(token).second) {
+        if (token && fn && running.insert(token).second) {
             std::printf("[armv7] pthread_once(0x%08x) -> running 0x%08x\n", token, fn);
             call_guest_method(fn, 0, 0, nullptr, 0);
+            running.erase(token);
+            done.insert(token);
         }
         cpu.r[0] = 0;
     } else if (!std::strcmp(name, "_pthread_mutex_init") || !std::strcmp(name, "_pthread_mutex_lock") ||
@@ -4411,6 +4962,9 @@ bool handle_process_stub(Cpu& cpu, const char* name) {
     } else if (!std::strcmp(name, "_swift_allocObject") || !std::strcmp(name, "_swift_allocObjectWithTask")) {
         // (metadata, size, alignMask, flags): a fresh object whose isa is the type metadata, out of the guest arena.
         const uint32_t meta = cpu.r[0];
+        // A heap metadata is a class libswiftCore instantiated at run time; register it before its first instance
+        // exists, so the object is never an unknown class to the host side.
+        register_dynamic_swift_class(meta);
         const uint32_t size = cpu.r[1] ? cpu.r[1] : 64u;
         const uint32_t need = (size + 15u) & ~15u;
         if (g_heap_used + need <= kHeapSize) {
@@ -4424,11 +4978,46 @@ bool handle_process_stub(Cpu& cpu, const char* name) {
             // made malloc_size answer 0, so `malloc_size - 20` went negative, the buffer grow path took its failure
             // branch and every append to a fresh array computed a negative trailing count (the `_memmove(len=
             // 0xfffffffc)` at the app's vmaddr 0xaec44, which is why only one keypad cell was ever built).
-            g_malloc_sizes[base] = need;
+            // malloc_size answers the *requested* size, not the 16-byte padded arena block: Swift's array storage
+            // derives its capacity as (malloc_size - header) / stride, so recording `need` made a storage report
+            // a capacity up to 15 bytes larger than the caller reserved.
+            g_malloc_sizes[base] = size;
             std::printf("[armv7] _swift_allocObject(meta=0x%08x, size=%u) -> 0x%08x\n", meta, size, base);
             cpu.r[0] = base;
         } else {
             std::printf("[armv7] _swift_allocObject: guest heap exhausted\n");
+            cpu.r[0] = 0;
+        }
+    } else if (!std::strcmp(name, "_swift_malloc_size") || !std::strcmp(name, "_malloc_size")) {
+        // Swift derives a storage's capacity as (malloc_size(block) - header) / stride. An object this loader handed
+        // out answers the size it was asked for; an unknown pointer answers 0 instead of an invented block size.
+        const uint32_t obj = cpu.r[0];
+        const auto ms = g_malloc_sizes.find(obj);
+        cpu.r[0] = ms == g_malloc_sizes.end() ? 0u : ms->second;
+        std::printf("[armv7] _swift_malloc_size(0x%08x) -> %u\n", obj, cpu.r[0]);
+    } else if (!std::strcmp(name, "_swift_bufferAllocate")) {
+        // (bufferMetadata, size, align): Swift's HeapObject-based buffer factory. On a device it is swift_allocObject
+        // plus `refCount = 1`, and the storage the caller writes starts after the two-word HeapObject header (isa,
+        // refCount). Left unanswered, the call ran the bundled runtime's own copy, whose slow allocator answers 0 here,
+        // and the caller's `guard buffer != nil` took its fatal tail: the app at vmaddr +0x8ed38 does `mov r5, r0` /
+        // `cmp r5, #0` / `beq +0x8ed4c` -> `b +0x8ee7c` (the shared fatal epilogue that releases r8/r6/r11 and traps,
+        // r11 having been set to this call's 0 result at +0x8eaac).
+        const uint32_t meta = cpu.r[0];
+        register_dynamic_swift_class(meta);
+        const uint32_t size = cpu.r[1] ? cpu.r[1] : 32u;
+        const uint32_t need = (size + 15u) & ~15u;
+        if (g_heap_used + need <= kHeapSize) {
+            const uint32_t base = g_heap_base + g_heap_used;
+            g_heap_used += need;
+            bool ok = true;
+            for (uint32_t i = 0; i < need; i += 4) store32(base + i, 0, &ok);
+            store32(base, meta, &ok);      // isa: the buffer metadata the caller asked for
+            store32(base + 4, 1, &ok);     // refCount: a freshly created buffer is owned once
+            g_malloc_sizes[base] = size;   // buffers ask malloc_size for their capacity, as arrays do
+            std::printf("[armv7] _swift_bufferAllocate(meta=0x%08x, size=%u) -> 0x%08x\n", meta, size, base);
+            cpu.r[0] = base;
+        } else {
+            std::printf("[armv7] _swift_bufferAllocate: guest heap exhausted\n");
             cpu.r[0] = 0;
         }
     } else if (!std::strcmp(name, "_swift_getGenericMetadata1") || !std::strcmp(name, "_swift_getGenericMetadata") ||
@@ -4534,6 +5123,20 @@ bool handle_process_stub(Cpu& cpu, const char* name) {
         cpu.r[0] = static_cast<uint32_t>(
             armv7bridge::host_send(cpu.r[2], reinterpret_cast<uint64_t>("mutableCopy"), nullptr, 0));
     } else if (!std::strcmp(name, "_CFStringGetLength")) {
+        {
+            // The Swift 2 String(cocoaString:) bridge reads an NSString through CoreFoundation. A length of 0 here is
+            // how a dictionary literal ends up with two equal keys (the trap that aborts a keypad label's setup), so
+            // name the object each answer is for.
+            static std::atomic<int> shown{0};
+            if (std::getenv("LOADER_CF_STRING_LOG") && shown.fetch_add(1) < 40) {
+                const uint32_t obj = cpu.r[0];
+                const uint32_t len = static_cast<uint32_t>(
+                    armv7bridge::host_send(obj, reinterpret_cast<uint64_t>("length"), nullptr, 0));
+                const uint32_t utf8 = static_cast<uint32_t>(
+                    armv7bridge::host_send(obj, reinterpret_cast<uint64_t>("UTF8String"), nullptr, 0));
+                std::printf("[cf-str] CFStringGetLength(0x%08x utf8=0x%08x) = %u\n", obj, utf8, len);
+            }
+        }
         cpu.r[0] = static_cast<uint32_t>(armv7bridge::host_send(cpu.r[0], reinterpret_cast<uint64_t>("length"), nullptr, 0));
     } else if (!std::strcmp(name, "_CFStringCreateWithCString")) {
         const char* text = reinterpret_cast<const char*>(static_cast<uintptr_t>(cpu.r[1]));
@@ -4668,6 +5271,24 @@ bool handle_process_stub(Cpu& cpu, const char* name) {
         bool ok = true;
         if (cpu.r[0]) store32(cpu.r[0], 0, &ok);
         cpu.r[0] = 0;
+    } else if (!std::strcmp(name, "_objc_setProperty") || !std::strcmp(name, "_objc_setProperty_atomic") ||
+               !std::strcmp(name, "_objc_setProperty_nonatomic") ||
+               !std::strcmp(name, "_objc_setProperty_atomic_copy") ||
+               !std::strcmp(name, "_objc_setProperty_nonatomic_copy")) {
+        // objc_setProperty(self, _cmd, newValue, offset): the out-of-line setter the compiler emits for a synthesized
+        // property. Nothing answered this family, so every guest setter that used it aborted its call and left the
+        // property unset - run_emu_05.log:1378 `stopped (_objc_setProperty_nonatomic_copy) ... sel=
+        // setSoundPreferenceChangeHandler:`. Ownership in this runtime is identity (nothing is ever freed, and the
+        // values here are immutable Swift objects), so the reference the caller passed is the value the getter must
+        // answer, including for the `copy` forms.
+        bool ok = true;
+        const uint32_t self = cpu.r[0], value = cpu.r[2], offset = cpu.r[3];
+        if (self) store32(self + offset, value, &ok);
+        cpu.r[0] = 0;
+    } else if (!std::strcmp(name, "_objc_getProperty")) {
+        // objc_getProperty(self, _cmd, offset, atomic)
+        bool ok = true;
+        cpu.r[0] = cpu.r[0] ? mem32(cpu.r[0] + cpu.r[2], &ok) : 0u;
     } else if (!std::strcmp(name, "_sysconf")) {
         cpu.r[0] = 4096;   // only _SC_PAGESIZE is asked for, and a 4 KiB guest page keeps the allocators aligned
     } else if (!std::strcmp(name, "_mmap")) {
@@ -4825,6 +5446,11 @@ std::unordered_map<uint32_t, bool> g_class_objects;   // host class objects the 
 uint32_t host_class_for_guest(uint32_t guest_cls) {
     auto it = g_host_of_guest.find(guest_cls);
     if (it != g_host_of_guest.end()) return it->second;
+    // Swift instantiates generic classes at run time: their metadata is written by libswiftCore into the guest heap, so
+    // it is not in any image's __objc_classlist and nothing registered it. The moment such a metadata pointer reaches
+    // the bridge it has to become a registered class, or every instance of it is an object the host cannot name or
+    // dispatch ("bad isa" on a 0x4000… metadata).
+    if (!g_class_names.count(guest_cls)) register_dynamic_swift_class(guest_cls);
     auto ni = g_class_names.find(guest_cls);
     if (ni == g_class_names.end() || !armv7bridge::class_object) return 0;
     const uint32_t host = static_cast<uint32_t>(armv7bridge::class_object(ni->second.c_str()));
@@ -5061,7 +5687,27 @@ bool handle_message_send(Cpu& cpu, bool super2) {
     g_pending_recv = receiver;
     g_pending_host = 0;
     const bool guest_string = is_guest_string(receiver);
-    std::printf("[armv7] objc_msgSend(0x%08x%s, %s)\n", receiver, guest_string ? ", string" : "", selector.c_str());
+    std::printf("[armv7] objc_msgSend(0x%08x%s, %s) lr=%08x cls=%s\n", receiver, guest_string ? ", string" : "",
+                selector.c_str(), cpu.r[14], describe_guest_object(receiver).c_str());
+    // For hashed keys, show the bytes the object actually holds at hash time: a bridged Swift string carries its payload
+    // inline or behind a pointer, and the empty-vs-populated question is settled only by the bytes.
+    if (selector == "hash") {
+        const std::string raw = guest_bytes(receiver, 64);
+        char hex[3 * 64 + 1];
+        size_t hn = 0;
+        for (size_t i = 0; i < raw.size() && hn + 3 < sizeof hex; ++i)
+            hn += std::snprintf(hex + hn, sizeof hex - hn, "%02x", static_cast<unsigned char>(raw[i]));
+        hex[hn] = 0;
+        std::printf("[armv7] hash-self 0x%08x dump=%s\n", receiver, hex);
+    }
+    // LOADER_TRACE_RECV=<hex>: name the caller of every message sent to one receiver. Construction shows up as a run of
+    // sends to the same address, so this is what shows which path produced an instance whose own initialiser never ran
+    // (an object built through the host's alloc/init chain instead of the guest subclass's).
+    if (const char* recv_env = std::getenv("LOADER_TRACE_RECV")) {
+        if (static_cast<uint32_t>(std::strtoul(recv_env, nullptr, 16)) == receiver)
+            std::printf("[recv-trace] sel=%s self=0x%08x lr=0x%08x pc=0x%08x sp=0x%08x\n", selector.c_str(), receiver,
+                        cpu.r[14], cpu.r[15], cpu.r[13]);
+    }
     // An odd receiver word is either the tag the object router is meant to resolve or a handle that was never minted.
     // Print both readings so the log states what marshalling saw and what it could resolve it to.
     if (cpu.r[0] & 1u) {
@@ -5211,11 +5857,21 @@ bool handle_message_send(Cpu& cpu, bool super2) {
         const uint64_t target = app::host_object_is_proxy(receiver)
                                     ? static_cast<uint64_t>(app::host_object_pointer(receiver))
                                     : static_cast<uint64_t>(receiver);
-        const uint64_t full = armv7bridge::host_send(target, cpu.r[1], args, 2);
+        uint64_t full = 0;
+        bool answered = false;
+        if (armv7bridge::scalar_reply && !selector.empty())
+            answered = armv7bridge::scalar_reply(target, selector.c_str(), &full) != 0;
+        if (!answered) full = armv7bridge::host_send(target, cpu.r[1], args, 2);
         // A host object can live above 4 GB, which a 32-bit guest register cannot name. Hand it over as a low-arena
         // handle instead of the low half of its address: the guest then holds something real (and translates back on
         // every later message or argument), where a sliced pointer used to be read as an object, metadata or vtable.
         const uint32_t boxed = app::host_object_handle(static_cast<uintptr_t>(full));
+        {
+            static std::atomic<int> dbg{0};
+            if (selector == "editedMask" && dbg.fetch_add(1) < 8)
+                std::printf("[mask] recv=0x%08x full=0x%llx boxed=0x%08x\n", receiver,
+                            static_cast<unsigned long long>(full), boxed);
+        }
         if (full > 0xFFFFFFFFull) {
             static std::atomic<int> noted{0};
             if (noted.fetch_add(1) < 8)
@@ -5227,6 +5883,16 @@ bool handle_message_send(Cpu& cpu, bool super2) {
     if (std::getenv("LOADER_ARMV7_CALL_TRACE") && selector.rfind("init", 0) == 0)
         std::printf("[armv7]   %s on 0x%08x -> 0x%08x (in host region=%d, lr=0x%08x)\n", selector.c_str(), receiver,
                     result, in_host_region(receiver) ? 1 : 0, cpu.r[14]);
+    // A Swift initialiser stores whatever an object-returning call hands it, so a property still nil at the first
+    // force-unwrap is a call this bridge answered nil: the trap only shows the unwrap, never the empty answer. Name
+    // the class, the selector and the sender of every nil object reply (LOADER_TRACE_NIL=1).
+    if (result == 0 && std::getenv("LOADER_TRACE_NIL")) {
+        static std::atomic<int> shown{0};
+        if (shown.fetch_add(1) < 500) {
+            std::printf("[nil-reply] %s on 0x%08x cls=%s lr=0x%08x depth=%zu\n", selector.c_str(), receiver,
+                        describe_guest_object(receiver).c_str(), cpu.r[14], g_guest_calls.size());
+        }
+    }
     debug_odd_object("msgSend-result", cpu, result);
     cpu.r[0] = result;
     return_to_caller(cpu);
@@ -5290,6 +5956,75 @@ struct ClassRec {
 };
 
 // Registers the image's own Objective-C classes (32-bit class_t, class_ro_t and method lists) by name.
+// Registers a Swift class whose metadata lives in the guest heap (libswiftCore instantiates generic classes at run
+// time and writes the record itself). Same reading rules as scan_classes: the name is the rodata name field at
+// data+16, a Swift-only class takes its mangled name from the nominal type descriptor at +0x2c, and the instance size
+// comes from the metadata's own field (+0x1c) when it is larger than the rodata size. The metadata block is used where
+// it lies - it is never copied and no header is written over it, so the Swift vtable at +0x30/+0x34 stays intact.
+std::unordered_set<uint32_t> g_dynamic_swift_classes;
+
+bool register_dynamic_swift_class(uint32_t meta) {
+    if (!armv7bridge::register_class) return false;
+    if (meta < 0x40000000u || meta >= 0x60000000u) return false;   // only guest-heap metadata
+    if (g_class_names.count(meta)) return true;
+    if (!g_dynamic_swift_classes.insert(meta).second) return false;   // already tried once
+    bool ok = true;
+    const uint32_t data = mem32(meta + 16, &ok);
+    if (!ok || !data || data < 0x1000) return false;
+    const uint32_t ro = data & ~3u;
+    const uint32_t namep = mem32(ro + 16, &ok);
+    std::string name = ok && namep ? guest_cstr(namep, 128) : std::string();
+    if ((data & 1u) != 0) {
+        bool dok = true;
+        const uint32_t desc = mem32(meta + 0x2c, &dok);
+        const uint32_t desc_name = dok && desc ? mem32(desc + 4, &dok) : 0;
+        if (dok && desc_name) {
+            const std::string mangled = "_Tt" + guest_cstr(desc_name, 128);
+            bool plausible = mangled.size() > 6 && mangled[3] == 'C';
+            for (size_t i = 4; plausible && i < mangled.size(); ++i) {
+                const char ch = mangled[i];
+                plausible = (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') ||
+                            ch == '_' || ch == '$';
+            }
+            if (plausible) name = mangled;
+        }
+    }
+    if (name.empty()) return false;
+    const std::string objc_name = swift_class_name(name);
+    std::string super_name = "NSObject";
+    const uint32_t sup = mem32(meta + 4, &ok);
+    if (sup) {
+        if (auto si = g_class_names.find(sup); si != g_class_names.end()) super_name = si->second;
+        else if (auto ci = g_class_import_names.find(sup); ci != g_class_import_names.end()) super_name = ci->second;
+        else if (const char* sn = stub_name(sup)) {
+            const std::string s(sn);
+            const size_t at = s.rfind("$_");
+            super_name = at == std::string::npos ? "NSObject" : s.substr(at + 2);
+        }
+    }
+    uint32_t size = mem32(ro + 8, &ok);
+    const uint32_t meta_size = mem32(meta + 0x1c, &ok);
+    if (ok && (data & 1u) != 0 && meta_size > size) size = meta_size;
+    if (size < 8 || size > 8192) size = 8;
+    std::vector<const char*> sels, csels;
+    std::vector<uint64_t> imps, cimps;
+    read_method_list(mem32(ro + 20, &ok), sels, imps);
+    if (const uint32_t mc = mem32(meta, &ok); ok && mc) {
+        if (const uint32_t mro = mem32(mc + 16, &ok) & ~3u; ok && mro) read_method_list(mem32(mro + 20, &ok), csels, cimps);
+    }
+    g_classes.emplace(objc_name, meta);
+    g_class_names.emplace(meta, objc_name);
+    armv7bridge::register_class(objc_name.c_str(), super_name.c_str(), size, meta,
+                                sels.empty() ? nullptr : sels.data(), imps.empty() ? nullptr : imps.data(),
+                                static_cast<int>(sels.size()));
+    if (!csels.empty() && armv7bridge::register_class_meta)
+        armv7bridge::register_class_meta(objc_name.c_str(), csels.data(), cimps.data(), static_cast<int>(csels.size()));
+    const uint32_t class_size = mem32(meta + 0x24, &ok);
+    std::printf("[armv7] dynamic swift class %s at 0x%08x registered (classSize 0x%x, size 0x%x, super %s, %zu methods)\n",
+                objc_name.c_str(), meta, ok ? class_size : 0u, size, super_name.c_str(), sels.size());
+    return true;
+}
+
 void scan_classes(const Image& img) {
     const Section* list = nullptr;
     for (const Section& s : img.sections)
@@ -5297,6 +6032,7 @@ void scan_classes(const Image& img) {
     if (!list || !list->size) return;
     std::vector<ClassRec> recs;
     std::unordered_map<uint32_t, size_t> by_guest_cls;
+    unsigned swift_meta_total = 0, swift_meta_mapped = 0, swift_meta_zero = 0, shown_meta = 0;
     const uint32_t base = img.base_addr + (list->addr - img.min_vm);
     for (uint32_t i = 0; i + 4 <= list->size; i += 4) {
         bool ok = true;
@@ -5384,6 +6120,41 @@ void scan_classes(const Image& img) {
         if (ok && (inst_size < 8 || inst_size > 8192))
             std::printf("[armv7] class %s reports instance size 0x%x\n", objc_name.c_str(), inst_size);
         rec.size = ok && inst_size >= 8 && inst_size <= 8192 ? inst_size : 8;
+        // Swift metadata completeness, measured on the image's own block. ClassMetadata places the vtable right after
+        // `ivarDestroyer` at +0x30, so slot 0 lives at +0x34; `classSize` (+0x24) is where the record says it ends.
+        // A block that is shorter than classSize, or whose first slot reads 0 while it declares a vtable, is a
+        // `ldr r2, [metadata, #0x34]; blx r2` that will branch into the null page. Report it here, by class name, rather
+        // than letting it surface as an unexplained jump to 0. Nothing is rewritten: the record belongs to the image and
+        // is mapped from it verbatim (only the generic path allocates a copy), so a zero slot here is real data.
+        if ((data & 1u) != 0) {
+            const uint32_t class_size = ok ? mem32(cls + 0x24, &ok) : 0u;
+            ++swift_meta_total;
+            if (ok && class_size >= 0x38 && in_regions(cls, class_size)) {
+                ++swift_meta_mapped;
+                uint32_t slots = (class_size - 0x34) / 4u;
+                if (slots > 32) slots = 32;
+                uint32_t zero = 0;
+                for (uint32_t k = 0; k < slots; ++k) {
+                    bool zok = true;
+                    if (mem32(cls + 0x34 + k * 4u, &zok) == 0 && zok) ++zero;
+                }
+                if (zero && shown_meta < 8) {
+                    ++shown_meta;
+                    ++swift_meta_zero;
+                    std::printf("[armv7] metadata %s at 0x%08x: classSize 0x%x, %u of %u vtable slots at +0x34 read 0%s\n",
+                                objc_name.c_str(), cls, class_size, zero, slots,
+                                zero == slots ? " (no vtable: only a trailing-zero record is expected here)" : "");
+                } else if (zero) {
+                    ++swift_meta_zero;
+                }
+            } else if (ok && class_size >= 0x38) {
+                if (shown_meta < 8) {
+                    ++shown_meta;
+                    std::printf("[armv7] metadata %s at 0x%08x: classSize 0x%x runs past mapped memory (truncated record)\n",
+                                objc_name.c_str(), cls, class_size);
+                }
+            }
+        }
         by_guest_cls.emplace(cls, recs.size());
         recs.push_back(std::move(rec));
     }
@@ -5458,6 +6229,9 @@ void scan_classes(const Image& img) {
             armv7bridge::register_class_meta(r.objc_name.c_str(), r.csels.data(), r.cimps.data(),
                                              static_cast<int>(r.csels.size()));
     }
+    if (swift_meta_total)
+        std::printf("[armv7] swift metadata: %u classes, %u with the whole classSize mapped, %u with a zero +0x34 slot\n",
+                    swift_meta_total, swift_meta_mapped, swift_meta_zero);
     std::printf("[armv7] guest classes: %zu", g_classes.size());
     int shown = 0;
     for (const auto& kv : g_classes)
@@ -5568,10 +6342,16 @@ static void report_guest_context(const Cpu& c) {
 // A message answered in host code must give the guest back the stack pointer it was called with: the caller's frame is
 // still live below it, so a handler that leaves sp higher makes the next callee push over that frame's saved return
 // address. Name the selector when it happens, instead of leaving the damage to surface as a branch into data.
+// Host-originated TextKit notifications that were deferred while a guest send or a guest construction path was on the
+// stack are delivered here, at the outermost host->guest boundary: by then the guest's own initializer has returned and
+// the stored properties its `processEditing` override force-unwraps actually hold their values.
+static void maybe_flush_text_notifications();   // defined below send_preserving_sp's helpers
+
 static void send_preserving_sp(Cpu& c, bool super2) {
     const uint32_t sp = c.r[13];
     const uint32_t sel = c.r[1];
     handle_message_send(c, super2);
+    maybe_flush_text_notifications();
     if (c.r[13] != sp) {
         static std::atomic<int> noted{0};
         if (noted.fetch_add(1) < 12)
@@ -5579,6 +6359,15 @@ static void send_preserving_sp(Cpu& c, bool super2) {
                         sel ? guest_cstr(static_cast<uint32_t>(sel), 96).c_str() : "(no selector)", c.r[13], sp,
                         c.r[0], c.r[15]);
     }
+}
+
+static void maybe_flush_text_notifications() {
+    // Only at a real host boundary: a msgSend stub handled while the interpreter is stepping guest code is *inside* the
+    // guest's own initializer chain, and delivering `processEditing` there is what made the guest read its own
+    // still-nil stored property (+0x28) and take the udf at guest 0x100db2a4 (lr=0x100da72c, r0=0x28,
+    // r11=0x5001a218). Deferring is what the queue is for; the delivery happens when no guest frame is executing.
+    if (g_in_guest_step || !g_guest_calls.empty() || !armv7bridge::flush_text_notifications) return;
+    armv7bridge::flush_text_notifications();
 }
 
 // A stub handler answers with r0 and must leave the guest's callee-saved registers exactly as it found them. Several
@@ -5657,6 +6446,7 @@ uint64_t call_guest_method(uint64_t imp, uint64_t self, uint64_t sel, const uint
                 std::printf("[armv7] no free call stack slot for imp=0x%08x (depth %u, all %u slots live)\n",
                             static_cast<uint32_t>(imp), depth, kStackSlots);
             g_guest_calls.pop_back();
+    maybe_flush_text_notifications();
             return 0;
         }
         outer_slot_base = g_call_slot_base;
@@ -5675,6 +6465,7 @@ uint64_t call_guest_method(uint64_t imp, uint64_t self, uint64_t sel, const uint
                             static_cast<uint32_t>(imp), g_live_call_count, kMaxLiveCalls);
             release_stack_slot(owned_slot);
             g_guest_calls.pop_back();
+    maybe_flush_text_notifications();
             return 0;
         }
         {
@@ -6071,6 +6862,7 @@ uint64_t call_guest_method(uint64_t imp, uint64_t self, uint64_t sel, const uint
         report_guest_context(c);
     }
     g_guest_calls.pop_back();
+    maybe_flush_text_notifications();
     g_call_slot_base = outer_slot_base;
     g_call_entry_sp = outer_entry_sp;
     g_current_call = outer_call_id;
@@ -6144,7 +6936,18 @@ bool handle_swift_runtime(Cpu& cpu) {
             }
         }
         const uint32_t args_bytes = num_args * 4;
-        const uint32_t total = size + prefix_size + 0xc + args_bytes + 0x6c;   // + room for the metaclass the template describes
+        // Never copy less than the template's own classSize. ClassMetadata puts the vtable right after `ivarDestroyer`
+        // (+0x30), so slot 0 lives at +0x34; a copy bounded by a smaller MetadataSize left those slots zero in the new
+        // block, which is exactly the `ldr r2, [metadata, #0x34]; blx r2` jump into the null page - here on a synthesized
+        // record instead of an image one. The extra bytes are read from the template inside a mapped image, so a larger
+        // bound can only add real template words.
+        uint32_t copy_size = size;
+        {
+            bool cok = true;
+            const uint32_t tpl_class_size = mem32(pattern + kGenericMetaTemplateOffset + 0x24, &cok);
+            if (cok && tpl_class_size > copy_size && tpl_class_size <= 0x1000u) copy_size = tpl_class_size;
+        }
+        const uint32_t total = copy_size + prefix_size + 0xc + args_bytes + 0x6c;   // + room for the metaclass the template describes
         const uint32_t base = ok ? guest_bump_alloc(total) : 0;
         if (base) {
             store32(base + args_bytes + 8, num_args, &ok);
@@ -6155,7 +6958,7 @@ bool handle_swift_runtime(Cpu& cpu) {
             // the field-offset vector) is a vmaddr and has to move with the image slide. Copying them verbatim left the
             // instantiated class's vtable slots pointing at 0x9xxxx, which is not mapped in the guest at all - the
             // "vtable slots do not resolve to the app's implementations" half of the root cause.
-            for (uint32_t i = 0; i + 4 <= size; i += 4) {
+            for (uint32_t i = 0; i + 4 <= copy_size; i += 4) {
                 uint32_t w = mem32(pattern + kGenericMetaTemplateOffset + i, &ok);
                 if (w >= 0x4000u && w < 0x130000u) w += 0xfffc000u;
                 store32(base + 0xc + args_bytes + prefix_size + i, w, &ok);
@@ -6214,10 +7017,14 @@ bool handle_swift_runtime(Cpu& cpu) {
         if (!metadata) {
             // The creator needs more of the runtime than we can honour; a template copy still yields a usable record
             // with the right kind and descriptor, which is all the uniquing caller needs.
-            const uint32_t size = mem32(pattern + 4, &ok);
+            uint32_t size = mem32(pattern + 4, &ok);
             const uint32_t address_point = mem16(pattern + 0xa, &ok);
             const uint32_t nargs = mem16(pattern + 8, &ok);
             const uint32_t args_bytes = nargs * 4;
+            // Same rule as the allocator above: never copy less than the template's classSize, or the block's vtable
+            // slots (metadata + 0x34) come out zero and a `blx` through one lands in the null page.
+            const uint32_t tpl_class_size = mem32(pattern + kGenericMetaTemplateOffset + 0x24, &ok);
+            if (ok && tpl_class_size > size && tpl_class_size <= 0x1000u) size = tpl_class_size;
             const uint32_t base = ok ? guest_bump_alloc(size + 0xc + args_bytes) : 0;
             if (base) {
                 for (uint32_t i = 0; i + 4 <= size; i += 4)
@@ -6362,6 +7169,60 @@ static uint64_t image_content_hash(const std::vector<uint8_t>& bytes) {
     return h;
 }
 
+// Places a mapping at exactly `at` or reports failure: a side image must not drift to whatever address a plain mmap
+// happens to choose, because its own fixups have already been computed against the base we report.
+bool map_exact(uint32_t at, uint32_t span, void** out) {
+    void* p = mmap(reinterpret_cast<void*>(static_cast<uintptr_t>(at)), span, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    if (p == MAP_FAILED) {
+        p = mmap(reinterpret_cast<void*>(static_cast<uintptr_t>(at)), span, PROT_READ | PROT_WRITE,
+                 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED) return false;
+        if (reinterpret_cast<uintptr_t>(p) != at) { munmap(p, span); return false; }
+    } else if (reinterpret_cast<uintptr_t>(p) != at) {
+        munmap(p, span);
+        return false;
+    }
+    *out = p;
+    return true;
+}
+
+// A side image needs a free window below 4 GB that misses everything the loader already owns.
+//
+// The placement used to walk a fixed 0x10000000 stride from 0x21000000, so the third overlay asked for 0x41000000 -
+// inside the guest heap window (0x40000000 + 64 MB) - the fourth for 0x51000000, which is the host runtime's object
+// arena, and every later one fell through to map_fixed's plain-mmap fallback, which answers above 4 GB and fails. In a
+// Calculator run that meant only libswiftFoundation and libswiftUIKit loaded: libswiftCoreGraphics (CGFloat's type
+// metadata and its `Comparable` witness table), libswiftObjectiveC, libswiftDarwin and libswiftDispatch were missing,
+// so `__TWPV12CoreGraphics7CGFloatSs10ComparableS_` bound to a loader code stub and `ldr r5, [r1, #4]; blx r5` read a
+// zero slot and branched into the null page. Candidate windows are therefore checked against the mapped regions and
+// against the host arena, and each is mapped at its exact address or skipped.
+bool map_side_span(uint32_t span, uint32_t preferred, void** out) {
+    auto free_window = [&](uint32_t at) {
+        if (!at || at + span > 0x80000000u) return false;
+        for (const Region& r : g_regions)
+            if (at < r.hi && r.lo < at + span) return false;
+        if (at < 0x60000000u && at + span > 0x50000000u) return false;   // host object arena
+        return true;
+    };
+    if (free_window(preferred) && map_exact(preferred, span, out)) return true;
+    struct Range { uint32_t lo, hi; };
+    static const Range kRanges[] = {
+        {0x22000000u, 0x2f000000u},   // between libswiftCore and the stub page
+        {0x62000000u, 0x6f000000u},   // above the host arena, below the guest stack
+        {0x74000000u, 0x7f000000u},   // above the guest stack window
+    };
+    for (const Range& rg : kRanges)
+        for (uint32_t at = rg.lo; at + span <= rg.hi; at += 0x01000000u)
+            if (free_window(at) && map_exact(at, span, out)) return true;
+    // Last resort: any address, but only accept one below 4 GB (a 32-bit guest cannot name anything else).
+    void* p = mmap(nullptr, span, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) return false;
+    if (reinterpret_cast<uintptr_t>(p) + span > 0x100000000ull) { munmap(p, span); return false; }
+    *out = p;
+    return true;
+}
+
 bool load_side_image(const char* path, uint32_t hint, std::vector<uint8_t>& store, Image& img) {
     std::FILE* f = std::fopen(path, "rb");
     if (!f) return false;
@@ -6388,7 +7249,10 @@ bool load_side_image(const char* path, uint32_t hint, std::vector<uint8_t>& stor
     }
     const uint32_t span = (img.span + kPage - 1) & ~(kPage - 1);
     void* map = nullptr;
-    if (!map_fixed(hint, span, &map)) return false;
+    if (!map_side_span(span, hint, &map)) {
+        std::fprintf(stderr, "[armv7] no free window below 4 GB for %s (span 0x%x)\n", path, span);
+        return false;
+    }
     img.base = static_cast<uint8_t*>(map);
     img.base_addr = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(map));
     for (const Segment& s : img.segments) {
@@ -6399,6 +7263,7 @@ bool load_side_image(const char* path, uint32_t hint, std::vector<uint8_t>& stor
     g_regions.push_back({img.base_addr, img.base_addr + span, "side"});
     add_code_segments(img);
     for (const auto& kv : img.defined) g_extern.emplace(kv.first, img.base_addr + (kv.second - img.min_vm));
+    dump_stub_map();
     std::printf("[armv7] runtime image %s at 0x%08x, %zu exports, %zu stubs\n", path, img.base_addr,
                 img.defined.size(), img.stub_names.size());
     g_side_by_content.emplace(image_content_hash(store), img.base_addr);
@@ -6514,6 +7379,19 @@ int run_image(uint8_t* data, size_t size, const char* path) {
     // boundary as its own address only when that address is inside one of these regions and as a minted handle
     // otherwise. This is not a frame, sp or stop rule; nothing here inspects the guest's execution state.
     app::set_guest_address_predicate([](uint32_t a) { return region_at(a) != nullptr; });
+    // Guest-visible C strings: the host string model copies its UTF-8 bytes here instead of handing the guest a
+    // host-heap pointer it cannot read.
+    if (app_set_guest_alloc) {
+        app_set_guest_alloc(+[](uint32_t n) -> uint32_t {
+            const uint32_t need = (n + 7u) & ~7u;
+            if (g_heap_used + need > kHeapSize) return 0;
+            const uint32_t base = g_heap_base + g_heap_used;
+            g_heap_used += need;
+            bool ok = true;
+            for (uint32_t i = 0; i < need; i += 4) store32(base + i, 0, &ok);
+            return base;
+        });
+    }
     app::set_guest_u32_reader([](uint32_t a, uint32_t* out) {
         bool ok = true;
         const uint32_t v = mem32(a, &ok);
@@ -6549,6 +7427,15 @@ int run_image(uint8_t* data, size_t size, const char* path) {
             // guest abandoned it with a stack slot holding an object pointer. Answer it here, as the stub does.
             static const char* const kModelledNames[] = {"_swift_getExistentialTypeMetadata", "_swift_once",
                                                          "_swift_allocObjectWithTask",
+                                                         // The app's buffer factory binds to the bundled runtime's export,
+                                                         // whose slow allocator answers 0 in this process; the modelled
+                                                         // answer is the arena buffer with its two-word HeapObject
+                                                         // header (isa + refCount = 1).
+                                                         "_swift_bufferAllocate",
+                                                         // The app binds malloc_size to the bundled runtime's own
+                                                         // export; it must answer the same sizes the modelled
+                                                         // allocators recorded, not 0.
+                                                         "_swift_malloc_size", "_malloc_size",
                                                          // The bundled runtime answers this through its
                                                          // Lazy<MetadataCache<ObjCClassCacheEntry>>, which is C++
                                                          // (std::__call_once, llvm::function_ref, ConcurrentMap) and
@@ -6604,7 +7491,9 @@ int run_image(uint8_t* data, size_t size, const char* path) {
     // Additional runtime images: LOADER_ARMV7_DYLIBS is a ':'-separated list of dylibs the Swift overlay needs
     // (Foundation, ObjectiveC, ...). Each gets its own base below 4 GB and their exports bind app imports.
     if (const char* extra = std::getenv("LOADER_ARMV7_DYLIBS"); extra && *extra) {
-        uint32_t next_hint = 0x21000000u;
+        // Preferred windows only: map_side_span moves an image that would land on the heap, the host object arena or
+        // another image, instead of letting the whole overlay fail to load (see the comment on map_side_span).
+        uint32_t next_hint = 0x22000000u;
         std::string list(extra);
         size_t at = 0;
         while (at <= list.size()) {
@@ -6614,11 +7503,10 @@ int run_image(uint8_t* data, size_t size, const char* path) {
             if (one.empty()) continue;
             std::vector<uint8_t> store;
             Image extra_img;
-            // Each extra dylib takes the next 0x10000000 window. A failed load used to leave the hint untouched, so
-            // one occupied window (the first one sits right after libswiftCore's span) failed all eight overlays with
-            // the same address; advance before trying so the remaining images still get distinct bases.
+            // Each extra dylib asks for the next window; the placer skips windows that are already owned, so a
+            // collision costs one candidate instead of the whole overlay.
             const uint32_t hint = next_hint;
-            next_hint += 0x10000000u;
+            next_hint += 0x01000000u;
             if (!load_side_image(one.c_str(), hint, store, extra_img)) {
                 std::fprintf(stderr, "[armv7] could not load %s (base hint 0x%08x)\n", one.c_str(), hint);
                 continue;

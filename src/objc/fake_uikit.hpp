@@ -1138,10 +1138,64 @@ inline uint64_t info_dictionary() {
 
 inline bool string_message(CallFrame& frame, FakeObjcObj* s, const std::string& sel) {
     std::string a;
+    // LOADER_STRING_TRACE: name every string selector the modelled Foundation/UIKit answers, with the receiver and its
+    // current length, so an empty value handed to the guest is attributed to the selector that produced it.
+    if (std::getenv("LOADER_STRING_TRACE")) {
+        static int tn = 0;
+        if (tn++ < 300 && (sel == "UTF8String" || sel == "length" || sel == "text" || sel == "description" ||
+                           sel == "stringValue" || sel == "initWithBytes:length:encoding:")) {
+            std::printf("[str] sel=%s recv=%p cur_len=%zu\n", sel.c_str(), static_cast<void*>(s),
+                        s ? s->s.size() : 0);
+        }
+    }
     // initializers fill the string allocated by +[NSString alloc]
     if (sel == "initWithBytes:length:encoding:" || sel == "initWithBytesNoCopy:length:encoding:freeWhenDone:") {
         const char* b = reinterpret_cast<const char*>(frame.x[2]);
-        s->s.assign(b ? b : "", b ? frame.x[3] : 0);
+        // The length argument counts *code units*, not bytes: NSUnicodeStringEncoding/NSUTF16* count 16-bit units
+        // and NSUTF32* count 32-bit ones. Taking the caller's unit count as a byte count truncated every bridged
+        // string to half (or a quarter) of its bytes, and a legitimate unit count of 0 produced the empty string a
+        // guest then reads as an empty Swift `_StringCore` (flags 4, start = the empty-string constant, count 0).
+        const uint64_t unit_count = frame.x[3];
+        const uint64_t enc = frame.x[4] & 0xFFFFu;
+        size_t byte_count = static_cast<size_t>(unit_count);
+        switch (enc) {
+            case 10:        // NSUnicodeStringEncoding
+            case 0x0100:    // NSUTF16StringEncoding
+            case 0x8c00:    // NSUTF16BigEndianStringEncoding
+            case 0x8c01:    // NSUTF16LittleEndianStringEncoding
+                byte_count = static_cast<size_t>(unit_count) * 2; break;
+            case 0x0c00:    // NSUTF32StringEncoding
+            case 0x0c01:    // NSUTF32BigEndianStringEncoding
+            case 0x10000100: // NSUTF32LittleEndianStringEncoding (as an NSUInteger)
+                byte_count = static_cast<size_t>(unit_count) * 4; break;
+            default: break;
+        }
+        if (!b) {
+            s->s.clear();
+        } else if (byte_count == static_cast<size_t>(unit_count)) {
+            s->s.assign(b, byte_count);
+        } else {
+            // UTF-16/32 source: decode to the UTF-8 form this model exposes through -UTF8String.
+            s->s.clear();
+            if (byte_count == static_cast<size_t>(unit_count) * 2) {
+                for (size_t i = 0; i < static_cast<size_t>(unit_count); ++i) {
+                    const auto lo = static_cast<unsigned char>(b[2 * i]);
+                    const auto hi = static_cast<unsigned char>(b[2 * i + 1]);
+                    uint32_t cu = enc == 0x8c00 ? ((lo << 8) | hi) : ((hi << 8) | lo);
+                    if (enc == 0x0100 || enc == 10) cu = (hi << 8) | lo;
+                    if (cu < 0x80) {
+                        s->s.push_back(static_cast<char>(cu));
+                    } else if (cu < 0x800) {
+                        s->s.push_back(static_cast<char>(0xC0 | (cu >> 6)));
+                        s->s.push_back(static_cast<char>(0x80 | (cu & 0x3F)));
+                    } else {
+                        s->s.push_back(static_cast<char>(0xE0 | (cu >> 12)));
+                        s->s.push_back(static_cast<char>(0x80 | ((cu >> 6) & 0x3F)));
+                        s->s.push_back(static_cast<char>(0x80 | (cu & 0x3F)));
+                    }
+                }
+            }
+        }
         frame.ret_x0 = frame.x[0];
         return true;
     }

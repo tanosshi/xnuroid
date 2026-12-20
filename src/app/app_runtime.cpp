@@ -107,6 +107,7 @@ struct RClass {
     std::unordered_set<std::string> proto_names;  // native conformances
     std::atomic<Cache*> cache{nullptr};
     std::atomic<int> init_state{0};               // 0 none, 1 running, 2 done
+    std::atomic<int> swift_realized{0};           // 0 not yet, 1 running, 2 done (see realize_swift_class)
     pthread_t init_thread{};
     uintptr_t ro = 0;                             // guest class_ro_t
     // .cxx_construct of each class from the root down / .cxx_destruct from this class up (C++ ivars, ARC ivars)
@@ -580,6 +581,36 @@ bool has_header(id o) {
     uint32_t m = hdr(o)->magic;
     return m == kObjMagic || m == kClsMagic;
 }
+// The Ext slot is only dereferenced when it holds a canonical, aligned pointer inside the process's own address range.
+// A guest 32-bit word (0x5001xxxx) or a TBI-tagged garbage value in that slot otherwise reached dynamic_cast, whose
+// type_info walk read the value as a vtable and faulted inside libc++abi (x8 = 0xb40001c8d35efc08 in the crash dump).
+namespace {
+struct SideKey { id o; const void* type; };
+}  // namespace
+
+static std::unordered_map<id, std::unordered_map<const void*, Ext*>> g_ext_side;
+Ext* ext_side_find(id o, const void* type) {
+    auto it = g_ext_side.find(o);
+    if (it == g_ext_side.end()) return nullptr;
+    auto jt = it->second.find(type);
+    return jt == it->second.end() ? nullptr : jt->second;
+}
+Ext* ext_side(id o, const void* type, Ext* (*make)()) {
+    if (Ext* have = ext_side_find(o, type)) return have;
+    Ext* e = make();
+    g_ext_side[o][type] = e;
+    return e;
+}
+
+Ext* ext_checked(id o) {
+    if (!o || !has_header(o)) return nullptr;
+    Ext* e = ext_slot(o);
+    const uintptr_t p = reinterpret_cast<uintptr_t>(e);
+    if (!p) return nullptr;
+    if ((p & 7) || p < 0x10000 || p >= (1ull << 48)) return nullptr;
+    return e;
+}
+
 // Swift class metadata's destructor slot (class[-0x10]). Reached from _swift_release_dealloc once a refcount hits
 // zero: release this runtime's instances, ignore classes (immortal), and never fall through to arbitrary memory.
 extern "C" void app_swift_objc_destroy_trap(void* obj) {
@@ -703,6 +734,14 @@ id alloc_extra(Class c, size_t extra) {
                         isa_slot == static_cast<uint32_t>(reinterpret_cast<uintptr_t>(o->isa)) ? "" : " MISMATCH",
                         r ? (r->swift ? "swift" : "objc-ro") : "none",
                         ro_start, static_cast<uint32_t>(size) - ro_start, size);
+            // Ivatar watch selected by class name and field offset: arm the interpreter's store watch at this instance's
+            // slot so the write (or its absence) for that field is reported in the same run that minted the handle.
+            if (app_armv7_arm_ivar_watch && r) {
+                const char* wc = std::getenv("LOADER_WATCH_CLASS");
+                const char* wo = std::getenv("LOADER_WATCH_IVAR");
+                if (wc && *wc && wo && *wo && r->name.find(wc) != std::string::npos)
+                    app_armv7_arm_ivar_watch(handle + static_cast<uint32_t>(std::strtoul(wo, nullptr, 16)));
+            }
         }
     }
         // Read-only diagnostic: the guest class object this instance carries as its isa, its class_ro_t, and the ivar
@@ -1312,20 +1351,44 @@ extern "C" IMP app_lookup_c(id obj, SEL s) {
 }
 
 // objc_super { receiver, current_class }: search starts at current_class's superclass
+// An initializer always hands its receiver back; ObjC and Swift both read the result as `self`. When a superclass has
+// no implementation, answering the message with nil turns `super.init(...)` into a nil self, which the guest then
+// dereferences (seen as a fault at [self + offset] inside a Swift initializer while a storyboard nib instantiated).
+// `init`, `initWith...` and the ObjC-style `initWith...:` all follow that rule, and returning the receiver is also
+// what the fakes do for every initializer they do implement.
+extern "C" id app_self_imp(id self, SEL) { return self; }
+static bool init_selector(SEL s) {
+    const char* n = reinterpret_cast<const char*>(s);
+    return n && (std::strcmp(n, "init") == 0 || std::strncmp(n, "initWith", 8) == 0);
+}
+static IMP super_fallback(SEL s) {
+    return init_selector(s) ? reinterpret_cast<IMP>(&app_self_imp) : nil_imp();
+}
+
 extern "C" IMP app_lookup_super2_c(uintptr_t* sup, SEL s) {
     RClass* r = rc_of_class(static_cast<Class>(sup[1]));
-    if (!r) return nil_imp();
+    // Swift reaches `super` through objc_msgSendSuper2 with the class from _swift_getObjectType, and that is a guest
+    // metadata address rather than a host class record, so rc_of_class can fail to name it. The receiver's own class
+    // is the right answer then: the message has to start above the class that defined the initializer, and the object
+    // knows that class even when the pointer the compiler passed does not resolve.
+    if (!r) r = receiver_class(reinterpret_cast<id>(sup[0]));
+    if (!r) return super_fallback(s);
     RClass* start = r->super;
-    if (!start) return nil_imp();
+    if (!start) return super_fallback(s);
     if (IMP imp = cache_find(start, s)) return imp;
-    return slow_lookup(start, s, reinterpret_cast<id>(sup[0]), true);
+    IMP imp = slow_lookup(start, s, reinterpret_cast<id>(sup[0]), true);
+    if (imp == nil_imp()) imp = super_fallback(s);
+    return imp;
 }
 
 extern "C" IMP app_lookup_super_c(uintptr_t* sup, SEL s) {
     RClass* r = rc_of_class(static_cast<Class>(sup[1]));
-    if (!r) return nil_imp();
+    if (!r) r = receiver_class(reinterpret_cast<id>(sup[0]));
+    if (!r) return super_fallback(s);
     if (IMP imp = cache_find(r, s)) return imp;
-    return slow_lookup(r, s, reinterpret_cast<id>(sup[0]), true);
+    IMP imp = slow_lookup(r, s, reinterpret_cast<id>(sup[0]), true);
+    if (imp == nil_imp()) imp = super_fallback(s);
+    return imp;
 }
 
 extern "C" id app_take_forward_target() { id t = t_forward_target; t_forward_target = nullptr; return t; }
@@ -2422,7 +2485,62 @@ static uintptr_t guest_metadata_handle(uintptr_t c) {
 
 static void* swift_get_object_type(id o) {
     return reinterpret_cast<void*>(guest_metadata_handle(o ? reinterpret_cast<uintptr_t>(class_of(o)) : 0));
-}static void* swift_objc_class_metadata(void* metadata) {
+}// A guest Swift class is realized the first time the app asks for its metadata: Swift's class descriptor carries an
+// accessor whose job is to run the class's metadata initializer, and that initializer calls
+// swift_updateClassMetadata2, which fills the class's `field offset` globals. The loader builds its own class object
+// from class_ro_t and used to answer this question by handing the guest its class back untouched, so the initialization
+// never ran: the globals stayed zero, and the app's own initializers stored fields over the object's metadata word
+// (10.0 at offset 0 -- the `isa & _swift_isaMask` fault at image+0x6908). Run the guest's accessor once per class
+// instead of inventing a layout: the offsets then come from the guest itself.
+// The guest hands back a class object that lives in the app image, so it has to be named through that image's own
+// class_ro_t (data word at +0x20, name at +0x18) rather than through the loader's 32-bit guest mirror, which only
+// holds the low half of a host handle.
+static RClass* class_for_guest_metadata(uintptr_t guest) {
+    if (guest < g_img_lo || guest + 0x28 > g_img_hi) return nullptr;
+    const uintptr_t data = *reinterpret_cast<const uintptr_t*>(guest + 0x20) & ~static_cast<uintptr_t>(7);
+    if (data < g_img_lo || data + 0x20 > g_img_hi) return nullptr;
+    const uintptr_t namep = *reinterpret_cast<const uintptr_t*>(data + 24);
+    if (namep < g_img_lo || namep >= g_img_hi) return nullptr;
+    std::lock_guard<std::recursive_mutex> l(g_rt);
+    auto it = by_name().find(reinterpret_cast<const char*>(namep));
+    return it == by_name().end() ? nullptr : it->second;
+}
+
+static void realize_swift_class(uintptr_t guest_meta) {
+    if (!guest_meta || guest_meta < g_img_lo || guest_meta + 0x48 > g_img_hi) return;
+    RClass* r = class_for_guest_metadata(guest_meta);
+    if (!r || !r->swift) return;
+    // One attempt per class. The value that stays at 1 is the accessor asking for the class's metadata again while it
+    // is being built, which must not recurse.
+    if (r->swift_realized.exchange(1) != 0) return;
+    // Swift's ClassMetadata keeps the ClassDescriptor pointer at +0x40, and the descriptor's accessor is the relative
+    // pointer at +0x0C. Both must land inside the app image; anything else means the words in hand are not Swift's
+    // class metadata, and calling them would be a wild branch.
+    uintptr_t accessor = 0;
+    const uintptr_t desc = *reinterpret_cast<const uintptr_t*>(guest_meta + 0x40);
+    if (desc >= g_img_lo && desc + 0x10 <= g_img_hi) {
+        const int32_t rel = *reinterpret_cast<const int32_t*>(desc + 0x0C);
+        const uintptr_t fn = desc + 0x0C + static_cast<intptr_t>(rel);
+        if (fn >= g_img_lo && fn < g_img_hi) accessor = fn;
+    }
+    if (accessor) {
+        if (std::getenv("LOADER_TRACE_CLASS"))
+            log("swift realize: %s metadata=%p accessor=%p", r->name.c_str(), reinterpret_cast<void*>(guest_meta),
+                reinterpret_cast<void*>(accessor));
+        reinterpret_cast<void (*)()>(accessor)();
+    } else if (std::getenv("LOADER_TRACE_CLASS")) {
+        log("swift realize: %s metadata=%p descriptor=%p (no accessor in image)", r->name.c_str(),
+            reinterpret_cast<void*>(guest_meta), reinterpret_cast<void*>(desc));
+    }
+    r->swift_realized.store(2);
+}
+
+static void* swift_objc_class_metadata(void* metadata) {
+    if (std::getenv("LOADER_TRACE_CLASS")) {
+        static std::atomic<int> traced{0};
+        if (traced.fetch_add(1) < 40) log("swift metadata request: %p", metadata);
+    }
+    realize_swift_class(reinterpret_cast<uintptr_t>(metadata));
     return reinterpret_cast<void*>(guest_metadata_handle(reinterpret_cast<uintptr_t>(metadata)));
 }
 
@@ -2563,9 +2681,20 @@ extern "C" void* app_guard_swift_retain(void* p) {
     const uintptr_t v = reinterpret_cast<uintptr_t>(p);
     if (!v) return nullptr;
     if (is_opaque(p)) return p;
+    // A value that does not point at mapped memory is not an object at all (the app hands the runtime small integers
+    // and tagged words): the real swift_retain would mask it to zero and fault loading the refcount at [0]. Nothing to
+    // count, so answer with the value unchanged, the way an opaque object is answered.
+    if (!addr_mapped(p)) return p;
     if (v & kBridgeBits) return reinterpret_cast<void*>(retain(reinterpret_cast<id>(v & ~kBridgeBits)));
     bool cls = false;
     if (is_our_swift_object(p, &cls)) return cls ? p : reinterpret_cast<void*>(retain(reinterpret_cast<id>(p)));
+    // An object whose isa is one of the loader's 32-bit class handles is one of ours even when it lives on the guest
+    // heap (guest code allocating an NSObject, say): its reference count is the header this loader maintains, not the
+    // Swift runtime's side table.
+    if (addr_mapped(p)) {
+        const uintptr_t isa = *reinterpret_cast<const uintptr_t*>(p);
+        if (isa && isa < 0x100000000ull) return reinterpret_cast<void*>(retain(reinterpret_cast<id>(p)));
+    }
     return g_tramp_swift_retain ? reinterpret_cast<void* (*)(void*)>(g_tramp_swift_retain)(p) : p;
 }
 extern "C" void* app_guard_swift_release(void* p) {
@@ -2585,14 +2714,51 @@ extern "C" void* app_guard_swift_release(void* p) {
         if (!cls) release(reinterpret_cast<id>(p));
         return nullptr;
     }
+    // Same for a guest-heap instance of a loader class: releasing it through the Swift runtime would reach
+    // _swift_release_dealloc, which branches to the class metadata's dealloc slot (metadata[-16]) and lands on 0
+    // because a 32-bit class handle carries no Swift metadata.
+    {
+        const uintptr_t isa = *reinterpret_cast<const uintptr_t*>(p);
+        if (isa && isa < 0x100000000ull) { release(reinterpret_cast<id>(p)); return nullptr; }
+    }
     return g_tramp_swift_release ? reinterpret_cast<void* (*)(void*)>(g_tramp_swift_release)(p) : nullptr;
 }
+// Loading an `unowned` reference makes the Swift runtime validate the object through its class metadata: it reads the
+// isa and branches to the word at metadata[-16]. An object of one of the loader's bridged/fake classes has a 32-bit
+// class handle there rather than real metadata, so that branch lands on 0 (this was the null-pc fault right after the
+// first frame). A bridged ObjC object has no Swift unowned side table to check, so the check has nothing to do for it;
+// anything the runtime does own metadata for still goes through the real implementation.
+static void* g_tramp_unowned_check = nullptr;
+extern "C" void app_guard_swift_unowned_check(void* p) {
+    if (!p) return;
+    if (is_opaque(p)) return;
+    bool cls = false;
+    if (is_our_swift_object(p, &cls)) return;
+    // The runtime validates through the class metadata: it reads the isa and branches to metadata[-16]. Both a guest-
+    // heap instance of a loader class (isa = a 32-bit class handle) and a guest Swift class (synthetic metadata in the
+    // image) leave that word zero, which is the null pc this fault came from. Validate only an object whose metadata
+    // actually carries a Swift unowned hook; the real implementation still runs for everything else.
+    if (addr_mapped(p)) {
+        const uintptr_t isa = *reinterpret_cast<const uintptr_t*>(p);
+        // 32-bit values are the loader's own class handles (the guest heap they live in is mapped, so address checks
+        // alone do not tell them apart from real metadata).
+        if (isa < 0x100000000ull) return;
+        const uintptr_t hook_at = isa - 0x10;
+        if (!addr_mapped(reinterpret_cast<const void*>(hook_at))) return;
+        if (*reinterpret_cast<const uintptr_t*>(hook_at) == 0) return;
+    }
+    if (g_tramp_unowned_check) reinterpret_cast<void (*)(void*)>(g_tramp_unowned_check)(p);
+}
+
 extern "C" void app_guard_swift_dealloc(void* p) {
     bool cls = false;
     if (p && is_our_swift_object(p, &cls)) {
         if (!cls) release(reinterpret_cast<id>(p));
         return;
     }
+    // A guest-heap instance of a loader class has no Swift metadata to run: dispatching through metadata[-16] is the
+    // null pc this hook exists to prevent, so the object is left to this loader's own refcount.
+    if (p && addr_mapped(p) && *reinterpret_cast<const uintptr_t*>(p) < 0x100000000ull) return;
     if (g_tramp_swift_dealloc) reinterpret_cast<void (*)(void*)>(g_tramp_swift_dealloc)(p);
 }
 
@@ -2606,6 +2772,7 @@ static void install_swift_runtime_hooks() {
         {"swift_retain", reinterpret_cast<void*>(&app_guard_swift_retain), &g_tramp_swift_retain},
         {"swift_release", reinterpret_cast<void*>(&app_guard_swift_release), &g_tramp_swift_release},
         {"_swift_release_dealloc", reinterpret_cast<void*>(&app_guard_swift_dealloc), &g_tramp_swift_dealloc},
+        {"swift_unownedCheck", reinterpret_cast<void*>(&app_guard_swift_unowned_check), &g_tramp_unowned_check},
         {"swift_bridgeObjectRetain", reinterpret_cast<void*>(&app_guard_swift_retain), &g_tramp_bobj_retain},
         {"swift_bridgeObjectRelease", reinterpret_cast<void*>(&app_guard_swift_release), &g_tramp_bobj_release},
         {"$sSS2eeoiySbSS_SStFZ", reinterpret_cast<void*>(&app_string_equals), &g_tramp_string_eq},
@@ -2615,24 +2782,32 @@ static void install_swift_runtime_hooks() {
         if (!fn) { log("swift hook: %s not found", h.name); continue; }
         if (hook_swift_function(fn, h.guard, h.tramp)) log("swift hook: %s at %p", h.name, fn);
     }
-    // _swift_release_dealloc is not exported by name in this runtime, but its entry is a fixed offset from the module
-    // base of libswiftCore (0x4aeefc in the 6.2 Android build). Hook it so a metadata-less object cannot jump to 0.
-    if (void* retain = swift_runtime_symbol("swift_retain")) {
-        Dl_info base_info;
-        if (dladdr(retain, &base_info) && base_info.dli_fbase) {
-            void* dealloc_fn = static_cast<char*>(base_info.dli_fbase) + 0x4aeefc;
-            // Destroying dummy objects is worthless here; the only observable effect was a branch through
-            // metadata[-16] to address 0. Make the whole dealloc a `ret`: every release becomes a leak, and
-            // nothing can ever jump to 0 from it again.
-            const long page = sysconf(_SC_PAGESIZE);
-            const uintptr_t start = reinterpret_cast<uintptr_t>(dealloc_fn) & ~static_cast<uintptr_t>(page - 1);
-            if (page > 0 && mprotect(reinterpret_cast<void*>(start), static_cast<size_t>(page), PROT_READ | PROT_WRITE | PROT_EXEC) == 0) {
-                *static_cast<uint32_t*>(dealloc_fn) = 0xD65F03C0u;   // ret
-                __builtin___clear_cache(static_cast<char*>(dealloc_fn), static_cast<char*>(dealloc_fn) + 4);
-                mprotect(reinterpret_cast<void*>(start), static_cast<size_t>(page), PROT_READ | PROT_EXEC);
-                log("swift hook: swift_release_dealloc -> ret at %p", dealloc_fn);
+    // _swift_release_dealloc is not exported by name in the 6.2 Android runtime, so its entry used to be located by a
+    // fixed offset from the module base of libswiftCore (0x4aeefc, a build-specific constant). Hook it so a
+    // metadata-less object cannot jump to 0: take an exported symbol when the runtime has one, allow the offset to be
+    // overridden for another build (LOADER_SWIFT_DEALLOC_OFFSET), and only patch a slot that starts like a function.
+    // Writing the `ret` into anything else would corrupt whatever the offset actually pointed at.
+    // _swift_release_dealloc is a local symbol, so dlsym cannot name it (the "not found" line above). In every build
+    // seen it sits immediately before the exported swift_deallocClassInstance and starts with `str x15, [sp, #-0x50]!`.
+    // Find it by that prologue instead of a build-specific absolute offset: the 6.2 constant 0x4aeefc points into
+    // unrelated code in 6.3, so this hook never installed and the runtime's metadata[-16] dispatch reached a null pc.
+    if (void* anchor = swift_runtime_symbol("swift_deallocClassInstance")) {
+        void* dealloc_fn = nullptr;
+        if (const char* e = getenv("LOADER_SWIFT_DEALLOC_OFFSET")) {
+            Dl_info bi{};
+            if (dladdr(swift_runtime_symbol("swift_retain"), &bi) && bi.dli_fbase)
+                dealloc_fn = static_cast<char*>(bi.dli_fbase) + strtoull(e, nullptr, 0);
+        } else {
+            for (size_t back = 4; back <= 0x400; back += 4) {
+                const uintptr_t at = reinterpret_cast<uintptr_t>(anchor) - back;
+                if (!addr_mapped(reinterpret_cast<const void*>(at))) break;
+                if (*reinterpret_cast<const uint32_t*>(at) == 0xF81B0FEFu) { dealloc_fn = reinterpret_cast<void*>(at); break; }
             }
         }
+        if (dealloc_fn && hook_swift_function(dealloc_fn, reinterpret_cast<void*>(&app_guard_swift_dealloc), &g_tramp_swift_dealloc))
+            log("swift hook: swift_release_dealloc at %p", dealloc_fn);
+        else
+            log("swift hook: swift_release_dealloc not located");
     }
     // The app was built against Darwin's String layout, whose small-string discriminator lives in the high byte of
     // the second word (0xE0 | count). This runtime instead tests its own flag bits and then treats the words as a
@@ -2775,10 +2950,46 @@ extern "C" void* app_swift_dynamic_cast_objc_class_uncond(void* object, void* ta
 // RuntimeFunctions.def: MetadataDependency swift_updateClassMetadata2(metadata, flags, numFields, fieldTypes,
 // fieldOffsets) -- completes class field offsets. Our metadata is complete at load time, so answer "no
 // dependency" ({0,0}) instead of the terminating stub.
+// swift_updateClassMetadata2(cls, flags, numFields, fieldTypes, fieldOffsets): Swift fills the class's field-offset
+// vector here before any initializer runs. Each field starts after the superclass's instance size, rounded up to the
+// field type's alignment, and advances by its size. Answering this with a no-op (as this used to) left every offset
+// zero, and the app's own initializer then stored its first field over the object's metadata word -- the `10.0` at
+// offset 0 that made the launch sequence fault in `isa & _swift_isaMask` at image+0x6908.
 extern "C" void app_swift_update_class_metadata2(void* self, unsigned long flags, unsigned long numFields,
                                                   const void* const* fieldTypes, unsigned long* fieldOffsets) {
-    static std::once_flag once;
-    std::call_once(once, [] { fprintf(stderr, "[APP] swift_updateClassMetadata2 -> no dependencies\n"); });
+    (void)flags;
+    if (!fieldTypes || !fieldOffsets || !numFields || numFields > 256) return;
+    RClass* r = rc_of_class(reinterpret_cast<Class>(self));
+    // NSObject-derived instances begin their Swift fields after the isa word plus the loader's per-object header.
+    size_t cursor = 16;
+    if (r && r->super) cursor = r->super->inst_size ? r->super->inst_size : 16;
+    if (cursor < 8) cursor = 8;
+    for (unsigned long i = 0; i < numFields; ++i) {
+        size_t size = 8;
+        uint32_t align = 8;
+        const void* t = fieldTypes[i];
+        // A field's type metadata arrives as a pointer; the value witness table sits in the word before it and carries
+        // the layout (size at word 9, stride at 10, alignment mask in the low 16 bits of word 11). Anything unreadable
+        // keeps the 8-byte default, which is safe: the field only has to land below the next one.
+        if (t && addr_mapped(t) && addr_mapped(reinterpret_cast<const char*>(t) - sizeof(void*))) {
+            const void* vwt = *reinterpret_cast<const void* const*>(reinterpret_cast<const char*>(t) - sizeof(void*));
+            if (vwt && addr_mapped(vwt)) {
+                const uint64_t* w = reinterpret_cast<const uint64_t*>(vwt);
+                const uint64_t s = w[9];
+                if (s && s < 0x10000) size = static_cast<size_t>(s);
+                const uint32_t vwt_flags = static_cast<uint32_t>(w[11]);
+                const uint32_t mask = vwt_flags & 0xffffu;
+                align = (mask + 1u) & ~mask;
+                if (!align || (align & (align - 1)) || align > 64) align = 8;
+            }
+        }
+        cursor = (cursor + align - 1) & ~static_cast<size_t>(align - 1);
+        fieldOffsets[i] = cursor;
+        cursor += size;
+    }
+    if (std::getenv("LOADER_TRACE_CLASS"))
+        log("swift_updateClassMetadata2: %s %lu fields, instance size %zu",
+            r ? r->name.c_str() : "?", static_cast<unsigned long>(numFields), cursor);
 }
 // swift_stdlib_bridgeErrorToNSError(error, type) -> NSError: an ObjC-bridged error already is an NSError;
 // anything else is boxed into a generic NSError so the caller's error path has a valid object.
@@ -2947,6 +3158,10 @@ void register_runtime_symbols(std::unordered_map<std::string, void*>& m) {
     // ObjC-interop casting and error boxing that the Android libswiftCore does not export (see implementations above).
     r("_swift_dynamicCastObjCClass", &app_swift_dynamic_cast_objc_class);
     r("_swift_dynamicCastObjCClassUnconditional", &app_swift_dynamic_cast_objc_class_uncond);
+    // Both entry points fill a class's field-offset vector: the compiler emits initClassMetadata2 for the metadata it
+    // instantiates, and updateClassMetadata2 is the resilient-layout variant. Only the first was bound, so the app's
+    // own class layouts arrived with every offset zero and its initializers wrote fields over the object header.
+    r("_swift_initClassMetadata2", &app_swift_update_class_metadata2);
     r("_swift_updateClassMetadata2", &app_swift_update_class_metadata2);
     r("__swift_stdlib_bridgeErrorToNSError", &app_swift_bridge_error_to_nserror);
     // ObjC's own class mask (only in the arm64e runtime; bound anyway so an optional lookup never lands on a stub).

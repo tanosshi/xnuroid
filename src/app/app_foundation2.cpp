@@ -116,30 +116,106 @@ void fault_guard_disarm() {
     t_guard = nullptr;
 }
 
+static uint64_t g_fault_pc = 0, g_fault_fa = 0;
+void note_fault(uint64_t pc, uint64_t fault) { g_fault_pc = pc; g_fault_fa = fault; }
+// The signal handler walks the faulting stack while its registers are still live and hands the return addresses here,
+// because by the time the recovery point resumes (siglongjmp) that stack no longer exists. Without it a recovered fault
+// only names the pc, which inside a host shim says nothing about the caller that handed it a bad pointer.
+static uint64_t g_fault_frames[12];
+static int g_fault_frame_count = 0;
+void reset_fault_frames() { g_fault_frame_count = 0; }
+void note_fault_frame(uint64_t addr) {
+    if (g_fault_frame_count < 12) g_fault_frames[g_fault_frame_count++] = addr;
+}
+static void log_fault_frames() {
+    for (int i = 0; i < g_fault_frame_count; ++i) {
+        Dl_info di{};
+        const uint64_t addr = g_fault_frames[i];
+        if (addr && dladdr(reinterpret_cast<void*>(static_cast<uintptr_t>(addr)), &di) && di.dli_fbase)
+            log("  fault frame #%d %s+%#llx (%s)", i, di.dli_fname ? di.dli_fname : "?",
+                static_cast<unsigned long long>(addr - reinterpret_cast<uintptr_t>(di.dli_fbase)),
+                di.dli_sname ? di.dli_sname : "?");
+        else
+            log("  fault frame #%d %#llx (?)", i, static_cast<unsigned long long>(addr));
+    }
+}
+// A recovered fault (fault_guard_arm/siglongjmp) otherwise leaves only a generic "faulted" line, which says nothing
+// about the code that trapped. Name the pc, the module it belongs to and the address it touched.
+void log_last_fault(const char* where) {
+    Dl_info di{};
+    unsigned long long off = 0;
+    const bool sym = g_fault_pc && dladdr(reinterpret_cast<void*>(static_cast<uintptr_t>(g_fault_pc)), &di) && di.dli_fbase;
+    if (sym) off = static_cast<unsigned long long>(g_fault_pc - reinterpret_cast<uintptr_t>(di.dli_fbase));
+    log("%s: fault pc=%#llx (%s+%#llx) fault_addr=%#llx", where, static_cast<unsigned long long>(g_fault_pc),
+        sym && di.dli_fname ? di.dli_fname : "?", off, static_cast<unsigned long long>(g_fault_fa));
+    // dladdr cannot place a pc inside the translated or side-loaded Swift runtime, and that is exactly where these
+    // faults land. Name the runtime module and the offset from its base instead, so the crash can be disassembled in
+    // the same libswiftCore.so the loader dlopen'ed.
+    if (!sym && g_fault_pc) {
+        // Each entry: a module of the side-loaded Swift runtime and one symbol it exports, used as the base anchor.
+        struct Mod { const char* anchor; const char* label; } mods[] = {
+            {"swift_retain", "libswiftCore"},
+            {"swift_task_isCurrentExecutor", "libswift_Concurrency"},
+            {"dispatch_get_main_queue", "libdispatch"},
+        };
+        for (auto& mod : mods) {
+            void* anchor = swift_runtime_symbol(mod.anchor);
+            if (!anchor) continue;
+            Dl_info mi{};
+            if (!dladdr(anchor, &mi) || !mi.dli_fbase) continue;
+            const uint64_t base = reinterpret_cast<uintptr_t>(mi.dli_fbase);
+            if (g_fault_pc < base || g_fault_pc - base > 0x2000000ull) continue;
+            log("%s: fault pc is %s+%#llx", where, mi.dli_fname ? mi.dli_fname : mod.label,
+                static_cast<unsigned long long>(g_fault_pc - base));
+            break;
+        }
+    }
+}
+
 bool recover_to_loop() {
     if (!keep_alive() || !t_recovery) return false;
     siglongjmp(*t_recovery, 1);
 }
+// True when a fault would be recovered instead of ending the process. The signal handler must ask this *before*
+// recover_to_loop(), which never returns, so the fault can be logged while its registers are still available.
+bool recovery_armed() { return keep_alive() && t_recovery != nullptr; }
 
 // Runs one guest callback under the recovery point, presents the frame in between so a callback that faults still
 // leaves a painted screen behind, and logs the fallback once per callback kind.
-static void guarded(const char* what, const std::function<void()>& fn) {
+// Returns true when `fn` ran to completion and false when a fault was recovered, so a caller that sends several guest
+// callbacks can report which one was abandoned instead of losing the whole sequence.
+static bool guarded(const char* what, const std::function<void()>& fn) {
     if (!keep_alive()) {
         void* p = pool_push();
         fn();
         pool_pop(p);
-        return;
+        return true;
     }
     sigjmp_buf jb;
     sigjmp_buf* prev = t_recovery;
     t_recovery = &jb;
+    reset_fault_frames();
+    bool completed = true;
     if (sigsetjmp(jb, 1) == 0) {
         void* p = pool_push();
         fn();
         pool_pop(p);
     } else {
+        completed = false;
         static int faults = 0;
-        if (++faults <= 40) log("guest callback (%s) faulted; run loop continues", what);
+        if (++faults <= 40)
+        {
+            Dl_info di{};
+            unsigned long long off = 0;
+            if (g_fault_pc && dladdr(reinterpret_cast<void*>(static_cast<uintptr_t>(g_fault_pc)), &di) && di.dli_fbase)
+                off = static_cast<unsigned long long>(static_cast<uintptr_t>(g_fault_pc) -
+                                                      reinterpret_cast<uintptr_t>(di.dli_fbase));
+            log("guest callback (%s) faulted at pc=0x%llx fault=0x%llx module+0x%llx (%s); run loop continues", what,
+                static_cast<unsigned long long>(g_fault_pc), static_cast<unsigned long long>(g_fault_fa), off,
+                di.dli_sname ? di.dli_sname : "?");
+            log_fault_frames();
+        }
+        g_fault_pc = g_fault_fa = 0;
         // A longjmp out of libdispatch's main-queue callback leaves its serial-queue lock held, so the next drain would
         // block forever. Stop draining (Swift concurrency jobs queued on the main queue no longer run) and keep the
         // rest of the loop -- compositor, timers, touch -- alive.
@@ -149,7 +225,11 @@ static void guarded(const char* what, const std::function<void()>& fn) {
         }
     }
     t_recovery = prev;
+    return completed;
 }
+// One guest callback, recoverable on its own: a fault inside it longjmps back here and the caller carries on with the
+// next callback instead of losing the work the two share.
+bool guarded_call(const char* what, const std::function<void()>& fn) { return guarded(what, fn); }
 void set_frame_hook(void (*hook)()) { g_frame_hook = hook; }
 void run_loop_wake() {
     { std::lock_guard<std::mutex> l(g_loop_mu); ++g_loop_wake; }
