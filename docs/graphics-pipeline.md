@@ -1,6 +1,15 @@
 # Graphics pipeline (Metal guest -> GLES host)
 
 How an iOS Metal app's drawing becomes pixels on the Android surface, and where each piece lives.
+This page covers the Metal path that Unity games use in engine mode. Other content takes a different route:
+
+| Content | Source |
+| :--- | :--- |
+| Guest OpenGL ES (1.1 to 3.0) and EAGL | `src/app/app_gl.cpp` |
+| SceneKit | `app_scene.cpp`, `app_scene_archive.cpp`, `app_scene_gl.cpp`, `app_scenekit.cpp` in `src/app/` |
+| UIKit views, text, and CoreGraphics | `app_uikit.cpp`, `app_text.cpp`, `app_font.cpp`, `app_cg.cpp` in `src/app/` |
+| Metal entry points for app-mode apps | `src/app/app_metal.cpp` |
+
 This is the map to read before touching `src/gfx/` or the Metal half of `src/objc/`.
 
 Related docs: [`environment-variables.md`](environment-variables.md)
@@ -27,7 +36,7 @@ diagnostic recipes, open questions).
 ```
 
 The CLI host (`build_cli.sh` -> `xnuroid_loader`) and the Android app host (`build_apk.sh` -> `libxnuroid.so`)
-compile the same sources; only `src/app/` and the platform entry differ.
+share one source list (`build_sources.sh`); the APK adds `src/platform/android_app.cpp`.
 
 ## 2. Object model
 
@@ -45,7 +54,7 @@ Every guest ObjC object is a `FakeObjcObj` with:
 Property bag semantics ("setFoo:" stores, "foo" reads back) are the fallback for any unmodelled selector, so
 an unimplemented Metal setter silently becomes a stored property that a later reader can use.
 
-### 2.1 Textures (`Tex`, `mtl_gles.hpp` around `inline Tex* texture(FakeObjcObj*)`, line ~428)
+### 2.1 Textures (`Tex`, `mtl_gles.hpp` around `inline Tex* texture(FakeObjcObj*)`, line ~462)
 
 A guest texture object is realized lazily on first use (as an attachment, sampler or blit source). The
 realized fields come from the property bag:
@@ -65,7 +74,7 @@ A guest texture whose descriptor never got a width/height is realized at 1x1. Un
 such 1x1 textures on purpose (its single-colour defaults: white/black/grey/bump), so a 1x1 sample is not
 by itself a symptom.
 
-### 2.2 Pipelines (`struct Pipeline`, ~line 171; built by `make_pipeline`, ~line 746)
+### 2.2 Pipelines (`struct Pipeline`, ~line 179; built by `make_pipeline`, ~line 780)
 
 Built from `newRenderPipelineStateWithDescriptor:` (both the `:error:` and
 `:options:reflection:error:` variants match on the 37-character prefix).
@@ -79,7 +88,7 @@ optional SOLID injections -> compile -> link -> bind sampler units and UBO block
 descriptor for attribute layout. Any failure returns a Pipeline with `prog == 0`, and the draw path then
 drops that draw.
 
-### 2.3 Encoders (`struct Encoder`, ~line 192)
+### 2.3 Encoders (`struct Encoder`, ~line 230)
 
 One per `renderCommandEncoderWithDescriptor:`. Holds `pipe`, `vbuf[32]`/`fbuf[32]` (`BoundBuf`: guest buffer +
 offset, or `set*Bytes:` copy), `vtex/ftex[32]`, `vsamp/fsamp[16]`, depth/stencil state, cull/winding,
@@ -91,7 +100,7 @@ offset, or `set*Bytes:` copy), `vtex/ftex[32]`, `vsamp/fsamp[16]`, depth/stencil
 `g_drawable_count` (default 3, `LOADER_PRESENT_CTL` can set 3..8) `CAMetalDrawable` objects. Each owns a
 `Tex` with `usage = 4` (render target) and `storageMode = 2`. The pool is rebuilt when the size key changes.
 
-**The layer's pixel size** comes from `layer_drawable_pixels()` (~line 258), used by both `nextDrawable` and
+**The layer's pixel size** comes from `layer_drawable_pixels()` (~line 260), used by both `nextDrawable` and
 `-[CAMetalLayer drawableSize]`: `drawableSize` if set, else view bounds x `contentsScale`, else the screen.
 Keeping the two readers on one function matters because guests size their viewport from `drawableSize`
 while the drawable pool is sized from `nextDrawable`.
@@ -99,7 +108,7 @@ while the drawable pool is sized from `nextDrawable`.
 ## 3. One guest frame
 
 ```
-begin_pass(e, pass)                          mtl_gles.hpp ~1014
+begin_pass(e, pass)                          mtl_gles.hpp ~1389
   bind thread FBO, attach every color/depth/stencil target from the descriptor
   glDrawBuffers, glCheckFramebufferStatus, apply LoadAction clears (colour is cleared only for
   loadAction==2; depth/stencil default to Clear, matching Metal)
@@ -115,8 +124,8 @@ per draw:
   setDepthStencilState: / setCullMode: / setFrontFacingWinding: / setBlendColor*
   drawIndexedPrimitives:... -> draw_indexed(e, prim, count, indexType, ibuf, ioff, instances)
 
-draw_indexed                                 mtl_gles.hpp ~1416
-  ready(e)                                   ~1353: e && e->valid && e->pipe && e->pipe->prog
+draw_indexed                                 mtl_gles.hpp ~1849
+  ready(e)                                   ~1782: e && e->valid && e->pipe && e->pipe->prog
   scan indices for maxv, glUseProgram, apply_state, bind_resources (UBOs + sampler units),
   bind_vertices (upload the accessed range into a ring buffer, set attribute pointers),
   glDrawElementsInstanced, then optional trace/coverage readback
@@ -133,7 +142,7 @@ There are three presentation shapes in the wild, and the dump hook has to cover 
 | Guest call | Recorded in | Frame dump point |
 | :--- | :--- | :--- |
 | `[commandBuffer presentDrawable:d]` | commit path (`#present` bookkeeping) | `commit()` |
-| `[drawable present]` / `presentAtTime:` / `presentAfterMinimumDuration:` | `mtlgl::g_presented_drawable = self` (fake_uikit ~line 689) | next `commit()` -> `dump_presented()` (~1598) |
+| `[drawable present]` / `presentAtTime:` / `presentAfterMinimumDuration:` | `mtlgl::g_presented_drawable = self` (fake_uikit ~line 689) | next `commit()` -> `dump_presented()` (~2053) |
 | no present at all | nothing | `LOADER_APP_FRAME_DIR` path in `src/app/app_gl.cpp` for the app host |
 
 `dump_presented()` reads the presented drawable's `Tex`. Because a guest can present a drawable from an
@@ -151,20 +160,20 @@ Input: the whole `MTLLibrary` source plus the entry point name (`FakeObjcObj::s`
 
 Facts that matter when a translation is rejected:
 
-* Top-level declarations are parsed by `parse_top` (~1140) and `parse_global_const` (~515).
+* Top-level declarations are parsed by `parse_top` (~571) and `parse_global_const` (~515).
   `constexpr`/`constant`/`static`/`const` prefixes are skipped before the type. A declaration with no `=`
   is a file-scope **sampler** (`constexpr sampler s(address::clamp_to_edge, filter::linear);`) and is
   registered in `samplers_` with unit 0 instead of emitted.
-* Stage I/O structs are looked up in `structs_`; `io_name(out, field)` (~822) maps a stage-output field to
+* Stage I/O structs are looked up in `structs_`; `io_name(out, field)` (~830) maps a stage-output field to
   `gl_Position` / `gl_PointSize` / `v_<field>` (vertex) or `o_<field>` / `gl_FragDepth` (fragment) using the
   member's `[[position]]`, `[[point_size]]`, `[[depth]]`, `[[sample_mask]]` or `[[user(...)]]` attribute.
-* `return <value>;` is rewritten by `return_value` (~1023). Supported shapes: `return;` (outputs already
+* `return <value>;` is rewritten by `return_value` (~1073). Supported shapes: `return;` (outputs already
   written), `return output;`, `return (Struct){ .field = ..., ... };`, `return <local>;` where the local was
   declared as `Struct local = { a, b, ... };` (expanded field-by-field into the out assignments by the
   statement pass), and a plain value for non-struct returns.
 * Uniform blocks come from `constant T& name [[buffer(n)]]`; samplers from `sampler s [[sampler(n)]]`;
   textures from `texture2d<float|half>` etc.
-* `fixup()` (~1043) applies the GL Y flip (`gl_Position.y = -gl_Position.y`), and converts depth to the
+* `fixup()` (~1097) applies the GL Y flip (`gl_Position.y = -gl_Position.y`), and converts depth to the
   `[0,1]` range only when `GL_EXT_clip_control` is unavailable.
 * Unity's HLSLcc output names both functions `xlatMtlMain` and writes `output.mtl_Position` members; hand
   written Metal (the title's own blit) uses named functions (`vprog`/`fshader`) and aggregate returns.

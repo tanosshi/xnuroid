@@ -1,7 +1,16 @@
 # Calculator 3.24 on SM-S926B — long-term plan
 
-Status: living document. Update the Status log at the end of every work session; it is the source of truth when a
-session starts cold.
+> **Status, 2027-01-01.** Calculator 3.24 works as an installed APK on the emulator. It has not been rerun since the
+> latest loader changes, and no result on the SM-S926B is recorded for the working build.
+>
+> What unblocked it: Apple's own iOS Swift runtime (`tools/fetch_swift_runtime.py`) mapped next to the guest image; loader
+> versions of the Foundation, Combine, and coding entry points; and a SceneKit implementation that loads, animates, and
+> renders the app's scenes with GLES. The calculator itself is UIKit and SceneKit. SwiftUI is still not provided, so any
+> screen the app builds with SwiftUI stays empty.
+>
+> **Everything below is the historical plan and session log.** Statements such as "the loader has no Swift runtime" or
+> "T2 is the hard gate" were true when written and are no longer current. The last entry covers JellyCar Worlds; see the
+> [README](../README.md#games) for its state.
 
 ## 1. Target (what "fully working" means, measurably)
 

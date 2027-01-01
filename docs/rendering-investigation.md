@@ -6,10 +6,9 @@ later session can compare instead of re-deriving.
 
 Companion docs: [`graphics-pipeline.md`](graphics-pipeline.md) (architecture), [`environment-variables.md`](environment-variables.md) (switches).
 
-> Last updated 2026-11-12. The renderer changes described in section 4 are in the working tree and are not
-> committed; `git diff --stat` shows `src/gfx/mtl_gles.hpp`, `src/gfx/msl_glsl.cpp`,
-> `src/objc/fake_uikit.hpp`, `src/objc/fake_foundation.hpp`, `src/loader/android_loader.cpp`,
-> `src/loader/apple_string.cpp`, `build_apk.sh`.
+> Measurements date from 2026-11-12 and were not repeated for later builds. The changes in section 4 have since been
+> committed (`1437621` and `f1dbe86`). Section 6.8 supersedes the earlier theories about title A's black screen: the game was waiting on
+> a splash video. For current per-title results, see the [README](../README.md#games).
 
 ---
 
@@ -222,7 +221,7 @@ the frame is the clear colour).
   `0 0 864 1872` for the scene pass after; the scene render target appeared at 864x1872 (0.8 render scale)
   instead of 1x1 scratch textures.
 
-## 4. Working-tree changes from this session (uncommitted)
+## 4. Changes from this session (committed in `1437621` and `f1dbe86`)
 
 Facts about the edit, not conclusions about the titles.
 

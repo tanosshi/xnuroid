@@ -1,4 +1,7 @@
-# Calculator 3.24 — Swift symbol inventory (arm64, decrypted)
+# Calculator 3.24 â€” Swift symbol inventory (arm64, decrypted)
+
+Import inventory taken before the app ran. It describes the binary, not loader coverage; see
+[`calc-3.24-plan.md`](calc-3.24-plan.md) for status.
 
 Undefined symbols: 3364. Module prefixes (mangled `$s<len><Module>`):
 

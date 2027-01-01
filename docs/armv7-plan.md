@@ -5,6 +5,20 @@ This is the work breakdown: phases, files, acceptance criteria and estimates. Es
 working only on this, and they are deliberately pessimistic — the translator and the shim ABI are the two places
 where "looks done" and "works" are far apart.
 
+> **Status, 2027-01-01.** The plan's target app, the iOS 9.3 Calculator, runs from an installed APK. The implementation took
+> a shorter route than planned, so file names, estimates, and task lists below are kept as the original plan, not as
+> current instructions. See [`armv7-support.md`](armv7-support.md#current-status-2027-01-01) for what exists.
+
+| Phase | Outcome |
+| --- | --- |
+| 0 foundation | Done. |
+| 1 image loader | Done for classic dyld images, in `src/loader/armv7.cpp` rather than separate files. |
+| 2 translator core | Done as an interpreter: `armv7.cpp`, `armv7_core.hpp`, `armv7_fast.hpp`. |
+| 3 Objective-C | Done by bridging to the host runtime (`armv7_bridge.hpp`), not with a separate 32-bit runtime. |
+| 4 guest Swift runtime | Done with the libraries bundled in the app; no IPSW extraction was needed. |
+| 5 32-bit shims | Done as far as the Calculator needs, in `src/app/app_armv7*.cpp` and `app_armv7_abi.hpp`. |
+| 6 performance and packaging | Partly done: fast interpreter loop and automatic detection in the APK. No block translator; frame rate is not recorded. |
+
 ## Ground rules
 
 1. **arm64 stays green.** Every phase ends with the existing arm64 loader booting an arm64 bundle and
@@ -194,7 +208,7 @@ translator) arrives at the end of phase 2, about nine weeks in.
 | embed Unicorn/Dynarmic | viable CPU cores, but they own the address space; the low-arena model and the shim bridge would be rebuilt around them, and armv7 support in either is a dependency with its own bugs |
 | in-process translator (chosen) | keeps the existing shim and graphics stacks, keeps addresses real, and makes arm64 regressions impossible by construction |
 
-## Immediate next tasks
+## Immediate next tasks (original, superseded)
 
 1. Parameterise the loader's classic rebase/bind loops (`android_loader.cpp`, ~line 3950 and ~line 4040) with the
    guest pointer size, and verify the armv7 4-byte write path on a test image.
