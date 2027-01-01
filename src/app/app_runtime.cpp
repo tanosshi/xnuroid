@@ -1476,7 +1476,8 @@ static void read_method_list_locked(uintptr_t list, RClass* into) {
     for (uint32_t i = 0; i < cnt; ++i) {
         uintptr_t e = list + 8 + i * esz;
         // The name field is either the selector string itself (classic lists) or a selector *slot* holding a pointer
-        // to it (Swift's relative lists): resolve the slot when the bytes there are not a string.
+        // to it (relative lists). The slot comes first: the bytes of a pointer can all be printable, depending on
+        // where the image was loaded, while the bytes of a name never make a pointer to a selector.
         uintptr_t namep = rel ? e + rdi32(e) : rd(e);
         // A selector is ASCII; a selector slot's pointer bytes are not (0x8d, 0x00, ...), and accepting those as a
         // name would register a garbage method and hide the real one.
@@ -1486,7 +1487,7 @@ static void read_method_list_locked(uintptr_t list, RClass* into) {
                 if (*p < 0x20 || *p > 0x7e) return nullptr;
             return s;
         };
-        const char* name = selector_name(safe_class_name(namep));
+        const char* name = rel ? nullptr : selector_name(safe_class_name(namep));
         if (!name && namep && (namep & 7) == 0 && in_image(reinterpret_cast<const void*>(namep))) {
             uintptr_t slot = rd(namep);
             if (!in_image(reinterpret_cast<const void*>(slot))) {
@@ -1500,6 +1501,7 @@ static void read_method_list_locked(uintptr_t list, RClass* into) {
             }
             if (!name && in_image(reinterpret_cast<const void*>(slot))) name = selector_name(safe_class_name(slot));
         }
+        if (!name && rel) name = selector_name(safe_class_name(namep));
         // Only follow entries whose selector really is a string in the image: a Swift class descriptor has no ObjC
         // method list behind ro+32, and the word there points at something that is not one.
         if (getenv("LOADER_TRACE_MLIST") && into->name.find("ViewController") != std::string::npos)

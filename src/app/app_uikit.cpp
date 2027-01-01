@@ -70,6 +70,35 @@ static bool info_landscape() {
     return land && !port ? true : (port ? false : land);
 }
 
+unsigned long info_orientations() {                        // UIInterfaceOrientationMask
+    const auto& v = arr_items(dict_get(info_dictionary(), "UISupportedInterfaceOrientations"));
+    bool land = false, port = false;
+    for (id o : v) (utf8(o).find("Landscape") != std::string::npos ? land : port) = true;
+    if (!land && !port) (info_landscape() ? land : port) = true;
+    return (land ? 24 : 0) | (port ? 2 : 0);
+}
+bool info_turns() { return info_orientations() == 26; }
+
+// Fits the guest screen into the surface, keeping its aspect ratio.
+static void screen_fit(Screen& s) {
+    const double k = std::min(s.px_w / s.w_pt, s.px_h / s.h_pt);
+    s.content_w = std::round(s.w_pt * k);
+    s.content_h = std::round(s.h_pt * k);
+    s.content_x = std::floor((s.px_w - s.content_w) / 2);
+    s.content_y = std::floor((s.px_h - s.content_h) / 2);
+    log("screen %gx%g pt @%gx, surface %dx%d px, content %gx%g at (%g,%g)", s.w_pt, s.h_pt, s.scale, s.px_w, s.px_h, s.content_w, s.content_h,
+        s.content_x, s.content_y);
+}
+void screen_surface(int* w, int* h) { *w = g_screen.px_w; *h = g_screen.px_h; }
+void screen_turn(int px_w, int px_h, bool landscape) {
+    Screen& s = g_screen;
+    s.px_w = px_w;
+    s.px_h = px_h;
+    if (s.landscape != landscape) std::swap(s.w_pt, s.h_pt);
+    s.landscape = landscape;
+    screen_fit(s);
+}
+
 const Screen& screen() {
     if (g_screen.ready) return g_screen;
     Screen s;
@@ -101,16 +130,9 @@ const Screen& screen() {
     }
     s.w_pt = s.landscape ? long_pt : short_pt;
     s.h_pt = s.landscape ? short_pt : long_pt;
-    // fit the guest screen into the surface, keeping its aspect ratio
-    double k = std::min(s.px_w / s.w_pt, s.px_h / s.h_pt);
-    s.content_w = std::round(s.w_pt * k);
-    s.content_h = std::round(s.h_pt * k);
-    s.content_x = std::floor((s.px_w - s.content_w) / 2);
-    s.content_y = std::floor((s.px_h - s.content_h) / 2);
+    screen_fit(s);
     s.ready = true;
     g_screen = s;
-    log("screen %gx%g pt @%gx, surface %dx%d px, content %gx%g at (%g,%g)", s.w_pt, s.h_pt, s.scale, s.px_w, s.px_h, s.content_w, s.content_h,
-        s.content_x, s.content_y);
     return g_screen;
 }
 bool screen_landscape() { return screen().landscape; }   // guest interface orientation: LandscapeRight, else portrait
@@ -1897,7 +1919,11 @@ static void set_root(id w, id vc) {
     release(old);
 }
 
-static void frame_hook() { deliver_host_touches(); ui_present(); }
+static void frame_hook() {
+    deliver_host_touches();
+    if (!guarded_call("rotation", [] { rotation_sync(); })) log("rotation: the app faulted while turning");
+    ui_present();
+}
 
 // LOADER_APP_TAP="x,y@0.5;x,y>x2,y2@2" drives an app that runs headless: each entry is a tap at that guest point, or a
 // drag to a second one, that many seconds after launch. There is no finger and no window to touch, and this is how an
@@ -3351,7 +3377,6 @@ static void define_window_vc_app() {
     def(VC, "interfaceOrientation", +[](id, SEL) -> long { return screen().landscape ? 3 : 1; });
     def(VC, "shouldAutorotate", +[](id, SEL) -> bool { return true; });
     def(VC, "shouldAutorotateToInterfaceOrientation:", +[](id, SEL, long o) -> bool { return screen().landscape ? (o == 3 || o == 4) : (o == 1); });
-    def(VC, "supportedInterfaceOrientations", +[](id, SEL) -> NSUInteger { return screen().landscape ? 24 : 2; });
     def(VC, "preferredInterfaceOrientationForPresentation", +[](id, SEL) -> long { return screen().landscape ? 3 : 1; });
     def(VC, "prefersStatusBarHidden", +[](id, SEL) -> bool { return true; });
     def(VC, "preferredStatusBarStyle", +[](id, SEL) -> long { return 0; });
@@ -3511,7 +3536,6 @@ static void define_window_vc_app() {
     def(A, "setApplicationSupportsShakeToEdit:", +[](id, SEL, bool) {});
     def(A, "applicationSupportsShakeToEdit", +[](id, SEL) -> bool { return false; });
     def(A, "sendAction:to:from:forEvent:", +[](id, SEL, SEL a, id to, id from, id) -> bool { if (to) send<void>(to, a, from); return to != nullptr; });
-    def(A, "supportedInterfaceOrientationsForWindow:", +[](id, SEL, id) -> NSUInteger { return screen().landscape ? 24 : 2; });
     def(A, "userInterfaceLayoutDirection", +[](id, SEL) -> long { return 0; });
     def(A, "preferredContentSizeCategory", +[](id, SEL) -> id { return str("UICTContentSizeCategoryL"); });
     def(A, "setNewsstandIconImage:", +[](id, SEL, id) {});
@@ -3890,19 +3914,31 @@ static void define_colors_fonts() {
         de->name = e ? e->name : std::string("Helvetica");
         de->size = size_override > 0 ? size_override : (e ? e->size : 12.0);
         de->bold = e ? e->bold : false;
+        de->level = e ? e->level : 0;
         return autorelease(d);
     };
     def(F, "fontDescriptor", +[](id self, SEL) -> id { return descriptor_of(self, 0); });
     defc(F, "fontWithDescriptor:size:", +[](id, SEL, id d, double s) -> id {
         FontExt* e = ext_as<FontExt>(d);
         if (!e) return font("Helvetica", s > 0 ? s : 12.0, false);
-        return font(e->name, s > 0 ? s : e->size, e->bold);
+        id f = font(e->name, s > 0 ? s : e->size, e->bold);
+        ext_get<FontExt>(f)->level = e->level;
+        return f;
     });
     def(FD, "fontDescriptorWithSize:", +[](id self, SEL, double s) -> id { return descriptor_of(self, s); });
     def(FD, "fontDescriptorByAddingAttributes:", +[](id self, SEL, id attrs) -> id {
         id size = attrs ? dict_get(attrs, "NSFontSizeAttribute") : nullptr, name = attrs ? dict_get(attrs, "NSFontNameAttribute") : nullptr;
         id d = descriptor_of(self, size ? num_dval(size) : 0);
         if (name) ext_as<FontExt>(d)->name = utf8(name);
+        constexpr long kVerticalPosition = 10, kStylisticAlternatives = 35, kRootIndex = 18;
+        id features = attrs ? dict_get(attrs, "NSCTFontFeatureSettingsAttribute") : nullptr;
+        for (size_t i = 0, n = features ? send<size_t>(features, "count") : 0; i < n; ++i) {
+            id feature = send(features, "objectAtIndex:", i), type = dict_get(feature, "CTFeatureTypeIdentifier"), pick = dict_get(feature, "CTFeatureSelectorIdentifier");
+            if (!type || !pick) continue;
+            const long kind = static_cast<long>(num_dval(type)), way = static_cast<long>(num_dval(pick));
+            if (kind == kVerticalPosition) ext_as<FontExt>(d)->level = way == 1 ? 1 : way == 2 ? -1 : 0;
+            else if (kind == kStylisticAlternatives && way == kRootIndex) ext_as<FontExt>(d)->level = 2;
+        }
         return d;
     });
     def(FD, "fontDescriptorWithSymbolicTraits:", +[](id self, SEL, uint32_t) -> id { return retain(self); });
@@ -4137,6 +4173,8 @@ void init_uikit() {
     def(PB, "dataForPasteboardType:", +[](id, SEL, id) -> id { return nullptr; });
     def(PB, "setData:forPasteboardType:", +[](id, SEL, id, id) {});
     def(PB, "items", +[](id, SEL) -> id { return arr({}); });
+    init_system_apps();
+    init_rotation();
     if (const char* st = getenv("LOADER_UI_SELFTEST")) ui_selftest(st);
 }
 
@@ -5184,7 +5222,8 @@ void register_uikit_symbols(std::unordered_map<std::string, void*>& m) {
                           "UIApplicationOpenSettingsURLString", "UITrackingRunLoopMode", "UIApplicationStatusBarOrientationUserInfoKey"})
         const_string_symbol(m, (std::string("_") + n).c_str(), n);
     for (const auto& c : std::initializer_list<std::pair<const char*, const char*>>{
-             {"_NSBaselineOffsetAttributeName", "NSBaselineOffset"}, {"_UIFontDescriptorFeatureSettingsAttribute", "NSCTFontFeatureSettingsAttribute"},
+             {"_NSBaselineOffsetAttributeName", "NSBaselineOffset"}, {"_kCTFontFeatureSettingsAttribute", "NSCTFontFeatureSettingsAttribute"},
+             {"_kCTFontFeatureTypeIdentifierKey", "CTFeatureTypeIdentifier"}, {"_kCTFontFeatureSelectorIdentifierKey", "CTFeatureSelectorIdentifier"}, {"_UIFontDescriptorFeatureSettingsAttribute", "NSCTFontFeatureSettingsAttribute"},
              {"_UIFontDescriptorTraitsAttribute", "NSCTFontTraitsAttribute"}, {"_UIFontSymbolicTrait", "NSCTFontSymbolicTrait"},
              {"_UIFontFeatureTypeIdentifierKey", "CTFeatureTypeIdentifier"}, {"_UIFontFeatureSelectorIdentifierKey", "CTFeatureSelectorIdentifier"},
              {"_NSLocaleDecimalSeparator", "kCFLocaleDecimalSeparatorKey"}, {"_NSLocaleGroupingSeparator", "kCFLocaleGroupingSeparatorKey"},
@@ -5215,11 +5254,12 @@ void register_uikit_symbols(std::unordered_map<std::string, void*>& m) {
     m["_UIEdgeInsetsZero"] = &zero_rect;
     // CGFloat exports: a data import is dereferenced as a double at the bound address, so a string constant here
     // would be read as the low bytes of a pointer.
-    static double font_weight_regular = 0.0;
-    static double font_weight_bold = 0.4;      // UIFontWeightBold
     static double no_intrinsic_metric = -1.0;  // UIViewNoIntrinsicMetric
-    m["_UIFontWeightRegular"] = &font_weight_regular;
-    m["_UIFontWeightBold"] = &font_weight_bold;
+    for (const auto& w : std::initializer_list<std::pair<const char*, double>>{
+             {"UltraLight", -0.8}, {"Thin", -0.6}, {"Light", -0.4}, {"Regular", 0}, {"Medium", 0.23},
+             {"Semibold", 0.3}, {"Bold", 0.4}, {"Heavy", 0.56}, {"Black", 0.62}})
+        m[std::string("_UIFontWeight") + w.first] = new double(w.second);
+    m["_UIApp"] = &g_app;
     m["_UIViewNoIntrinsicMetric"] = &no_intrinsic_metric;
 }
 

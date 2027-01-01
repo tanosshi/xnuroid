@@ -184,6 +184,7 @@ bool attributed_uniform(id string) {
     int runs = 0;
     each_run(string, {0, NSNotFound}, [&](id attrs, NSRange) {
         if (attrs && dict_get(attrs, "NSAttachment")) runs = 2;
+        if (const FontExt* f = attrs ? ext_as<FontExt>(dict_get(attrs, "NSFont")) : nullptr; f && f->level) runs = 2;
         return ++runs < 2;
     });
     return runs < 2;
@@ -208,7 +209,7 @@ TextFrame text_frame(id string, double width, double padding, long most, const T
     const NSUInteger n = s.size();
     struct Look { NSUInteger end; id font; double size, ascent, descent, raise, kern; double color[4]; const ParagraphExt* para; id image; CGRect box; };
     std::vector<Look> looks;
-    auto look = [&](id attrs, NSUInteger end) {
+    auto look = [&](id attrs, NSUInteger end, bool index = false) {  // index: the figures in front of a root sign
         Look l{};
         l.end = end;
         l.font = attrs ? dict_get(attrs, "NSFont") : nullptr;
@@ -218,8 +219,15 @@ TextFrame text_frame(id string, double width, double padding, long most, const T
         const FontMetrics m = font_metrics(l.font);
         l.ascent = m.ascent;
         l.descent = m.descent;
+        if (const int level = index ? 1 : fe && fe->level != 2 ? fe->level : 0) {                    // the small raised or lowered figures a font carries
+            constexpr double kSmall = 0.62;
+            l.raise = l.size * (level > 0 ? 0.33 : -0.12);
+            l.size *= kSmall;
+            l.ascent *= kSmall;
+            l.descent *= kSmall;
+        }
         if (attrs) {
-            if (id v = dict_get(attrs, "NSBaselineOffset")) l.raise = send<double>(v, "doubleValue");
+            if (id v = dict_get(attrs, "NSBaselineOffset")) l.raise += send<double>(v, "doubleValue");
             if (id v = dict_get(attrs, "NSKern")) l.kern = send<double>(v, "doubleValue");
             l.para = paragraph(dict_get(attrs, "NSParagraphStyle"));
             if (id attachment = dict_get(attrs, "NSAttachment")) {
@@ -236,7 +244,13 @@ TextFrame text_frame(id string, double width, double padding, long most, const T
             if (id cg = responds(c, sel("CGColor")) ? send(c, "CGColor") : c) cg_color_components(cg, l.color);
         return l;
     };
-    if (n) each_run(string, {0, n}, [&](id attrs, NSRange r) { looks.push_back(look(attrs, r.location + r.length)); return true; });
+    if (n) each_run(string, {0, n}, [&](id attrs, NSRange r) {
+        const FontExt* f = attrs ? ext_as<FontExt>(dict_get(attrs, "NSFont")) : nullptr;
+        const size_t root = f && f->level == 2 ? s.find(u'\u221a', r.location) : std::u16string::npos;
+        if (root != std::u16string::npos && root > r.location && root < r.location + r.length) looks.push_back(look(attrs, root, true));
+        looks.push_back(look(attrs, r.location + r.length));
+        return true;
+    });
     if (looks.empty()) looks.push_back(look(nullptr, 0));
 
     std::vector<double> advance(n, 0);

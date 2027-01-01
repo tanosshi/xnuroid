@@ -54,7 +54,9 @@ static id& ref(void* p) { return *static_cast<id*>(p); }
 static id ref(const void* p) { return *static_cast<id const*>(p); }
 
 constexpr uintptr_t kStruct = 0x200, kExistential = 0x303, kObjCWrapper = 0x305;
-static bool holds_object(Meta t) { return t[0] > 0x7ff || t[0] == 0 || t[0] == kObjCWrapper; }
+// An existential limited to classes (bit 31 of its flags is clear) is one reference and its witness tables; AnyObject has none.
+static bool class_existential(Meta t) { return t[0] == kExistential && !(t[1] & 0x80000000); }
+static bool holds_object(Meta t) { return t[0] > 0x7ff || t[0] == 0 || t[0] == kObjCWrapper || (class_existential(t) && !(t[1] & 0xffffff)); }
 
 // ---- Data ----
 // __DataStorage is a native Swift class the app allocates itself (size from metadata) and initializes through us.
@@ -384,7 +386,7 @@ static id dictionary_object(uintptr_t d, Meta key, Meta value);
 static id set_object(uintptr_t s, Meta element);
 
 id to_object(const void* v, Meta t) {
-    if (holds_object(t)) return ref(v);
+    if (holds_object(t) || class_existential(t)) return ref(v);
     if (t == string_type()) return str(text(*static_cast<const String*>(v)));
     if (t == meta("_$sSuN")) return num_u(*static_cast<const uint64_t*>(v));
     if (t == meta("_$sSiN")) return num_i(*static_cast<const int64_t*>(v));

@@ -17,14 +17,23 @@ constexpr int kDigits = 30;
 
 Real settled(Real v, Real scale) { return std::fabs(v) < scale * kNoise ? 0 : v; }
 
+// The app writes pi with thirty digits, so a multiple of it misses the zeros of sine and cosine by about that much.
+Real waves(Real v, Real x) { return std::fabs(v) < 1e-28L * std::fmax(1.0L, std::fabs(x)) ? 0 : v; }
+Real tangent(Real x) { const Real c = waves(cosl(x), x); return c == 0 ? Real(NAN) : waves(sinl(x), x) / c; }
+Real radians(Real degrees) { return fmodl(degrees, 360.0L) * kPi / 180; }
+Real degrees(Real radians) { return radians * 180 / kPi; }
+
 struct Function { const char* name; Real (*fn)(Real); };
 const Function kFunctions[] = {
-    {"sin", +[](Real x) { return settled(sinl(x), std::fmax(1.0L, std::fabs(x))); }},
-    {"cos", +[](Real x) { return settled(cosl(x), std::fmax(1.0L, std::fabs(x))); }},
-    {"tan", +[](Real x) {
-         const Real scale = std::fmax(1.0L, std::fabs(x)), c = settled(cosl(x), scale);
-         return c == 0 ? Real(NAN) : settled(sinl(x), scale) / c;
-     }},
+    {"sin", +[](Real x) { return waves(sinl(x), x); }},
+    {"cos", +[](Real x) { return waves(cosl(x), x); }},
+    {"tan", &tangent},
+    {"sind", +[](Real x) { return waves(sinl(radians(x)), 1); }},
+    {"cosd", +[](Real x) { return waves(cosl(radians(x)), 1); }},
+    {"tand", +[](Real x) { return tangent(radians(x)); }},
+    {"asind", +[](Real x) { return degrees(asinl(x)); }},
+    {"acosd", +[](Real x) { return degrees(acosl(x)); }},
+    {"atand", +[](Real x) { return degrees(atanl(x)); }},
     {"asin", +[](Real x) { return asinl(x); }},   {"acos", +[](Real x) { return acosl(x); }},
     {"atan", +[](Real x) { return atanl(x); }},   {"sinh", +[](Real x) { return sinhl(x); }},
     {"cosh", +[](Real x) { return coshl(x); }},   {"tanh", +[](Real x) { return tanhl(x); }},
@@ -59,7 +68,7 @@ class Expression {
 public:
     explicit Expression(const char* text) : at_(text) {}
     bool evaluate(Real* out) {
-        *out = sum();
+        *out = sum() + 0.0L;                              // a negative zero shows as 0
         return !bad_ && !peek() && std::isfinite(*out);
     }
 
@@ -137,7 +146,10 @@ private:
 // `answer` has room for the digits asked for.
 extern "C" int app_CalculatePerformExpression(const char* expression, int digits, int, char* answer) {
     Real v = 0;
-    if (!expression || !answer || digits < 1 || !Expression(expression).evaluate(&v)) return 0;
+    if (!expression || !answer || digits < 1 || !Expression(expression).evaluate(&v)) {
+        app::log("calculate: no answer for \"%s\"", expression ? expression : "");
+        return 0;
+    }
     char text[64];
     for (int n = std::min(digits, kDigits); n > 0; --n) {
         if (std::snprintf(text, sizeof text, "%.*Lg", n, v) <= digits) break;

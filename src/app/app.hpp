@@ -329,6 +329,7 @@ void register_dispatch_block_symbols(std::unordered_map<std::string, void*>& m);
 void register_audio_symbols(std::unordered_map<std::string, void*>& m);
 void register_cg_symbols(std::unordered_map<std::string, void*>& m);
 void register_misc_symbols(std::unordered_map<std::string, void*>& m);
+void register_system_app_symbols(std::unordered_map<std::string, void*>& m);
 void register_darwin_symbols(std::unordered_map<std::string, void*>& m);   // app_darwin.cpp
 void* data_constant(const std::string& name);   // an unresolved framework data import, made an NSString constant
 void register_crypto_symbols(std::unordered_map<std::string, void*>& m);   // CommonCrypto (app_crypto.cpp)

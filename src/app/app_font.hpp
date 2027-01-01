@@ -8,7 +8,7 @@
 
 namespace app {
 
-struct FontExt : Ext { std::string name = "Helvetica"; double size = 12; bool bold = false; };
+struct FontExt : Ext { std::string name = "Helvetica"; double size = 12; bool bold = false; int level = 0; };   // level: 1 superior figures, -1 inferior, 2 small root index
 
 struct Face { const ttf::Font* font = nullptr; bool own = false; };   // own: the app brought it, so only we can draw it
 Face face_named(const std::string& name);

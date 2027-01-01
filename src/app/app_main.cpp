@@ -165,6 +165,7 @@ void build_symbols() {
     register_audio_symbols(*g_symbols);
     register_cg_symbols(*g_symbols);
     register_misc_symbols(*g_symbols);
+    register_system_app_symbols(*g_symbols);
     register_darwin_symbols(*g_symbols);
 }
 

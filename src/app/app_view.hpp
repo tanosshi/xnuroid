@@ -65,6 +65,7 @@ struct VCExt : Ext {
 
 void view_place(id v, CGRect frame);                      // sets the frame without sending anything to the guest
 CGSize text_size(id s, id f, double max_w, long lines = 0);
+bool screen_landscape();
 double screen_scale();                                    // pixels per point
 CGSize screen_points();
 Insets view_safe_insets(id v);                            // how far the system bars and the cutout reach into v, in its window
@@ -94,6 +95,17 @@ void init_bars();
 void init_widgets();
 enum class Glyph : long { Chevron, Check, Back, Search, Spinner, Info };
 id glyph_view(Glyph g, double size, id color);            // autoreleased
+
+// ---- app_rotation.cpp ----
+void init_rotation();                                     // after every UIKit class exists
+void rotation_sync();                                     // main thread, every frame: follows the surface's shape
+unsigned long info_orientations();                        // Info.plist's orientations as a UIInterfaceOrientationMask
+bool info_turns();                                        // both portrait and landscape are among them
+void screen_surface(int* w, int* h);                      // pixels the screen was last laid out for
+void screen_turn(int px_w, int px_h, bool landscape);
+
+// ---- app_system_apps.cpp ----
+void init_system_apps();                                  // after every UIKit class exists
 
 // ---- app_nib.cpp ----
 bool is_nib_archive(const std::string& data);             // app_nib_archive.cpp

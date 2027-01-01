@@ -531,7 +531,7 @@ bool display_size(android_app* app, int& w, int& h) {
 // UI thread: hides the system bars (a swipe shows them transiently) and reports their full extent, the display cutout
 // and the mandatory gesture areas (the home-indicator analogue) to the guest as safe-area insets. Root insets exist
 // once the window is attached, i.e. by the first focus.
-void apply_system_ui(ANativeActivity* activity) {
+void apply_system_ui(ANativeActivity* activity, int window_width = 0) {
     JNIEnv* env = activity->env;
     if (env->PushLocalFrame(16) != JNI_OK) return;
     auto failed = [env] {
@@ -573,6 +573,7 @@ void apply_system_ui(ANativeActivity* activity) {
         jobject inset = env->CallStaticObjectMethod(rect_class,
             env->GetStaticMethodID(rect_class, "max", "(Landroid/graphics/Insets;Landroid/graphics/Insets;)Landroid/graphics/Insets;"), unsafe, gesture);
         jint width = env->CallIntMethod(decor, env->GetMethodID(view_class, "getWidth", "()I"));
+        if (window_width > 0) width = window_width;        // the decor view is measured after the window
         if (failed() || !inset) return;
         auto side = [&](const char* name) { return env->GetIntField(inset, env->GetFieldID(rect_class, name, "I")); };
         const jint top = side("top"), left = side("left"), bottom = side("bottom"), right = side("right");
@@ -588,6 +589,13 @@ void (*g_glue_focus_changed)(ANativeActivity*, int) = nullptr;
 void on_focus_changed(ANativeActivity* activity, int focused) {
     if (focused) apply_system_ui(activity);
     g_glue_focus_changed(activity, focused);
+}
+
+// Turning the device moves the system bars and the cutout to other sides without a change of focus.
+void (*g_glue_window_resized)(ANativeActivity*, ANativeWindow*) = nullptr;
+void on_window_resized(ANativeActivity* activity, ANativeWindow* window) {
+    apply_system_ui(activity, ANativeWindow_getWidth(window));
+    g_glue_window_resized(activity, window);
 }
 
 void on_app_cmd(android_app* app, int32_t cmd) {
@@ -858,6 +866,8 @@ extern "C" JNIEXPORT void xnuroid_on_create(ANativeActivity* activity, void* sav
     ANativeActivity_onCreate(activity, saved_state, saved_state_size);
     g_glue_focus_changed = activity->callbacks->onWindowFocusChanged;
     activity->callbacks->onWindowFocusChanged = on_focus_changed;
+    g_glue_window_resized = activity->callbacks->onNativeWindowResized;
+    activity->callbacks->onNativeWindowResized = on_window_resized;
     apply_system_ui(activity);
 }
 

@@ -205,6 +205,14 @@ struct System {
 
     std::set<id> involved;                                // views constraints mention, and everything above them
     void involve(id v) { for (; v && involved.insert(v).second; v = view_find(v) ? view_find(v)->superview : nullptr) {} }
+    std::set<id> mentioned;                               // views a constraint or a stack places or sizes
+    void mention(id v) { if (v) mentioned.insert(v); involve(v); }
+    // A window gives its root view a frame, whatever that view says about its autoresizing mask, and the frame a view was
+    // given by hand stands as long as no constraint mentions the view.
+    bool has_frame(id v, const ViewExt* e) const {
+        if (e->translates || (e->controller && e->superview && is_kind(e->superview, "UIWindow"))) return true;
+        return !mentioned.count(v) && e->bounds.size.width > 0 && e->bounds.size.height > 0;
+    }
     // A list of a hundred rows that lay themselves out has nothing to solve.
     bool matters(id v, const ViewExt* e) {
         if (!e->translates || involved.count(v) || stacks().count(v)) return true;
@@ -216,7 +224,7 @@ struct System {
         ViewExt* e = view_find(v);
         if (!e || (parent && !matters(v, e))) return;
         Box b;
-        if (e->translates || !parent) {
+        if (has_frame(v, e) || !parent) {
             const CGRect f{{e->center.x - e->bounds.size.width / 2, e->center.y - e->bounds.size.height / 2}, e->bounds.size};
             b.w = f.size.width; b.h = f.size.height;
             b.l = parent ? parent->l + Expr(f.origin.x - pe->bounds.origin.x) : Expr(0);
@@ -302,7 +310,7 @@ struct System {
     }
     void intrinsic(id v, const std::unordered_map<id, double>& widths) {
         ViewExt* e = view_find(v);
-        if (e->translates) return;
+        if (has_frame(v, e)) return;
         const Box& b = boxes[v];
         CGSize z = send<CGSize>(v, "intrinsicContentSize");
         if (e->num_lines != 1 && is_kind(v, "UILabel")) {
@@ -374,8 +382,8 @@ bool solve(id root) {
     bool resized = false;
     for (int pass = 0; pass < 2; ++pass) {
         System y;
-        for (id c : g_active) { const ConstraintExt* k = ext_get<ConstraintExt>(c); y.involve(view_of(k->first)); y.involve(view_of(k->second)); }
-        for (auto& k : stacks()) for (id a : k.second.arranged) y.involve(a);
+        for (id c : g_active) { const ConstraintExt* k = ext_get<ConstraintExt>(c); y.mention(view_of(k->first)); y.mention(view_of(k->second)); }
+        for (auto& k : stacks()) for (id a : k.second.arranged) y.mention(a);
         y.box(root, nullptr, nullptr);
         y.constraints();
         for (id v : y.order) if (auto k = stacks().find(v); k != stacks().end()) y.stack(v, k->second);
@@ -384,7 +392,7 @@ bool solve(id root) {
         for (id v : y.order) {
             ViewExt* e = view_find(v);
             if (auto c = y.contents.find(v); c != y.contents.end()) { const CGSize z{y.value(c->second.w), y.value(c->second.h)}; if (z.width > 0 || z.height > 0) e->content = z; }
-            if (e->translates || v == root) continue;
+            if (y.has_frame(v, e) || v == root) continue;
             const Box &b = y.boxes[v], &p = y.boxes[e->superview];
             const ViewExt* pe = view_find(e->superview);
             const double scale = screen_scale();

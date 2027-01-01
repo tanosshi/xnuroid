@@ -22,6 +22,11 @@ const ttf::Font* system_face() {
     static const bool ok = ttf::load(f, {"/system/fonts/Roboto-Regular.ttf", "/system/fonts/RobotoStatic-Regular.ttf", "/system/fonts/DroidSans.ttf"});
     return ok ? &f : nullptr;
 }
+const ttf::Font* symbol_face() {
+    static ttf::Font f;
+    static const bool ok = ttf::load(f, {"/system/fonts/NotoSansSymbols-Regular-Subsetted.ttf"});
+    return ok ? &f : nullptr;
+}
 uint32_t next_code(const std::u16string& s, size_t& i) {
     const uint32_t c = s[i++];
     if (c >= 0xd800 && c < 0xdc00 && i < s.size() && s[i] >= 0xdc00 && s[i] < 0xe000) return 0x10000 + ((c - 0xd800) << 10) + (s[i++] - 0xdc00u);
@@ -51,7 +56,10 @@ Face face_named(const std::string& name) {
 Face face_of(id font) { FontExt* e = font ? ext_as<FontExt>(font) : nullptr; return e ? face_named(e->name) : Face{system_face(), false}; }
 const ttf::Font* face_for(Face face, uint32_t code) {
     const ttf::Font* s = system_face();
-    return face.font && (!s || face.font == s || ttf::has_glyph(*face.font, code)) ? face.font : s;
+    if (face.font && (!s || ttf::has_glyph(*face.font, code))) return face.font;
+    if (!s || ttf::has_glyph(*s, code)) return s;
+    const ttf::Font* symbols = symbol_face();
+    return symbols && ttf::has_glyph(*symbols, code) ? symbols : s;
 }
 FontMetrics font_metrics(id font) {
     FontExt* e = font ? ext_as<FontExt>(font) : nullptr;
