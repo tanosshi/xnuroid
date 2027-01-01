@@ -575,6 +575,23 @@ const CarImage* image_named(const char* name, int scale_hint) {
     return best;
 }
 
+const uint8_t* data_named(const char* name, uint32_t* length) {
+    std::lock_guard<std::mutex> l(g_reg.mu);
+    auto find = [&](const std::unordered_map<std::string, std::vector<size_t>>& in, const std::string& key) -> const uint8_t* {
+        auto it = in.find(key);
+        if (it == in.end()) return nullptr;
+        for (size_t i : it->second) {
+            const Csi& c = g_reg.entries[i].csi;          // 'RAWD', a zero, the length, then the file as it was
+            if (c.payload_len < 12 || memcmp(c.payload, "DWAR", 4) != 0) continue;
+            *length = std::min(le32(c.payload + 8), c.payload_len - 12);
+            return c.payload + 12;
+        }
+        return nullptr;
+    };
+    if (const uint8_t* p = find(g_reg.by_facet, name)) return p;
+    return find(g_reg.by_name, Registry::base_name(name));
+}
+
 void shutdown() {
     std::lock_guard<std::mutex> l(g_reg.mu);
     for (Entry& e : g_reg.entries) {

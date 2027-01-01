@@ -222,6 +222,7 @@ id layer_animation(id layer, id key) {
 void init_motion() {
     Class V = class_named("UIView");
     defc(V, "areAnimationsEnabled", +[](id, SEL) -> bool { return g_enabled; });
+    defc(V, "_isInAnimationBlock", +[](id, SEL) -> bool { return moving(); });
     defc(V, "setAnimationsEnabled:", +[](id, SEL, bool b) { g_enabled = b; });
     defc(V, "inheritedAnimationDuration", +[](id, SEL) -> double { return moving() ? g_contexts.back().duration : 0; });
     defc(V, "performWithoutAnimation:", +[](id, SEL, id b) { Context c; c.off = true; g_contexts.push_back(c); call(b); g_contexts.pop_back(); });

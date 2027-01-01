@@ -5,6 +5,8 @@
 #include <cmath>
 #include <cstring>
 #include <map>
+#include <set>
+#include <tuple>
 #include <unordered_map>
 
 #include "app_view.hpp"
@@ -154,6 +156,7 @@ struct ConstraintExt : Ext {
     float priority = 1000;
     bool active = false, reported = false;
     ~ConstraintExt() override { release(name); }
+    auto key() const { return std::make_tuple(first, a, relation, second, b, multiplier, constant, priority); }
 };
 std::vector<id> g_active;                                 // retained
 bool g_stale = true;                                      // some constraint system has to be solved again
@@ -174,8 +177,15 @@ void set_active(id c, bool on) {
     ConstraintExt* e = ext_as<ConstraintExt>(c);
     if (!e || e->active == on) return;
     e->active = on;
+    // An app may add the same constraint again on every layout pass; a copy of one in force changes nothing.
+    if (on) {
+        bool copy = false;
+        for (id o : g_active) if ((copy = ext_get<ConstraintExt>(o)->key() == e->key())) break;
+        if (!copy) g_stale = true;
+        g_active.push_back(retain(c));
+        return;
+    }
     g_stale = true;
-    if (on) { g_active.push_back(retain(c)); return; }
     auto it = std::find(g_active.begin(), g_active.end(), c);
     if (it != g_active.end()) { g_active.erase(it); release(c); }
 }
@@ -193,9 +203,18 @@ struct System {
     std::vector<id> order;                                // parents first
     std::vector<id> measured;                             // multi-line labels
 
+    std::set<id> involved;                                // views constraints mention, and everything above them
+    void involve(id v) { for (; v && involved.insert(v).second; v = view_find(v) ? view_find(v)->superview : nullptr) {} }
+    // A list of a hundred rows that lay themselves out has nothing to solve.
+    bool matters(id v, const ViewExt* e) {
+        if (!e->translates || involved.count(v) || stacks().count(v)) return true;
+        for (id k : e->subviews) if (const ViewExt* c = view_find(k); c && matters(k, c)) return true;
+        return false;
+    }
+
     void box(id v, const Box* parent, const ViewExt* pe) {
         ViewExt* e = view_find(v);
-        if (!e) return;
+        if (!e || (parent && !matters(v, e))) return;
         Box b;
         if (e->translates || !parent) {
             const CGRect f{{e->center.x - e->bounds.size.width / 2, e->center.y - e->bounds.size.height / 2}, e->bounds.size};
@@ -237,12 +256,16 @@ struct System {
         return it == boxes.end() ? nullptr : &it->second;
     }
     static Expr part(const Box& b, int a, id item) {
-        const double m = a >= kLeftMargin ? 8 : 0;
+        Insets m;
+        if (a >= kLeftMargin) {
+            const ViewExt* e = ext_as<GuideExt>(item) ? nullptr : view_find(item);
+            if (e && e->controller) { m = view_safe_insets(item); const double side = e->bounds.size.width >= 414 ? 20 : 16; m.left += side; m.right += side; } else m = {8, 8, 8, 8};   // UIKit's defaults
+        }
         switch (a) {
-            case kLeft: case kLeading: case kLeftMargin: case kLeadingMargin: return b.l + Expr(m);
-            case kRight: case kTrailing: case kRightMargin: case kTrailingMargin: return b.l + b.w - Expr(m);
-            case kTop: case kTopMargin: return b.t + Expr(m);
-            case kBottom: case kBottomMargin: return b.t + b.h - Expr(m);
+            case kLeft: case kLeading: case kLeftMargin: case kLeadingMargin: return b.l + Expr(m.left);
+            case kRight: case kTrailing: case kRightMargin: case kTrailingMargin: return b.l + b.w - Expr(m.right);
+            case kTop: case kTopMargin: return b.t + Expr(m.top);
+            case kBottom: case kBottomMargin: return b.t + b.h - Expr(m.bottom);
             case kWidth: return b.w;
             case kHeight: return b.h;
             case kCenterX: case kCenterXMargin: return b.l + b.w * 0.5;
@@ -257,9 +280,10 @@ struct System {
         }
     }
     void constraints() {
+        std::set<decltype(std::declval<ConstraintExt>().key())> seen;
         for (id c : g_active) {
             ConstraintExt* e = ext_get<ConstraintExt>(c);
-            if (!e->first) continue;
+            if (!e->first || !seen.insert(e->key()).second) continue;
             const Box* a = find(e->first, e->second);
             if (!a) continue;
             const Box ab = *a;                            // find() below can move the table
@@ -350,6 +374,8 @@ bool solve(id root) {
     bool resized = false;
     for (int pass = 0; pass < 2; ++pass) {
         System y;
+        for (id c : g_active) { const ConstraintExt* k = ext_get<ConstraintExt>(c); y.involve(view_of(k->first)); y.involve(view_of(k->second)); }
+        for (auto& k : stacks()) for (id a : k.second.arranged) y.involve(a);
         y.box(root, nullptr, nullptr);
         y.constraints();
         for (id v : y.order) if (auto k = stacks().find(v); k != stacks().end()) y.stack(v, k->second);
@@ -411,6 +437,13 @@ bool sweep(id v, int depth) {
 void layout_changed(id v) {
     if (ViewExt* e = view_find(v)) e->needs_layout = true;
     g_stale = true;
+}
+
+void constraints_detach(id v) {
+    auto inside = [v](id item) { id x = view_of(item); while (x && x != v) { const ViewExt* e = view_find(x); x = e ? e->superview : nullptr; } return x == v; };
+    std::vector<id> gone;
+    for (id c : g_active) { const ConstraintExt* e = ext_get<ConstraintExt>(c); if (e->first && e->second && inside(e->first) != inside(e->second)) gone.push_back(c); }
+    for (id c : gone) set_active(c, false);
 }
 
 void layout_tree(id root, int depth) {

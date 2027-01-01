@@ -30,6 +30,9 @@ int load_bundle_dir(const char* dir);
 // rendition (color wells, SVG, HEIF/DWAR data are not decoded here).
 const CarImage* image_named(const char* name, int scale_hint);
 
+// The bytes of a data set (NSDataAsset), owned by the cache; nullptr when the catalog has none of that name.
+const uint8_t* data_named(const char* name, uint32_t* length);
+
 // Release everything (called once at shutdown).
 void shutdown();
 

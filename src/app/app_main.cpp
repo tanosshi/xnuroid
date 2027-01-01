@@ -19,6 +19,8 @@
 
 #include <mutex>
 
+void* trace_call_stub(void* target, const char* name);   // android_loader.cpp
+
 namespace app {
 static std::string describe_address(uintptr_t pc) {
     Dl_info i{};
@@ -36,6 +38,9 @@ void register_guest_protocols(uintptr_t list, uintptr_t size);
 void init_nib();                                  // app_nib.cpp
 void apply_game_patches();                        // app_patches.cpp
 void* gl_resolve(const char* name);               // app_gl.cpp
+void init_metal();                                // app_metal.cpp
+void* metal_resolve(const char* name);
+void init_data_asset();                           // app_cg.cpp
 
 namespace {
 
@@ -254,6 +259,8 @@ void prepare() {
         init_uikit();
         init_text();        // TextKit: subclasses NSMutableAttributedString, so it follows UIKit
         init_nib();
+        init_data_asset();
+        init_metal();
         init_gl();
         init_audio();
         init_av();
@@ -378,9 +385,13 @@ void* resolve_symbol(const std::string& name) {
     // symbol; point it at the real constant-string class so messages to literals dispatch.
     if (name == "___CFConstantStringClassReference") return reinterpret_cast<void*>(class_named("__NSCFConstantString"));
     if (name == "_OBJC_EHTYPE_$_NSException" || name == "_OBJC_EHTYPE_id") { static uint64_t t[8] = {0}; return t; }
+    if (void* p = name.size() > 1 ? metal_resolve(name.c_str() + 1) : nullptr) return p;
     // dynamically looked-up GL entry points (the game resolves some through dlsym/NSAddressOfSymbol)
     if (name.rfind("_gl", 0) == 0 || name.rfind("_egl", 0) == 0) {
-        if (void* p = gl_resolve(name.c_str() + 1)) return p;
+        if (void* p = gl_resolve(name.c_str() + 1)) {
+            static const bool trace = trace_enabled("glcall");
+            return trace ? trace_call_stub(p, name.c_str() + 1) : p;
+        }
     }
     // Swift ABI symbols from the side-loaded Android aarch64 runtime.
     if (name.rfind("_$s", 0) == 0 || name.rfind("_swift_", 0) == 0) {

@@ -56,6 +56,7 @@ uint64_t g_loop_wake = 0;   // bumped by whatever must cut the loop's sleep shor
 pthread_t g_main_thread;
 bool g_main_set = false;
 void (*g_frame_hook)() = nullptr;
+void (*g_operation_hook)() = nullptr;
 }  // namespace
 
 double now_s() {
@@ -234,6 +235,7 @@ static bool guarded(const char* what, const std::function<void()>& fn) {
 // next callback instead of losing the work the two share.
 bool guarded_call(const char* what, const std::function<void()>& fn) { return guarded(what, fn); }
 void set_frame_hook(void (*hook)()) { g_frame_hook = hook; }
+void set_operation_hook(void (*hook)()) { g_operation_hook = hook; }
 void run_loop_wake() {
     { std::lock_guard<std::mutex> l(g_loop_mu); ++g_loop_wake; }
     g_loop_cv.notify_one();
@@ -1467,17 +1469,6 @@ static void init_bundle() {
     });
     init_bundles();
     def(B, "loadNibNamed:owner:options:", +[](id, SEL, id n, id, id) -> id { log("loadNibNamed:%s not supported", utf8(n).c_str()); return arr({}); });
-    // Drive the same path the guest uses against this bundle's own tables, so a real key and value are proven from the
-    // file rather than assumed: the keys come from the parsed table, and the lookup goes through the registered handler.
-    for (const char* t : {"Localizable", "InfoPlist"}) {
-        id d = strings_table(t);
-        if (!d) continue;
-        const auto& ks = arr_items(send(d, "allKeys"));
-        for (size_t i = 0; i < ks.size() && i < 4; ++i) {
-            id v = localized_lookup(ks[i], nullptr, str(t));
-            release(v);
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -2896,6 +2887,7 @@ static void queue_add(id q, id op) {
                 }
                 void* p = pool_push();
                 send<void>(next, "start");
+                if (g_operation_hook) g_operation_hook();
                 pool_pop(p);
                 release(next);
                 {
@@ -3510,6 +3502,10 @@ thread_local Queue* t_running_queue = nullptr;   // the created queue whose work
 struct DispatchGroup { std::atomic<long> count{0}; std::mutex mu; std::condition_variable cv; };
 constexpr uint64_t kDispatchTimeNow = 0, kDispatchTimeForever = ~0ull;
 
+std::mutex g_specific_mu;
+std::map<std::pair<const void*, const void*>, void*> g_specific;
+void* queue_specific(const void* q, const void* key) { std::lock_guard<std::mutex> l(g_specific_mu); auto it = g_specific.find({q, key}); return it == g_specific.end() ? nullptr : it->second; }
+
 void queue_run_serial(Queue* q) {
     for (;;) {
         std::function<void()> fn;
@@ -3702,6 +3698,11 @@ void register_gcd_symbols(std::unordered_map<std::string, void*>& m) {
     r("_dispatch_time", &gcd_time);
     r("_dispatch_walltime", &gcd_walltime);
     r("_dispatch_async", &gcd_async);
+    r("_dispatch_barrier_async", &gcd_async);     // created queues run one block at a time: every block is a barrier
+    r("_dispatch_barrier_sync", &gcd_sync);
+    r("_dispatch_queue_set_specific", +[](void* q, const void* key, void* value, void*) { std::lock_guard<std::mutex> l(g_specific_mu); g_specific[{q, key}] = value; });
+    r("_dispatch_queue_get_specific", +[](void* q, const void* key) -> void* { return queue_specific(q, key); });
+    r("_dispatch_get_specific", +[](const void* key) -> void* { return queue_specific(t_running_queue ? t_running_queue : gcd_get_current_queue(), key); });
     r("_dispatch_async_f", &gcd_async_f);
     r("_dispatch_sync", &gcd_sync);
     r("_dispatch_sync_f", &gcd_sync_f);
@@ -3834,6 +3835,7 @@ void register_foundation2_symbols(std::unordered_map<std::string, void*>& m) {
     r("_NSSetUncaughtExceptionHandler", &fn_NSSetUncaughtExceptionHandler);
     r("_NSDecimalRound", &fn_NSDecimalRound);
     register_gcd_symbols(m);
+    register_dispatch_block_symbols(m);
 }
 
 void init_foundation2() {

@@ -3,6 +3,7 @@
 // OpenGL game rarely shows (alerts are answered with their cancel button so the game is never left waiting).
 #include "app_animation.hpp"
 #include "app_font.hpp"
+#include "app_text.hpp"
 #include "app_view.hpp"
 #include "app.hpp"
 #include "app_swift_abi.hpp"
@@ -86,7 +87,8 @@ const Screen& screen() {
         // The app's minimum iOS bounds the phones it can meet: 320 pt wide ones stop at iOS 15, and bezel-less ones
         // (390 pt, 3x) match a tall surface.
         const double ratio = long_px / short_px;
-        const bool modern = std::atof(utf8(dict_get(info_dictionary(), "MinimumOSVersion")).c_str()) >= 16;
+        const double oldest = std::atof(utf8(dict_get(info_dictionary(), "MinimumOSVersion")).c_str());
+        const bool modern = oldest >= 16 || (oldest >= 11 && dict_get(info_dictionary(), "UILaunchStoryboardName"));
         s.modern = modern;
         s.scale = modern && ratio > 1.9 ? 3 : 2;
         short_pt = !modern ? 320 : s.scale == 3 ? 390 : 375;
@@ -155,21 +157,6 @@ struct ViewExt;                                       // defined below
 static ViewExt* vx_find(id v);                        // lookup only, over both the Ext slot and the side map
 
 struct WindowExt : ViewExt { id root = nullptr; bool key = false; double level = 0; ~WindowExt() override { release(root); } };
-struct VCExt : Ext {
-    id view = nullptr, presented = nullptr, title = nullptr, nib_name = nullptr, storyboard = nullptr;
-    id presenting = nullptr, parent = nullptr;   // weak
-    std::vector<id> children;
-    std::unordered_map<std::string, id> props;
-    bool loading = false, did_load = false;
-    NSUInteger selected = 0;   // UITabBarController: index of the child on screen
-    ~VCExt() override {
-        if (view) if (ViewExt* e = vx_find(view)) e->controller = nullptr;
-        release(view); release(presented); release(title); release(nib_name); release(storyboard);
-        for (id c : children) release(c);
-        for (auto& kv : props) release(kv.second);
-    }
-};
-
 static VCExt* cx(id vc);   // defined below; a controller's state lives here, never in a view ext
 
 static Ext* make_plain_view_ext() { return new ViewExt(); }
@@ -212,19 +199,8 @@ static WindowExt* wx(id v) { return dynamic_cast<WindowExt*>(vx(v)); }
 static VCExt* cx(id vc) {
     if (!vc) return nullptr;
     if (VCExt* c = ext_as<VCExt>(vc)) return c;
-    // The object's Ext slot can already belong to another subsystem (the run showed a controller whose slot held a
-    // foreign ext, so `ext_get<VCExt>` answered null and the child was pushed through a null vector). Keep that ext and
-    // give the controller its own bookkeeping alongside it, rather than dropping the controller or the child.
-    static std::unordered_map<id, VCExt*> side;
-    auto it = side.find(vc);
-    if (it != side.end()) return it->second;
-    VCExt* c = new VCExt();
-    // A controller always has a view: give it the default one here so `vx(controller)` (which answers the controller's
-    // own view) can never hand a null view to the frame setter - the fault at fault=0x18 in the frame hook.
-    const Screen& s0 = screen();
-    c->view = send(send_cls(C_UIView, "alloc"), "initWithFrame:", CGRect{{0, 0}, {s0.w_pt, s0.h_pt}});
-    side[vc] = c;
-    return c;
+    // A Swift controller's slot can hold another record; keep that one and store this beside it.
+    return static_cast<VCExt*>(ext_side(vc, &typeid(VCExt), +[]() -> Ext* { return new VCExt(); }));
 }
 static LayerExt* lx(id l) { return ext_get<LayerExt>(l); }
 
@@ -281,24 +257,32 @@ static void view_set_frame(id v, CGRect r) {
 
 ViewExt* view_find(id v) { return vx_find(v); }
 void view_place(id v, CGRect r) { Change change(v); view_set_frame(v, r); }
+CGSize screen_points() { const Screen& s = screen(); return {s.w_pt, s.h_pt}; }
 Insets view_safe_insets(id v) {
     const Screen& s = screen();
     const ViewExt* e = vx_find(v);
-    if (!e || !s.modern) return {};
+    if (!e) return {};
     const double w = e->bounds.size.width, h = e->bounds.size.height;
     double x = 0, y = 0;
+    Insets out;
+    auto reach = [](double inset, double distance, double size) { return inset > 0 ? std::min(size, std::max(0.0, inset - distance)) : 0.0; };
+    auto cover = [&](const Insets& i, double right, double bottom) {
+        out.top = std::max(out.top, reach(i.top, y, h)); out.left = std::max(out.left, reach(i.left, x, w));
+        out.bottom = std::max(out.bottom, reach(i.bottom, bottom, h)); out.right = std::max(out.right, reach(i.right, right, w));
+    };
     for (id at = v; !is_kind(at, C_UIWindow); at = e->superview, e = vx_find(at)) {
         const ViewExt* p = e->superview ? vx_find(e->superview) : nullptr;
         if (!p) return {};
         x += e->center.x - e->bounds.size.width / 2 - p->bounds.origin.x;
         y += e->center.y - e->bounds.size.height / 2 - p->bounds.origin.y;
+        if (p->controller && p->controller != vx_find(v)->controller) cover(cx(p->controller)->bars, p->bounds.size.width - x - w, p->bounds.size.height - y - h);
     }
+    if (!s.modern) return out;
     const double per_pt = s.content_w / s.w_pt;
     auto side = [&](int i, double bar) { return std::max(0.0, (host_safe_inset(i) * s.px_w - bar) / per_pt); };
     const double right = s.px_w - s.content_x - s.content_w, bottom = s.px_h - s.content_y - s.content_h;
-    auto reach = [](double inset, double distance, double size) { return inset > 0 ? std::min(size, std::max(0.0, inset - distance)) : 0.0; };
-    return {reach(side(0, s.content_y), y, h), reach(side(1, s.content_x), x, w),
-            reach(side(2, bottom), s.h_pt - y - h, h), reach(side(3, right), s.w_pt - x - w, w)};
+    cover({side(0, s.content_y), side(1, s.content_x), side(2, bottom), side(3, right)}, s.w_pt - x - w, s.h_pt - y - h);
+    return out;
 }
 double screen_scale() { const double s = screen().scale; return s > 0 ? s : 1; }
 
@@ -338,8 +322,6 @@ extern "C" void app_host_touch(int pid, int phase, float nx, float ny) {
 }
 
 static id hit_test(id view, CGPoint p_window);
-static void table_sweep(id v, int depth);       // app_uikit.cpp: rows of every table that was reloaded
-static void table_touch_ended(id touched);
 
 static void deliver(const std::vector<id>& touches, const char* sel_name, id event) {
     // group by view, one message per view (UIKit sends each view only the touches that belong to it)
@@ -414,10 +396,29 @@ static void deliver_host_touches() {
         ee->timestamp = t;
         const char* sel_name = te->phase == 0 ? "touchesBegan:withEvent:" : te->phase == 1 ? "touchesMoved:withEvent:" : te->phase == 3 ? "touchesEnded:withEvent:" : "touchesCancelled:withEvent:";
         void* pool = pool_push();
+        static std::map<int, bool> scrolled;              // touches a scroll view took from the view under them
+        if (te->phase == 0) scrolled.erase(h.id);
+        const TouchPhase phase = te->phase == 0 ? TouchPhase::Began : te->phase == 1 ? TouchPhase::Moved : te->phase == 3 ? TouchPhase::Ended : TouchPhase::Cancelled;
+        const bool was_scrolling = scrolled[h.id];
+        const bool scrolling = scroll_touch(te->view, phase, p, t);
+        if (scrolling && !was_scrolling && phase != TouchPhase::Began) {
+            control_cancel(event);
+            deliver({touch}, "touchesCancelled:withEvent:", event);
+            recognizers_on_cancel(touch);
+            table_touch(te->view, TouchPhase::Cancelled);
+        }
+        scrolled[h.id] = scrolling || was_scrolling;
+        if (scrolled[h.id]) {
+            if (te->phase <= 1) te->phase = 2;
+            pool_pop(pool);
+            if (te->phase >= 3) { scrolled.erase(h.id); release(touch); live.erase(h.id); }
+            continue;
+        }
         deliver({touch}, sel_name, event);
         if (te->phase == 0) recognizers_on_begin(touch);
         if (te->phase == 1) recognizers_on_move(touch);
-        if (te->phase == 3) { recognizers_on_end(touch); table_touch_ended(te->view); }
+        if (te->phase == 3) { recognizers_on_end(touch); }
+        table_touch(te->view, phase);
         if (te->phase == 4) recognizers_on_cancel(touch);
         pool_pop(pool);
         // UIKit reports a touch that did not move on the next event dispatch as Stationary, not as Began again. A touch
@@ -497,9 +498,7 @@ static void view_will_appear(id vc, bool appear, int depth = 0) {
         id pv = send(vc, "view");
         id cv = child ? send(child, "view") : nullptr;
         if (pv && cv) {
-            const Screen& s = screen();
-            view_set_frame(cv, {{0, 0}, {s.w_pt, s.h_pt}});
-            if (vx(cv)->superview != pv) add_subview(pv, cv, -1);
+            if (vx(cv)->superview != pv) { view_place(cv, {{0, 0}, vx(pv)->bounds.size}); add_subview(pv, cv, 0); }
         }
         if (child && child != vc) view_will_appear(child, appear, depth + 1);
     }
@@ -523,6 +522,11 @@ static void add_subview(id parent, id child, long index = -1) {
     if (getenv("LOADER_UI_TRACE"))
         log("addSubview %s(%p) <- %s(%p) index %ld", class_name(class_of(parent)), static_cast<void*>(parent),
             class_name(class_of(child)), static_cast<void*>(child), index);
+    if (ce->superview == parent && !pe->subviews.empty()) {  // already there: nothing moves, nothing to lay out
+        const size_t n = pe->subviews.size(), at = index < 0 || static_cast<size_t>(index) >= n ? n - 1 : static_cast<size_t>(index);
+        if (pe->subviews[at] == child) return;
+    }
+    if (ce->superview && ce->superview != parent) constraints_detach(child);
     retain(child);
     if (ce->superview) {
         ViewExt* old = vx(ce->superview);
@@ -551,6 +555,7 @@ static void remove_from_superview(id child) {
     id parent = ce->superview;
     ViewExt* pe = vx(parent);
     send<void>(parent, "willRemoveSubview:", child);
+    constraints_detach(child);
     if (ce->layer && pe->layer) {
         LayerExt* pl = lx(pe->layer);
         auto it = std::find(pl->sublayers.begin(), pl->sublayers.end(), ce->layer);
@@ -729,7 +734,7 @@ void ui_fill(std::vector<uint8_t>& px, int w, int h, double x, double y, double 
             p[0] = static_cast<uint8_t>((p[0] * (255 - a) + r * a) / 255);
             p[1] = static_cast<uint8_t>((p[1] * (255 - a) + g * a) / 255);
             p[2] = static_cast<uint8_t>((p[2] * (255 - a) + b * a) / 255);
-            p[3] = 255;
+            p[3] = static_cast<uint8_t>(a + p[3] * (255 - a) / 255);
         }
     }
 }
@@ -762,7 +767,7 @@ void ui_fill_round(std::vector<uint8_t>& px, int w, int h, double x, double y, d
             p[0] = static_cast<uint8_t>((p[0] * (255 - ai) + static_cast<int>(cr) * ai) / 255);
             p[1] = static_cast<uint8_t>((p[1] * (255 - ai) + static_cast<int>(cg) * ai) / 255);
             p[2] = static_cast<uint8_t>((p[2] * (255 - ai) + static_cast<int>(cb) * ai) / 255);
-            p[3] = 255;
+            p[3] = static_cast<uint8_t>(ai + p[3] * (255 - ai) / 255);
         }
     }
 }
@@ -780,7 +785,7 @@ void ui_blit_crop(std::vector<uint8_t>& px, int w, int h, double x, double y, do
         d[0] = static_cast<uint8_t>(std::min(255u, r + (d[0] * k + 127) / 255));
         d[1] = static_cast<uint8_t>(std::min(255u, g + (d[1] * k + 127) / 255));
         d[2] = static_cast<uint8_t>(std::min(255u, b + (d[2] * k + 127) / 255));
-        d[3] = 255;
+        d[3] = static_cast<uint8_t>(std::min(255u, a + (d[3] * k + 127) / 255));
     };
     const bool whole = u0 == 0 && v0 == 0 && u1 == 1 && v1 == 1;
     if (whole && std::fabs(rw - sw) < 1 && std::fabs(rh - sh) < 1) {   // pixel for pixel
@@ -1149,6 +1154,8 @@ id ui_view_draw(id v, ViewExt* e, int pw, int ph, double scale) {
     return ctx;
 }
 
+bool t_gl_hole = false;   // the frame being painted has a GL view in it
+
 void ui_paint(id v, std::vector<uint8_t>& px, int w, int h, double ox, double oy, double scale, int depth) {
     ViewExt* e = vx_find(v);
     if (!e || e->hidden || depth > 32) return;
@@ -1188,6 +1195,12 @@ void ui_paint(id v, std::vector<uint8_t>& px, int w, int h, double ox, double oy
             ui_fill_round(px, w, h, x, y, vw, vh, radius, cc);
         }
     }
+    if (e->layer && gl_drawable_layer(e->layer)) {
+        t_gl_hole = true;
+        const int x0 = std::max(0, static_cast<int>(std::lround(x))), x1 = std::min(w, static_cast<int>(std::lround(x + vw)));
+        for (int row = std::max(0, static_cast<int>(std::lround(y))), end = std::min(h, static_cast<int>(std::lround(y + vh))); row < end && x1 > x0; ++row)
+            std::memset(&px[(static_cast<size_t>(row) * w + x0) * 4], 0, static_cast<size_t>(x1 - x0) * 4);
+    }
     if (trace_paint) log("paint %s: bg done", class_name(class_of(v)));
     if (ly) ui_paint_layer(e->layer, px, w, h, x, y, vw, vh, scale, e->alpha);
     if (trace_paint) log("paint %s: layer done", class_name(class_of(v)));
@@ -1211,7 +1224,12 @@ void ui_paint(id v, std::vector<uint8_t>& px, int w, int h, double ox, double oy
     else if (prop(v, "title")) ui_draw_text_prop(px, w, h, v, e, x, y, vw, vh, scale, "title", false);
     else if (prop(v, "placeholder")) ui_draw_text_prop(px, w, h, v, e, x, y, vw, vh, scale, "placeholder", true);
     AlphaScope group(e->alpha);
-    for (id s : e->subviews) ui_paint(s, px, w, h, x, y, scale, depth + 1);
+    for (id s : e->subviews) ui_paint(s, px, w, h, x - e->bounds.origin.x * scale, y - e->bounds.origin.y * scale, scale, depth + 1);
+    if (CGRect bar; scroll_indicator(v, &bar)) {
+        ColorExt c;
+        c.r = c.g = c.b = 0; c.a = 0.35;
+        ui_fill_round(px, w, h, x + bar.origin.x * scale, y + bar.origin.y * scale, bar.size.width * scale, bar.size.height * scale, bar.size.width * scale / 2, c);
+    }
 }
 
 // Everything the compositor reads, folded into one value: the cache below then repaints exactly when the tree or a
@@ -1223,7 +1241,10 @@ uint64_t ui_hash(id v, uint64_t seed) {
     mix(reinterpret_cast<uint64_t>(class_of(v)));
     CGRect f = view_frame(e);
     const Shown now = view_shown(v, e);
-    for (double d : {f.origin.x, f.origin.y, now.center.x, now.center.y, now.size.width, now.size.height, now.alpha, now.transform.a, now.transform.d, now.transform.tx, now.transform.ty}) {
+    CGRect bar{{0, 0}, {0, 0}};
+    scroll_indicator(v, &bar);
+    if (e->layer && gl_drawable_layer(e->layer)) mix(7);
+    for (double d : {e->bounds.origin.x, e->bounds.origin.y, bar.origin.y, bar.size.height, f.origin.x, f.origin.y, now.center.x, now.center.y, now.size.width, now.size.height, now.alpha, now.transform.a, now.transform.d, now.transform.tx, now.transform.ty}) {
         uint64_t bits = 0;
         std::memcpy(&bits, &d, sizeof bits);
         mix(bits);
@@ -1296,6 +1317,28 @@ void ui_draw_label(std::vector<uint8_t>& px, int w, int h, id v, const ViewExt* 
     id styled = prop(v, "attributedText"), text = styled ? send(styled, "string") : prop(v, "text");
     if (!text || u16(text).empty()) return;
     id font = prop(v, "font"), colour = prop(v, "textColor");
+    if (styled && !attributed_uniform(styled)) {
+        TextStyle style;
+        style.font = font;
+        style.align = e->text_align;
+        if (colour) any_color(colour, style.color);
+        const TextFrame frame = text_frame(styled, rw / scale, 0, e->num_lines, style);
+        const double top = y + (rh - frame.used.size.height * scale) / 2;
+        for (const TextPiece& p : frame.pieces) {
+            const double rgba[4] = {p.color[0], p.color[1], p.color[2], p.color[3] * e->alpha * t_alpha};
+            const double size = p.size * scale;
+            if (p.image) {
+                const uint8_t* src = nullptr;
+                int sw = 0, sh = 0;
+                if (app::uiimage_bitmap(p.image, &src, &sw, &sh))
+                    ui_blit(px, w, h, x + (p.x + p.box.origin.x) * scale, top + (p.baseline + p.box.origin.y) * scale,
+                            p.box.size.width * scale, p.box.size.height * scale, src, sw, sh, rgba[3]);
+                continue;
+            }
+            ui_text_glyphs(px, w, h, {{p.text, p.width * scale}}, face_of(p.font), size, size, 0, x + p.x * scale, top + p.baseline * scale - size, rw, size, rgba, 0);
+        }
+        return;
+    }
     if (styled) if (id attrs = send(styled, "attributesAtIndex:effectiveRange:", NSUInteger(0), static_cast<NSRange*>(nullptr))) {
         if (id f = dict_get(attrs, "NSFont")) font = f;
         if (id c = dict_get(attrs, "NSColor")) colour = c;
@@ -1369,7 +1412,7 @@ void ui_present() {
     // interpreter while the guest's own frame is mid-execution, and the guest then never reaches its own layout (run
     // 135 logged `super setFrame: ... 320x568` zero times, run 130 logged it once). Painting below reads only the
     // host-side mirrors of the guest's window/view/layer state.
-    if (!compose_only) for (id w : g_windows) table_sweep(w, 0);
+    if (!compose_only) for (id w : std::vector<id>(g_windows)) table_sweep(w);
     // The UIKit appearance sequence. This app's DisplayViewController/KeypadViewController build and attach their
     // subviews from the controller callbacks, so a host that only sends -layoutSubviews to views leaves every child
     // controller's view empty (the first composed frame was a black 320x568 rectangle for exactly that reason).
@@ -1426,6 +1469,8 @@ void ui_present() {
                     if (v) ui_log_tree(v, 2);
                 }
             });
+            // UIKit lays the root view out again once it has appeared; views sized from a sibling's first layout need it.
+            if (id root = cx(we->root)->view) layout_changed(root);
             if (!guarded_call("ui layout (after did-appear)", [&] { layout_tree(w); }))
                 log("present: second -layoutSubviews pass faulted; keeping the tree as it stands");
         }
@@ -1444,7 +1489,7 @@ void ui_present() {
     }
     const bool trace = getenv("LOADER_UI_TRACE") != nullptr;
     if (trace) log("present: %zu windows visible, host surface %s, dump %s", wins.size(), win ? "yes" : "no", dump ? dump : "(none)");
-    if (wins.empty() || (!win && !dump)) return;
+    if (wins.empty()) return;
     const Screen& s = screen();
     static uint64_t composed_hash = 0;
     static size_t composed_count = 0;
@@ -1456,7 +1501,10 @@ void ui_present() {
     for (id w : wins) tree_hash = ui_hash(w, tree_hash ^ reinterpret_cast<uint64_t>(w));
     if (trace) log("present: hash %llx (was %llx), %zu windows, buffer %dx%d",
                    static_cast<unsigned long long>(tree_hash), static_cast<unsigned long long>(composed_hash), wins.size(), tw, th);
-    if (composed_hash != tree_hash || composed_count != wins.size() || tw != s.px_w || th != s.px_h) {
+    static bool gl_hole = false;
+    const bool changed = composed_hash != tree_hash || composed_count != wins.size() || tw != s.px_w || th != s.px_h;
+    if (changed) {
+        t_gl_hole = false;
         if (tw != s.px_w || th != s.px_h) { tw = s.px_w; th = s.px_h; px.assign(static_cast<size_t>(tw) * th * 4, 0); }
         for (size_t i = 3; i < px.size(); i += 4) px[i] = 255;   // opaque black background
         // WindowExt::root is the root view controller; the view tree hangs off the window itself.
@@ -1480,8 +1528,13 @@ void ui_present() {
             root_view ? class_name(class_of(root_view)) : "nil");
         composed_hash = tree_hash;
         composed_count = wins.size();
+        gl_hole = t_gl_hole;
+    }
+    if (gl_present_ui(px, tw, th, changed, gl_hole)) win = nullptr;
+    if (changed) {
         if (win) {
-            if (!gles::ensure_context()) return;
+            gles::ContextScope gl;
+            if (!gl) return;
             if (!tex) {
                 glGenTextures(1, &tex);
                 glBindTexture(GL_TEXTURE_2D, tex);
@@ -1494,7 +1547,7 @@ void ui_present() {
             glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, tw, th, 0, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
         }
     }
-    if (dump) {
+    if (dump && !gl_hole) {
         // A PPM of the composed frame, so a device run can be looked at without a screenshot pipeline. Written for the
         // first few distinct frames of a run and then left alone, which is enough to see the first screen.
         static int written = 0;
@@ -1513,7 +1566,12 @@ void ui_present() {
             if (newest) dump_path += ".tmp";
             if (FILE* f = fopen(dump_path.c_str(), "wb")) {
                 fprintf(f, "P6\n%d %d\n255\n", tw, th);
-                for (int i = 0; i < tw * th; ++i) fwrite(px.data() + static_cast<size_t>(i) * 4, 1, 3, f);
+                std::vector<uint8_t> row(static_cast<size_t>(tw) * 3);
+                for (int y = 0; y < th; ++y) {
+                    const uint8_t* from = px.data() + static_cast<size_t>(y) * tw * 4;
+                    for (int x = 0; x < tw; ++x) { row[x * 3] = from[x * 4]; row[x * 3 + 1] = from[x * 4 + 1]; row[x * 3 + 2] = from[x * 4 + 2]; }
+                    fwrite(row.data(), 1, row.size(), f);
+                }
                 fclose(f);
                 if (newest) rename(dump_path.c_str(), dump);
                 if (!newest || written == 0 || written % 30 == 0)
@@ -1533,7 +1591,8 @@ void ui_present() {
         }
     }
     if (!win) return;
-    gles::present_texture(tex, tw, th);
+    gles::ContextScope gl;
+    if (gl) gles::present_texture(tex, tw, th);
 }
 static id font(const std::string& name, double size, bool bold) {
     id f = alloc(C_UIFont);
@@ -1663,6 +1722,7 @@ struct GRExt : Ext {
     bool fired = false;            // the Began action has been sent (Changed/Ended may follow)
     CGPoint start{}, loc{};        // touch-down and current point, in guest screen points
     double min_press = 0.5;        // UILongPressGestureRecognizer minimumPressDuration
+    double allowable_movement = 10;
     long direction = 0;            // UISwipeGestureRecognizerDirection mask (0 = any)
     uint64_t press_timer = 0;
 };
@@ -1725,8 +1785,7 @@ static void recognizers_on_move(id touch) {
                     gr_fire(ge, g);
                 }
             } else if (is_kind(g, C_ULongGR) && ge->press_timer) {
-                if (std::hypot(te->loc.x - ge->start.x, te->loc.y - ge->start.y) > 10.0) {
-                    ge->press_timer = 0;
+                if (std::hypot(te->loc.x - ge->start.x, te->loc.y - ge->start.y) > ge->allowable_movement) {
                     gr_reset(ge);
                     ge->state = 5;   // Failed
                 }
@@ -1840,22 +1899,30 @@ static void set_root(id w, id vc) {
 
 static void frame_hook() { deliver_host_touches(); ui_present(); }
 
-// LOADER_APP_TAP="x,y@0.5;x,y@2" drives an app that runs headless: each entry is a tap at that guest point, that many
-// seconds after launch. There is no finger and no window to touch, and this is how an app's screens get exercised.
+// LOADER_APP_TAP="x,y@0.5;x,y>x2,y2@2" drives an app that runs headless: each entry is a tap at that guest point, or a
+// drag to a second one, that many seconds after launch. There is no finger and no window to touch, and this is how an
+// app's screens get exercised. Every step waits for the one before, so a busy main thread does not swallow a tap.
+static void headless_finger(CGPoint from, CGPoint to, int step, int steps) {
+    const Screen& s = screen();
+    const double k = steps ? static_cast<double>(step) / steps : 1;
+    const float nx = static_cast<float>((from.x + (to.x - from.x) * k) / s.w_pt), ny = static_cast<float>((from.y + (to.y - from.y) * k) / s.h_pt);
+    app_host_touch(7, step == 0 ? 0 : step <= steps ? 1 : 3, nx, ny);
+    if (step <= steps) timer_add(steps ? 0.02 : 0.06, 0, [=] { headless_finger(from, to, step + 1, steps); });
+}
 static void install_headless_taps() {
     const char* spec = getenv("LOADER_APP_TAP");
     if (!spec) return;
-    const Screen& s = screen();
     std::string all(spec);
     for (size_t i = 0; i < all.size();) {
-        size_t end = all.find(';', i);
-        std::string item = all.substr(i, end == std::string::npos ? std::string::npos : end - i);
-        double x = 0, y = 0, at = 0.5;
-        if (sscanf(item.c_str(), " %lf , %lf @ %lf", &x, &y, &at) >= 2) {
-            float nx = static_cast<float>(x / s.w_pt), ny = static_cast<float>(y / s.h_pt);
-            log("headless tap %.0f,%.0f after %.2fs", x, y, at);
-            timer_add(at, 0, [nx, ny] { app_host_touch(7, 0, nx, ny); });
-            timer_add(at + 0.06, 0, [nx, ny] { app_host_touch(7, 3, nx, ny); });
+        const size_t end = all.find(';', i);
+        const std::string item = all.substr(i, end == std::string::npos ? std::string::npos : end - i);
+        CGPoint p{0, 0}, q{0, 0};
+        double at = 0.5;
+        if (sscanf(item.c_str(), " %lf , %lf > %lf , %lf @ %lf", &p.x, &p.y, &q.x, &q.y, &at) >= 4) {
+            timer_add(at, 0, [=] { headless_finger(p, q, 0, 12); });
+        } else if (sscanf(item.c_str(), " %lf , %lf @ %lf", &p.x, &p.y, &at) >= 2) {
+            log("headless tap %.0f,%.0f after %.2fs", p.x, p.y, at);
+            timer_add(at, 0, [=] { headless_finger(p, p, 0, 0); });
         }
         if (end == std::string::npos) break;
         i = end + 1;
@@ -2424,6 +2491,7 @@ extern "C" int app_UIApplicationMain(int argc, char** argv, id principal, id del
     if (!pc) { id p = dict_get(info_dictionary(), "NSPrincipalClass"); if (p) pc = class_named(utf8(p).c_str()); }
     if (!pc) pc = C_UIApplication;
     g_app = send(send_cls(pc, "alloc"), "init");
+    armv7::publish_application(g_app);
     const std::string dname = delegate_name ? utf8(delegate_name) : g_armv7_delegate_name;
     log("UIApplicationMain: application %s, delegate %s", class_name(pc), dname.empty() ? "(from nib)" : dname.c_str());
     if (!dname.empty()) {
@@ -2605,6 +2673,11 @@ static void define_view_class() {
         e->autoresize = static_cast<NSUInteger>(send<long>(coder, "decodeIntegerForKey:", str("UIAutoresizingMask")));
         id bg = send(coder, "decodeObjectForKey:", str("UIBackgroundColor"));
         if (bg) e->background = retain(bg);
+        e->content_mode = send<long>(coder, "decodeIntegerForKey:", str("UIContentMode"));
+        if (send<bool>(coder, "decodeBoolForKey:", str("UIViewDoesNotTranslateAutoresizingMaskIntoConstraints"))) e->translates = false;
+        for (auto [key, to] : {std::pair{"UIViewContentHuggingPriority", e->hugging}, std::pair{"UIViewContentCompressionResistancePriority", e->resistance}})
+            if (id p = send(coder, "decodeObjectForKey:", str(key)); is_string(p)) { const CGPoint v = parse_point_string(utf8(p)); to[0] = static_cast<float>(v.x); to[1] = static_cast<float>(v.y); }
+        if (id tint = send(coder, "decodeObjectForKey:", str("UITintColor"))) send<void>(self, "setTintColor:", tint);
         id subs = send(coder, "decodeObjectForKey:", str("UISubviews"));
         for (id sv : arr_items(subs)) add_subview(self, sv);
         return self;
@@ -2661,8 +2734,10 @@ static void define_view_class() {
     def(V, "backgroundColor", +[](id self, SEL) -> id { return vx(self)->background; });
     def(V, "setBackgroundColor:", +[](id self, SEL, id c) { ViewExt* e = vx(self); id o = e->background; e->background = retain(c); release(o); });
     def(V, "setClearsContextBeforeDrawing:", +[](id, SEL, bool) {});
-    def(V, "setTintColor:", +[](id, SEL, id) {});
-    def(V, "tintColor", +[](id, SEL) -> id { return color(0, 0.48, 1, 1); });
+    def(V, "setTintColor:", +[](id self, SEL, id c) { view_put(self, "#tint", c); });
+    def(V, "tintColor", +[](id self, SEL) -> id { for (id v = self; v; v = vx(v)->superview) if (id c = view_get(v, "#tint")) return c; return color(0, 0.48, 1, 1); });
+    defc(V, "appearance", +[](id, SEL) -> id { return nullptr; });
+    defc(V, "appearanceWhenContainedInInstancesOfClasses:", +[](id, SEL, id) -> id { return nullptr; });
     def(V, "layer", +[](id self, SEL) -> id { return view_layer(self); });
     def(V, "superview", +[](id self, SEL) -> id { return vx(self)->superview; });
     def(V, "subviews", +[](id self, SEL) -> id { return arr(vx(self)->subviews); });
@@ -2692,8 +2767,8 @@ static void define_view_class() {
     });
     def(V, "isDescendantOfView:", +[](id self, SEL, id v) -> bool { for (id x = self; x; x = vx(x)->superview) if (x == v) return true; return false; });
     def(V, "viewWithTag:", +[](id self, SEL, long tag) -> id {
-        std::vector<id> q = {self};
-        while (!q.empty()) { id v = q.front(); q.erase(q.begin()); if (vx(v)->tag == tag) return v; for (id c : vx(v)->subviews) q.push_back(c); }
+        if (vx(self)->tag == tag) return self;            // depth first, like UIKit: a cell's own label before its accessory
+        for (id v : vx(self)->subviews) if (id found = send(v, "viewWithTag:", tag)) return found;
         return nullptr;
     });
     def(V, "nextResponder", +[](id self, SEL) -> id { ViewExt* e = vx(self); return e->controller ? e->controller : e->superview; });
@@ -2760,6 +2835,11 @@ static void define_view_class() {
     init_autolayout();
 }
 
+void view_add(id parent, id child, long index) { add_subview(parent, child, index); }
+void view_remove(id child) { remove_from_superview(child); }
+VCExt* controller_state(id vc) { return cx(vc); }
+void controller_appear(id vc, bool appear) { view_will_appear(vc, appear); }
+id view_get(id v, const char* key) { return prop(v, key); }
 static id prop(id view, const char* key) { auto& p = vx(view)->props; auto it = p.find(key); return it == p.end() ? nullptr : it->second; }
 static void set_prop(id view, const char* key, id v) {
     layout_changed(view);                                 // the text, font or image decides the intrinsic size
@@ -2769,9 +2849,10 @@ static void set_prop(id view, const char* key, id v) {
     p[key] = c;
     release(old);
 }
+void view_put(id v, const char* key, id value) { set_prop(v, key, value); }
 
 // UIBezierPath's drawing style, kept beside the object: its one Ext slot holds the path geometry itself.
-struct BPState { id fill = nullptr, stroke = nullptr; double lw = 1; };
+struct BPState { double lw = 1; };
 static std::mutex g_bp_mu;
 static std::unordered_map<id, BPState> g_bp_map;
 static BPState& bps(id p) {
@@ -2783,76 +2864,6 @@ static BPState& bps(id p) {
     def(CLS, GET, +[](id self, SEL) -> id { return prop(self, GET); });                             \
     def(CLS, SET, +[](id self, SEL, id v) { set_prop(self, GET, v); });
 #define PROP_NOP_LONG(CLS, SET) def(CLS, SET, +[](id, SEL, long) {});
-
-// ---------------------------------------------------------------------------------------------------------------
-// UITableView rows
-// ---------------------------------------------------------------------------------------------------------------
-// A table's content comes from its data source. A list that built no cells would leave an app's screens blank and
-// untappable, so the rows are materialised as the table's subviews and rebuilt whenever the table is reloaded.
-static void table_reload(id tv) {
-    id ds = prop(tv, "dataSource");
-    if (id old = prop(tv, "#cells")) for (id c : arr_items(old)) remove_from_superview(c);
-    id cells = send_cls(class_named("NSMutableArray"), "array");
-    id paths = send_cls(class_named("NSMutableArray"), "array");
-    double width = vx(tv)->bounds.size.width;
-    double y = vx(tv)->bounds.origin.y;
-    double rowh = 44;
-    if (id n = prop(tv, "#rowh")) rowh = num_dval(n);
-    long sections = 1;
-    if (ds && responds(ds, sel("numberOfSectionsInTableView:"))) sections = send<long>(ds, "numberOfSectionsInTableView:", tv);
-    for (long s = 0; s < sections; ++s) {
-        if (ds && responds(ds, sel("tableView:viewForHeaderInSection:"))) {
-            id h = send(ds, "tableView:viewForHeaderInSection:", num_i(s));
-            if (h) {
-                double hh = 28;
-                if (responds(ds, sel("tableView:heightForHeaderInSection:"))) hh = send<double>(ds, "tableView:heightForHeaderInSection:", num_i(s));
-                view_set_frame(h, {{0, y}, {width, hh}});
-                if (vx(h)->superview != tv) add_subview(tv, h, -1);
-                y += hh;
-            }
-        }
-        long rows = ds && responds(ds, sel("tableView:numberOfRowsInSection:")) ? send<long>(ds, "tableView:numberOfRowsInSection:", num_i(s)) : 0;
-        for (long r = 0; r < rows; ++r) {
-            id ip = send_cls(class_named("NSIndexPath"), "indexPathForRow:inSection:", r, s);
-            double h = rowh;
-            if (ds && responds(ds, sel("tableView:heightForRowAtIndexPath:"))) h = send<double>(ds, "tableView:heightForRowAtIndexPath:", ip);
-            id cell = ds && responds(ds, sel("tableView:cellForRowAtIndexPath:")) ? send(ds, "tableView:cellForRowAtIndexPath:", ip) : nullptr;
-            if (!cell) continue;
-            view_set_frame(cell, {{0, y}, {width, h}});
-            if (vx(cell)->superview != tv) add_subview(tv, cell, -1);
-            send<void>(cells, "addObject:", cell);
-            send<void>(paths, "addObject:", ip);
-            y += h;
-        }
-    }
-    set_prop(tv, "#cells", cells);
-    set_prop(tv, "#paths", paths);
-    set_prop(tv, "#dirty", nullptr);
-}
-static void table_mark_dirty(id tv) { set_prop(tv, "#dirty", num_i(1)); }
-static void table_sweep(id v, int depth) {
-    if (!v || depth > 32) return;
-    if (is_kind(v, "UITableView") && prop(v, "#dirty")) table_reload(v);
-    std::vector<id> kids = vx(v) ? vx(v)->subviews : std::vector<id>();   // reloading added subviews
-    for (id k : kids) table_sweep(k, depth + 1);
-}
-// A tap on a row selects it, which is how most screens of a list-driven app open.
-static void table_touch_ended(id touched) {
-    for (id v = touched; v; v = vx(v) ? vx(v)->superview : nullptr) {
-        id table = vx(v)->superview;
-        if (!table || !is_kind(table, "UITableView")) continue;
-        auto cells = arr_items(prop(table, "#cells"));
-        auto paths = arr_items(prop(table, "#paths"));
-        for (size_t i = 0; i < cells.size() && i < paths.size(); ++i) {
-            if (cells[i] != v) continue;
-            id del = prop(table, "delegate");
-            if (!del) del = prop(table, "dataSource");
-            if (del && responds(del, sel("tableView:didSelectRowAtIndexPath:")))
-                send<void>(del, "tableView:didSelectRowAtIndexPath:", table, paths[i]);
-            return;
-        }
-    }
-}
 
 static void define_controls() {
     Class CTL = def_class("UIControl", "UIView");
@@ -2867,6 +2878,11 @@ static void define_controls() {
     def(L, "setTextAlignment:", +[](id self, SEL, long a) { vx(self)->text_align = a; });
     PROP_NOP_LONG(L, "setLineBreakMode:")
     def(L, "setNumberOfLines:", +[](id self, SEL, long n) { vx(self)->num_lines = n; layout_changed(self); });
+    def(L, "_setFirstLineBaselineFrameOriginY:", +[](id self, SEL, double y) {
+        CGRect f = send<CGRect>(self, "frame");
+        f.origin.y = y - font_metrics(send<id>(self, "font")).ascent;
+        send<void>(self, "setFrame:", f);
+    });
     def(L, "text", +[](id self, SEL) -> id { id a = prop(self, "attributedText"); return a ? send(a, "string") : prop(self, "text"); });
     def(L, "setText:", +[](id self, SEL, id t) { t = t ? send(t, "copy") : nullptr; set_prop(self, "text", t); release(t); set_prop(self, "attributedText", nullptr); layout_changed(self); });
     def(L, "attributedText", +[](id self, SEL) -> id { return prop(self, "attributedText"); });
@@ -2889,6 +2905,13 @@ static void define_controls() {
     def(L, "setEnabled:", +[](id, SEL, bool) {});
     def(L, "sizeThatFits:", +[](id self, SEL, CGSize max) -> CGSize {
         id styled = prop(self, "attributedText"), font = prop(self, "font");
+        if (styled && !attributed_uniform(styled)) {
+            TextStyle style;
+            style.font = font;
+            const CGSize z = text_frame(styled, vx(self)->num_lines == 1 ? 0 : max.width, 0, vx(self)->num_lines, style).used.size;
+            const double k = screen_scale();
+            return {std::ceil(z.width * k) / k, std::ceil(z.height * k) / k};
+        }
         if (styled) if (id attrs = send(styled, "attributesAtIndex:effectiveRange:", NSUInteger(0), static_cast<NSRange*>(nullptr))) if (id f = dict_get(attrs, "NSFont")) font = f;
         id text = send(self, "text");
         if (!text || u16(text).empty()) return {0, 0};
@@ -2955,74 +2978,9 @@ static void define_controls() {
     def(TF, "isFirstResponder", +[](id, SEL) -> bool { return false; });
     def(TF, "isEditing", +[](id, SEL) -> bool { return false; });
 
-    Class TV = def_class("UITextView", "UIView");
-    PROP_OBJ(TV, "text", "setText:")
-    PROP_OBJ(TV, "font", "setFont:")
-    PROP_OBJ(TV, "delegate", "setDelegate:")
-    for (const char* s : {"setEditable:", "setScrollEnabled:", "setTextAlignment:", "setDataDetectorTypes:", "setSelectable:"}) def(TV, s, +[](id, SEL, long) {});
-
-    Class SV = def_class("UIScrollView", "UIView");
-    PROP_OBJ(SV, "delegate", "setDelegate:")
-    for (const char* s : {"setScrollEnabled:", "setPagingEnabled:", "setShowsHorizontalScrollIndicator:", "setShowsVerticalScrollIndicator:", "setBounces:",
-                          "setScrollsToTop:", "setDelaysContentTouches:", "setAlwaysBounceVertical:", "setDecelerationRate:", "setIndicatorStyle:"})
-        def(SV, s, +[](id, SEL, long) {});
-    def(SV, "setContentSize:", +[](id self, SEL, CGSize z) { vx(self)->content = z; });
-    def(SV, "contentSize", +[](id self, SEL) -> CGSize { return vx(self)->content; });
-    def(SV, "setContentOffset:", +[](id, SEL, CGPoint) {});
-    def(SV, "setContentOffset:animated:", +[](id, SEL, CGPoint, bool) {});
-    def(SV, "contentOffset", +[](id, SEL) -> CGPoint { return {0, 0}; });
-    def(SV, "setContentInset:", +[](id, SEL, CGRect) {});
-    def(SV, "scrollRectToVisible:animated:", +[](id, SEL, CGRect, bool) {});
-    def(SV, "flashScrollIndicators", +[](id, SEL) {});
-
-    Class TBV = def_class("UITableView", "UIScrollView");
-    def(TBV, "initWithFrame:style:", +[](id self, SEL, CGRect r, long) -> id { return send(self, "initWithFrame:", r); });
-    def(TBV, "dataSource", +[](id self, SEL) -> id { return prop(self, "dataSource"); });
-    def(TBV, "setDataSource:", +[](id self, SEL, id v) { set_prop(self, "dataSource", v); table_mark_dirty(self); });
-    def(TBV, "rowHeight", +[](id self, SEL) -> double { id n = prop(self, "#rowh"); return n ? num_dval(n) : 44; });
-    def(TBV, "setRowHeight:", +[](id self, SEL, double h) { set_prop(self, "#rowh", num_d(h)); table_mark_dirty(self); });
-    for (const char* s : {"setSeparatorStyle:", "setSeparatorColor:", "setAllowsSelection:", "setSectionHeaderHeight:", "setSectionFooterHeight:",
-                          "setEstimatedRowHeight:", "setBackgroundView:", "setTableHeaderView:", "setTableFooterView:", "setEditing:"})
-        def(TBV, s, +[](id, SEL, long) {});
-    for (const char* s : {"beginUpdates", "endUpdates"}) def(TBV, s, +[](id, SEL) {});
-    def(TBV, "reloadData", +[](id self, SEL) { table_mark_dirty(self); });
-    PROP_OBJ(TBV, "delegate", "setDelegate:")
-    def(TBV, "dequeueReusableCellWithIdentifier:", +[](id, SEL, id) -> id { return nullptr; });
-    def(TBV, "visibleCells", +[](id, SEL) -> id { return arr({}); });
-    def(TBV, "indexPathForSelectedRow", +[](id, SEL) -> id { return nullptr; });
-    def(TBV, "deselectRowAtIndexPath:animated:", +[](id, SEL, id, bool) {});
-    def(TBV, "insertRowsAtIndexPaths:withRowAnimation:", +[](id, SEL, id, long) {});
-    def(TBV, "deleteRowsAtIndexPaths:withRowAnimation:", +[](id, SEL, id, long) {});
-    def(TBV, "reloadRowsAtIndexPaths:withRowAnimation:", +[](id, SEL, id, long) {});
-    def(TBV, "cellForRowAtIndexPath:", +[](id, SEL, id) -> id { return nullptr; });
-    def(TBV, "scrollToRowAtIndexPath:atScrollPosition:animated:", +[](id, SEL, id, long, bool) {});
-    Class CELL = def_class("UITableViewCell", "UIView");
-    def(CELL, "initWithStyle:reuseIdentifier:", +[](id self, SEL, long, id) -> id { return send(self, "initWithFrame:", CGRect{{0, 0}, {320, 44}}); });
-    def(CELL, "initWithFrame:reuseIdentifier:", +[](id self, SEL, CGRect r, id) -> id { return send(self, "initWithFrame:", r); });
-    def(CELL, "contentView", +[](id self, SEL) -> id {
-        id v = prop(self, "#content");
-        if (!v) { v = autorelease(send(send_cls(C_UIView, "alloc"), "initWithFrame:", send<CGRect>(self, "bounds"))); set_prop(self, "#content", v); add_subview(self, v); }
-        return v;
-    });
-    def(CELL, "textLabel", +[](id self, SEL) -> id {
-        id l = prop(self, "#text");
-        if (!l) { l = autorelease(send(send_cls(class_named("UILabel"), "alloc"), "initWithFrame:", CGRect{{0, 0}, {0, 0}})); set_prop(self, "#text", l); }
-        return l;
-    });
-    def(CELL, "detailTextLabel", +[](id self, SEL) -> id {
-        id l = prop(self, "#detail");
-        if (!l) { l = autorelease(send(send_cls(class_named("UILabel"), "alloc"), "initWithFrame:", CGRect{{0, 0}, {0, 0}})); set_prop(self, "#detail", l); }
-        return l;
-    });
-    def(CELL, "imageView", +[](id self, SEL) -> id {
-        id l = prop(self, "#image");
-        if (!l) { l = autorelease(send(send_cls(class_named("UIImageView"), "alloc"), "initWithFrame:", CGRect{{0, 0}, {0, 0}})); set_prop(self, "#image", l); }
-        return l;
-    });
-    for (const char* s : {"setSelectionStyle:", "setAccessoryType:", "setAccessoryView:", "setSelected:", "setBackgroundView:", "setSelectedBackgroundView:", "setIndentationLevel:"})
-        def(CELL, s, +[](id, SEL, long) {});
-    def(CELL, "prepareForReuse", +[](id, SEL) {});
-    def(CELL, "reuseIdentifier", +[](id, SEL) -> id { return nullptr; });
+    init_scroll_views();
+    init_text_views();
+    init_tables();
 
     Class WV = def_class("UIWebView", "UIView");
     PROP_OBJ(WV, "delegate", "setDelegate:")
@@ -3043,31 +3001,11 @@ static void define_controls() {
     for (const char* s : {"setScalesPageToFit:", "setDataDetectorTypes:", "setAllowsInlineMediaPlayback:", "setMediaPlaybackRequiresUserAction:", "setSuppressesIncrementalRendering:"})
         def(WV, s, +[](id, SEL, long) {});
 
-    Class AI = def_class("UIActivityIndicatorView", "UIView");
-    def(AI, "initWithActivityIndicatorStyle:", +[](id self, SEL, long) -> id { return send(self, "initWithFrame:", CGRect{{0, 0}, {20, 20}}); });
-    for (const char* s : {"startAnimating", "stopAnimating"}) def(AI, s, +[](id, SEL) {});
-    def(AI, "isAnimating", +[](id, SEL) -> bool { return false; });
-    for (const char* s : {"setHidesWhenStopped:", "setActivityIndicatorViewStyle:", "setColor:"}) def(AI, s, +[](id, SEL, long) {});
-
-    Class TB = def_class("UIToolbar", "UIView");
-    for (const char* s : {"setItems:", "setItems:animated:", "setBarStyle:", "setTintColor:", "setTranslucent:"}) def(TB, s, +[](id, SEL, id) {});
-    Class BBI = def_class("UIBarButtonItem", "NSObject");
-    def(BBI, "initWithTitle:style:target:action:", +[](id self, SEL, id, long, id, SEL) -> id { return self; });
-    def(BBI, "initWithBarButtonSystemItem:target:action:", +[](id self, SEL, long, id, SEL) -> id { return self; });
-    def(BBI, "initWithCustomView:", +[](id self, SEL, id) -> id { return self; });
-    def(BBI, "setEnabled:", +[](id, SEL, bool) {});
-    def_class("UINavigationBar", "UIView");
-    Class NI = def_class("UINavigationItem", "NSObject");
-    for (const char* s : {"setTitle:", "setRightBarButtonItem:", "setLeftBarButtonItem:", "setTitleView:", "setHidesBackButton:", "setBackBarButtonItem:"})
-        def(NI, s, +[](id, SEL, id) {});
+    init_widgets();
     def_class("UIPageControl", "UIControl");
-    def_class("UISwitch", "UIControl");
-    def_class("UISlider", "UIControl");
-    def_class("UISegmentedControl", "UIControl");
     def_class("UIProgressView", "UIView");
     def_class("UIPickerView", "UIView");
     def_class("UIDatePicker", "UIControl");
-    def_class("UISearchBar", "UIView");
     def_class("UICollectionView", "UIScrollView");
     def_class("UIVisualEffectView", "UIView");
 
@@ -3157,6 +3095,7 @@ static void define_controls() {
     }
     // the continuous recognizers answer their configuration for real, so a handler that reads them behaves
     if (C_UISwipeGR) def(C_UISwipeGR, "setDirection:", +[](id self, SEL, long d) { ext_get<GRExt>(self)->direction = d; });
+    if (C_ULongGR) def(C_ULongGR, "setAllowableMovement:", +[](id self, SEL, double v) { ext_get<GRExt>(self)->allowable_movement = v; });
     if (C_ULongGR) def(C_ULongGR, "setMinimumPressDuration:", +[](id self, SEL, double s) { ext_get<GRExt>(self)->min_press = s; });
 
     // UIBezierPath carries real geometry and draws through the current UIGraphics context. Its drawing style lives
@@ -3165,8 +3104,6 @@ static void define_controls() {
         std::lock_guard<std::mutex> l(g_bp_mu);
         auto it = g_bp_map.find(o);
         if (it == g_bp_map.end()) return;
-        release(it->second.fill);
-        release(it->second.stroke);
         g_bp_map.erase(it);
     });
     Class BP = def_class("UIBezierPath", "NSObject");
@@ -3193,92 +3130,22 @@ static void define_controls() {
     def(BP, "CGPath", +[](id self, SEL) -> id { return self; });   // CGPathRef and UIBezierPath share the geometry
     def(BP, "setLineWidth:", +[](id self, SEL, double w) { bps(self).lw = w; });
     def(BP, "lineWidth", +[](id self, SEL) -> double { return bps(self).lw; });
-    def(BP, "setFillColor:", +[](id self, SEL, id c) { id o = bps(self).fill; bps(self).fill = retain(c); release(o); });
-    def(BP, "setStrokeColor:", +[](id self, SEL, id c) { id o = bps(self).stroke; bps(self).stroke = retain(c); release(o); });
     def(BP, "fill", +[](id self, SEL) {
         id ctx = uigraphics_current();
-        double c[4] = {0, 0, 0, 1};
-        any_color(bps(self).fill, c);
-        if (ctx) cg_fill_path_obj(ctx, self, false, c, 1);
+        if (const double* c = cg_context_color(ctx, false)) cg_fill_path_obj(ctx, self, false, c, 1);
     });
     def(BP, "fillWithBlendMode:alpha:", +[](id self, SEL, long, double a) {
         id ctx = uigraphics_current();
-        double c[4] = {0, 0, 0, 1};
-        any_color(bps(self).fill, c);
-        if (ctx) cg_fill_path_obj(ctx, self, false, c, a);
+        if (const double* c = cg_context_color(ctx, false)) cg_fill_path_obj(ctx, self, false, c, a);
     });
     def(BP, "stroke", +[](id self, SEL) {
         id ctx = uigraphics_current();
-        double c[4] = {0, 0, 0, 1};
-        any_color(bps(self).stroke, c);
-        if (ctx) cg_stroke_path_obj(ctx, self, c, bps(self).lw, 1);
+        if (const double* c = cg_context_color(ctx, true)) cg_stroke_path_obj(ctx, self, c, bps(self).lw, 1);
     });
     def(BP, "addClip", +[](id self, SEL) {
         id ctx = uigraphics_current();
         if (ctx) cg_clip_path_obj(ctx, self, false);
     });
-
-    Class PS = def_class("NSParagraphStyle", "NSObject");
-    def_class("NSMutableParagraphStyle", "NSParagraphStyle");
-    defc(PS, "defaultParagraphStyle", +[](id self, SEL) -> id { return autorelease(alloc(reinterpret_cast<Class>(self))); });
-    for (const char* s : {"setAlignment:", "setLineBreakMode:", "setLineSpacing:", "setParagraphSpacing:"}) def(PS, s, +[](id, SEL, long) {});
-    def(PS, "copyWithZone:", +[](id self, SEL, void*) -> id { return retain(self); });
-    def(PS, "mutableCopyWithZone:", +[](id self, SEL, void*) -> id { return retain(self); });
-    Class SH = def_class("NSShadow", "NSObject");
-    for (const char* s : {"setShadowColor:", "setShadowBlurRadius:"}) def(SH, s, +[](id, SEL, id) {});
-    def(SH, "setShadowOffset:", +[](id, SEL, CGSize) {});
-    Class AT = def_class("NSAttributedString", "NSObject");
-    def_class("NSMutableAttributedString", "NSAttributedString");
-    // one run: the string and a single attribute dictionary covering all of it
-    struct AttrExt : Ext { id s = nullptr, attrs = nullptr; ~AttrExt() override { release(s); release(attrs); } };
-    // An attributed string can reach these selectors without having gone through one of our initialisers (a class
-    // cluster member, `mutableCopy`, an object built by the guest's own Swift code), so a plain lookup answered null and
-    // the field write faulted at offset 0x8 - the frame-hook fault at module+0x2c41e0. Mint the record on first use.
-    // Attributed strings are plain objects: the record goes into their Ext slot, or beside a foreign ext.
-    static auto atx = [](id str) -> AttrExt* {
-        if (!str || !has_header(str)) return nullptr;
-        if (AttrExt* e = ext_as<AttrExt>(str)) return e;
-        Ext*& slot = ext_slot(str);
-        if (!slot) { AttrExt* e = new AttrExt(); slot = e; return e; }
-        static std::unordered_map<id, AttrExt*> side;
-        auto it = side.find(str);
-        if (it != side.end()) return it->second;
-        AttrExt* e = new AttrExt();
-        side[str] = e;
-        return e;
-    };
-    def(AT, "initWithString:", +[](id self, SEL, id s) -> id { atx(self)->s = send(s, "copy"); return self; });
-    def(AT, "initWithString:attributes:", +[](id self, SEL, id s, id a) -> id {
-        auto* e = atx(self);
-        e->s = send(s, "copy");
-        e->attrs = send(a, "copy");
-        return self;
-    });
-    def(AT, "attributesAtIndex:effectiveRange:", +[](id self, SEL, NSUInteger, NSRange* r) -> id {
-        auto* e = atx(self);
-        if (r) *r = {0, u16(e->s).size()};
-        return e->attrs;
-    });
-    def(AT, "attribute:atIndex:effectiveRange:", +[](id self, SEL, id name, NSUInteger, NSRange* r) -> id {
-        auto* e = atx(self);
-        if (r) *r = {0, u16(e->s).size()};
-        return e->attrs ? dict_get(e->attrs, name) : nullptr;
-    });
-    def(AT, "string", +[](id self, SEL) -> id { return atx(self)->s; });
-    def(AT, "length", +[](id self, SEL) -> NSUInteger { return u16(atx(self)->s).size(); });
-    static auto merge = [](id self, id more, bool replace) {
-        auto* e = atx(self);
-        id d = dict_new(true);
-        if (e->attrs && !replace) send<void>(d, "addEntriesFromDictionary:", e->attrs);
-        if (more) send<void>(d, "addEntriesFromDictionary:", more);
-        release(e->attrs);
-        e->attrs = d;
-    };
-    def(AT, "addAttribute:value:range:", +[](id self, SEL, id key, id value, NSRange) { if (key && value) merge(self, send_cls(class_named("NSDictionary"), "dictionaryWithObject:forKey:", value, key), false); });
-    def(AT, "addAttributes:range:", +[](id self, SEL, id more, NSRange) { merge(self, more, false); });
-    def(AT, "setAttributes:range:", +[](id self, SEL, id all, NSRange) { merge(self, all, true); });
-    def(AT, "boundingRectWithSize:options:context:", +[](id self, SEL, CGSize max, NSUInteger, id) -> CGRect { return {{0, 0}, text_size(atx(self)->s, atx(self)->attrs ? dict_get(atx(self)->attrs, "NSFont") : nullptr, max.width)}; });
-    def(AT, "size", +[](id self, SEL) -> CGSize { return text_size(atx(self)->s, atx(self)->attrs ? dict_get(atx(self)->attrs, "NSFont") : nullptr, 0); });
 }
 
 // UIDocumentPickerViewController: presenting it opens the system picker; the delegate gets file URLs for what was
@@ -3402,6 +3269,7 @@ static void define_window_vc_app() {
         id n = send(coder, "decodeObjectForKey:", str("UINibName"));
         e->nib_name = retain(n);
         e->storyboard = retain(send(coder, "decodeObjectForKey:", str("UIStoryboard")));
+        controller_decode(self, coder);
         return self;
     });
     def(VC, "view", +[](id self, SEL) -> id {
@@ -3412,6 +3280,7 @@ static void define_window_vc_app() {
         if (!e->view) {
             const Screen& s = screen();
             e->view = send(send_cls(C_UIView, "alloc"), "initWithFrame:", CGRect{{0, 0}, {s.w_pt, s.h_pt}});
+            vx(e->view)->controller = self;
         }
         // The load decision is `did_load`, not `view == nil`. Creating the placeholder above is what makes a reentrant
         // `self.view` inside `loadView` safe, but using it as the gate made the whole block unreachable: every controller
@@ -3474,7 +3343,9 @@ static void define_window_vc_app() {
     def(VC, "nibBundle", +[](id, SEL) -> id { return send_cls(class_named("NSBundle"), "mainBundle"); });
     def(VC, "storyboard", +[](id self, SEL) -> id { return cx(self)->storyboard; });
     def(VC, "title", +[](id self, SEL) -> id { return cx(self)->title; });
-    def(VC, "setTitle:", +[](id self, SEL, id t) { auto* e = cx(self); id o = e->title; e->title = send(t, "copy"); release(o); });
+    def(VC, "setTitle:", +[](id self, SEL, id t) { auto* e = cx(self); id o = e->title; e->title = send(t, "copy"); release(o);
+        for (const char* k : {"navItem", "tabItem"}) if (auto it = e->props.find(k); it != e->props.end()) send<void>(it->second, "setTitle:", t);
+    });
     def(VC, "nextResponder", +[](id self, SEL) -> id { id v = cx(self)->view; return v ? vx(v)->superview : nullptr; });
     // UIInterfaceOrientationLandscapeRight (3): home button on the right, the frame CoreMotion readings are mapped to
     def(VC, "interfaceOrientation", +[](id, SEL) -> long { return screen().landscape ? 3 : 1; });
@@ -3543,11 +3414,25 @@ static void define_window_vc_app() {
     def(VC, "modalViewController", +[](id self, SEL) -> id { return cx(self)->presented; });
     def(VC, "presentingViewController", +[](id self, SEL) -> id { return cx(self)->presenting; });
     def(VC, "parentViewController", +[](id self, SEL) -> id { return cx(self)->parent ? cx(self)->parent : cx(self)->presenting; });
-    def(VC, "navigationController", +[](id, SEL) -> id { return nullptr; });
-    def(VC, "tabBarController", +[](id, SEL) -> id { return nullptr; });
+    def(VC, "navigationController", +[](id self, SEL) -> id { for (id p = cx(self)->parent; p; p = cx(p)->parent) if (is_kind(p, "UINavigationController")) return p; return nullptr; });
+    def(VC, "tabBarController", +[](id self, SEL) -> id { for (id p = cx(self)->parent; p; p = cx(p)->parent) if (is_kind(p, "UITabBarController")) return p; return nullptr; });
+    def(VC, "tabBarItem", +[](id self, SEL) -> id {
+        id& item = cx(self)->props["tabItem"];
+        if (!item) { item = alloc(class_named("UITabBarItem")); send<void>(item, "setTitle:", send(self, "title")); }
+        return item;
+    });
+    def(VC, "setTabBarItem:", +[](id self, SEL, id item) { id& slot = cx(self)->props["tabItem"]; retain(item); release(slot); slot = item; });
+    def(VC, "prepareForSegue:sender:", +[](id, SEL, id, id) {});
+    def(VC, "shouldPerformSegueWithIdentifier:sender:", +[](id, SEL, id, id) -> bool { return true; });
+    def(VC, "showViewController:sender:", +[](id self, SEL, id vc, id) {
+        if (id nav = send(self, "navigationController")) send<void>(nav, "pushViewController:animated:", vc, true);
+        else send<void>(self, "presentViewController:animated:completion:", vc, true, nullptr);
+    });
+    def(VC, "showDetailViewController:sender:", +[](id self, SEL, id vc, id sender) { send<void>(self, "showViewController:sender:", vc, sender); });
+    def(VC, "setStoryboard:", +[](id self, SEL, id b) { auto* e = cx(self); retain(b); release(e->storyboard); e->storyboard = b; });
     def(VC, "navigationItem", +[](id self, SEL) -> id {
         auto& p = cx(self)->props;
-        if (!p.count("navItem")) p["navItem"] = alloc(class_named("UINavigationItem"));
+        if (!p.count("navItem")) { p["navItem"] = alloc(class_named("UINavigationItem")); send<void>(p["navItem"], "setTitle:", cx(self)->title); }
         return p["navItem"];
     });
     def(VC, "addChildViewController:", +[](id self, SEL, id c) {
@@ -3563,99 +3448,9 @@ static void define_window_vc_app() {
     def(VC, "isMovingToParentViewController", +[](id, SEL) -> bool { return false; });
     def(VC, "transitionCoordinator", +[](id, SEL) -> id { return nullptr; });
     def(VC, "traitCollection", +[](id, SEL) -> id { return nullptr; });
-    def(VC, "performSegueWithIdentifier:sender:", +[](id, SEL, id i, id) { log("performSegueWithIdentifier:%s not supported", utf8(i).c_str()); });
+    def(VC, "performSegueWithIdentifier:sender:", +[](id self, SEL, id i, id sender) { if (!perform_segue(self, i, sender)) log("performSegueWithIdentifier:%s: %s has no such segue", utf8(i).c_str(), class_name(class_of(self))); });
 
-    Class NC = def_class("UINavigationController", "UIViewController");
-    def(NC, "initWithRootViewController:", +[](id self, SEL, id root) -> id {
-        send(self, "initWithNibName:bundle:", static_cast<id>(nullptr), static_cast<id>(nullptr));
-        if (root) { ext_diag("addChild", self, root, "VCExt"); cx(self)->children.push_back(retain(root)); cx(root)->parent = self; }
-        return self;
-    });
-    def(NC, "loadView", +[](id self, SEL) {
-        const Screen& s = screen();
-        id v = send(send_cls(C_UIView, "alloc"), "initWithFrame:", CGRect{{0, 0}, {s.w_pt, s.h_pt}});
-        send<void>(self, "setView:", v);
-        release(v);
-        auto& ch = cx(self)->children;
-        if (!ch.empty()) { id cv = send(ch.back(), "view"); view_set_frame(cv, {{0, 0}, {s.w_pt, s.h_pt}}); add_subview(v, cv); }
-    });
-    def(NC, "pushViewController:animated:", +[](id self, SEL, id vc, bool) {
-        ext_diag("addChild", self, vc, "VCExt"); cx(self)->children.push_back(retain(vc));
-        cx(vc)->parent = self;
-        if (id v = cx(self)->view) { const Screen& s = screen(); id cv = send(vc, "view"); view_set_frame(cv, {{0, 0}, {s.w_pt, s.h_pt}}); add_subview(v, cv); }
-        view_will_appear(vc, true);
-    });
-    def(NC, "popViewControllerAnimated:", +[](id self, SEL, bool) -> id {
-        auto& ch = cx(self)->children;
-        if (ch.size() <= 1) return nullptr;
-        id vc = ch.back();
-        ch.pop_back();
-        if (id v = cx(vc)->view) remove_from_superview(v);
-        return autorelease(vc);
-    });
-    def(NC, "popToRootViewControllerAnimated:", +[](id self, SEL, bool) -> id {
-        auto& ch = cx(self)->children;
-        while (ch.size() > 1) { id vc = ch.back(); ch.pop_back(); if (id v = cx(vc)->view) remove_from_superview(v); autorelease(vc); }
-        return arr({});
-    });
-    def(NC, "setViewControllers:", +[](id self, SEL, id vcs) {
-        auto& ch = cx(self)->children;
-        for (id old : ch) release(old);
-        ch.clear();
-        for (id v : arr_items(vcs)) { ch.push_back(retain(v)); cx(v)->parent = self; }
-        if (id v = cx(self)->view) {
-            if (!ch.empty()) { const Screen& s = screen(); id cv = send(ch.back(), "view"); view_set_frame(cv, {{0, 0}, {s.w_pt, s.h_pt}}); add_subview(v, cv); }
-        }
-    });
-    def(NC, "setViewControllers:animated:", +[](id self, SEL, id vcs, bool) {
-        auto& ch = cx(self)->children;
-        for (id old : ch) release(old);
-        ch.clear();
-        for (id v : arr_items(vcs)) { ch.push_back(retain(v)); cx(v)->parent = self; }
-        if (id v = cx(self)->view) {
-            if (!ch.empty()) { const Screen& s = screen(); id cv = send(ch.back(), "view"); view_set_frame(cv, {{0, 0}, {s.w_pt, s.h_pt}}); add_subview(v, cv); }
-        }
-    });
-    def(NC, "viewControllers", +[](id self, SEL) -> id { return arr(cx(self)->children); });
-    def(NC, "topViewController", +[](id self, SEL) -> id { auto& ch = cx(self)->children; return ch.empty() ? nullptr : ch.back(); });
-    def(NC, "visibleViewController", +[](id self, SEL) -> id { auto& ch = cx(self)->children; return ch.empty() ? nullptr : ch.back(); });
-    def(NC, "setNavigationBarHidden:", +[](id, SEL, bool) {});
-    def(NC, "setNavigationBarHidden:animated:", +[](id, SEL, bool, bool) {});
-    def(NC, "setToolbarHidden:", +[](id, SEL, bool) {});
-    def(NC, "navigationBar", +[](id, SEL) -> id { return autorelease(alloc(class_named("UINavigationBar"))); });
-    def(NC, "setDelegate:", +[](id, SEL, id) {});
-    Class TBC = def_class("UITabBarController", "UIViewController");
-    def(TBC, "setViewControllers:", +[](id self, SEL, id vcs) { for (id v : arr_items(vcs)) { ext_diag("tabVC", self, v, "VCExt"); cx(self)->children.push_back(retain(v)); } });
-    def(TBC, "setViewControllers:animated:", +[](id self, SEL, id vcs, bool) { for (id v : arr_items(vcs)) { ext_diag("tabVC", self, v, "VCExt"); cx(self)->children.push_back(retain(v)); } });
-    def(TBC, "viewControllers", +[](id self, SEL) -> id { return arr(cx(self)->children); });
-    // Selecting a tab puts that child's view on screen and runs the appearance callbacks of the one it replaces.
-    def(TBC, "setSelectedIndex:", +[](id self, SEL, NSUInteger i) {
-        auto* e = cx(self);
-        if (i >= e->children.size() || i == e->selected) return;
-        id old = e->children[e->selected];
-        id pv = send(self, "view");
-        e->selected = i;
-        if (old && old != e->children[i]) {
-            view_will_appear(old, false);
-            if (id ov = cx(old)->view) remove_from_superview(ov);
-        }
-        id nw = e->children[i];
-        id nv = nw ? cx(nw)->view : nullptr;
-        if (pv && nv && vx(nv)->superview != pv) { const Screen& s = screen(); view_set_frame(nv, {{0, 0}, {s.w_pt, s.h_pt}}); add_subview(pv, nv, -1); }
-        view_will_appear(nw, true);
-    });
-    def(TBC, "selectedIndex", +[](id self, SEL) -> NSUInteger { return cx(self)->selected; });
-    def(TBC, "selectedViewController", +[](id self, SEL) -> id {
-        auto& ch = cx(self)->children;
-        NSUInteger i = cx(self)->selected;
-        return ch.empty() ? nullptr : ch[i < ch.size() ? i : 0];
-    });
-    def(TBC, "setSelectedViewController:", +[](id self, SEL, id vc) {
-        auto& ch = cx(self)->children;
-        for (size_t i = 0; i < ch.size(); ++i)
-            if (ch[i] == vc) { send<void>(self, "setSelectedIndex:", i); return; }
-    });
-    def(TBC, "setDelegate:", +[](id, SEL, id) {});
+    init_bars();
     def_class("UIActivityViewController", "UIViewController");
     def_class("UIImagePickerController", "UINavigationController");
 
@@ -3677,6 +3472,7 @@ static void define_window_vc_app() {
     def(A, "setStatusBarHidden:", +[](id self, SEL, bool h) { ext_get<AppExt>(self)->status_hidden = h; });
     def(A, "setStatusBarHidden:animated:", +[](id self, SEL, bool h, bool) { ext_get<AppExt>(self)->status_hidden = h; });
     def(A, "setStatusBarHidden:withAnimation:", +[](id self, SEL, bool h, long) { ext_get<AppExt>(self)->status_hidden = h; });
+    def(A, "statusBarHeightForOrientation:", +[](id, SEL, NSInteger) -> double { return 20; });
     def(A, "statusBarFrame", +[](id, SEL) -> CGRect { return {{0, 0}, {0, 0}}; });
     def(A, "setStatusBarStyle:", +[](id, SEL, long) {});
     def(A, "setStatusBarStyle:animated:", +[](id, SEL, long, bool) {});
@@ -3739,6 +3535,7 @@ static void define_screen_device() {
     def(S, "bounds", +[](id, SEL) -> CGRect { const Screen& s = screen(); return {{0, 0}, {s.w_pt, s.h_pt}}; });
     def(S, "applicationFrame", +[](id, SEL) -> CGRect { const Screen& s = screen(); return {{0, 0}, {s.w_pt, s.h_pt}}; });
     // native* describe the real pixels the guest screen occupies on the surface (apps size their backbuffers from them)
+    def(S, "_referenceBounds", +[](id, SEL) -> CGRect { const Screen& s = screen(); return {{0, 0}, {std::min(s.w_pt, s.h_pt), std::max(s.w_pt, s.h_pt)}}; });
     def(S, "nativeBounds", +[](id, SEL) -> CGRect { const Screen& s = screen(); return {{0, 0}, {std::min(s.content_w, s.content_h), std::max(s.content_w, s.content_h)}}; });
     def(S, "scale", +[](id, SEL) -> double { return screen().scale; });
     def(S, "nativeScale", +[](id, SEL) -> double { const Screen& s = screen(); return s.w_pt > 0 ? s.content_w / s.w_pt : s.scale; });
@@ -4050,7 +3847,10 @@ static void define_colors_fonts() {
         return self == o || (a && b && a->r == b->r && a->g == b->g && a->b == b->b && a->a == b->a);
     });
     def(C, "copyWithZone:", +[](id self, SEL, void*) -> id { return retain(self); });
-    for (const char* s : {"set", "setFill", "setStroke"}) def(C, s, +[](id, SEL) {});
+    static auto paint_with = [](id colour, bool stroke) { if (double* c = cg_context_color(uigraphics_current(), stroke)) any_color(colour, c); };
+    def(C, "setFill", +[](id self, SEL) { paint_with(self, false); });
+    def(C, "setStroke", +[](id self, SEL) { paint_with(self, true); });
+    def(C, "set", +[](id self, SEL) { paint_with(self, false); paint_with(self, true); });
 
     C_UIFont = def_class("UIFont", "NSObject");
     Class F = C_UIFont;
@@ -4099,6 +3899,12 @@ static void define_colors_fonts() {
         return font(e->name, s > 0 ? s : e->size, e->bold);
     });
     def(FD, "fontDescriptorWithSize:", +[](id self, SEL, double s) -> id { return descriptor_of(self, s); });
+    def(FD, "fontDescriptorByAddingAttributes:", +[](id self, SEL, id attrs) -> id {
+        id size = attrs ? dict_get(attrs, "NSFontSizeAttribute") : nullptr, name = attrs ? dict_get(attrs, "NSFontNameAttribute") : nullptr;
+        id d = descriptor_of(self, size ? num_dval(size) : 0);
+        if (name) ext_as<FontExt>(d)->name = utf8(name);
+        return d;
+    });
     def(FD, "fontDescriptorWithSymbolicTraits:", +[](id self, SEL, uint32_t) -> id { return retain(self); });
     def(FD, "pointSize", +[](id self, SEL) -> double { return ext_as<FontExt>(self) ? ext_as<FontExt>(self)->size : 12.0; });
     def(FD, "fontAttributes", +[](id, SEL) -> id {
@@ -4287,7 +4093,7 @@ void init_uikit() {
     struct SbExt : Ext { std::string name; };
     defc(SB, "storyboardWithName:bundle:", +[](id, SEL, id n, id) -> id { id s = alloc(class_named("UIStoryboard")); ext_get<SbExt>(s)->name = utf8(n); return autorelease(s); });
     def(SB, "instantiateInitialViewController", +[](id self, SEL) -> id { return nib_instantiate_storyboard_initial(ext_get<SbExt>(self)->name); });
-    def(SB, "instantiateViewControllerWithIdentifier:", +[](id, SEL, id i) -> id { log("instantiateViewControllerWithIdentifier:%s not supported", utf8(i).c_str()); return nullptr; });
+    def(SB, "instantiateViewControllerWithIdentifier:", +[](id self, SEL, id i) -> id { return storyboard_controller(ext_get<SbExt>(self)->name, utf8(i)); });
     Class DOC = def_class("UIDocument", "NSObject");
     struct DocExt : Ext { id url = nullptr; long state = 0; ~DocExt() override { release(url); } };
     def(DOC, "initWithFileURL:", +[](id self, SEL, id u) -> id { ext_get<DocExt>(self)->url = retain(u); return self; });
@@ -5377,8 +5183,15 @@ void register_uikit_symbols(std::unordered_map<std::string, void*>& m) {
                           "UIWindowDidBecomeKeyNotification", "UIApplicationSignificantTimeChangeNotification", "UIContentSizeCategoryDidChangeNotification",
                           "UIApplicationOpenSettingsURLString", "UITrackingRunLoopMode", "UIApplicationStatusBarOrientationUserInfoKey"})
         const_string_symbol(m, (std::string("_") + n).c_str(), n);
+    for (const auto& c : std::initializer_list<std::pair<const char*, const char*>>{
+             {"_NSBaselineOffsetAttributeName", "NSBaselineOffset"}, {"_UIFontDescriptorFeatureSettingsAttribute", "NSCTFontFeatureSettingsAttribute"},
+             {"_UIFontDescriptorTraitsAttribute", "NSCTFontTraitsAttribute"}, {"_UIFontSymbolicTrait", "NSCTFontSymbolicTrait"},
+             {"_UIFontFeatureTypeIdentifierKey", "CTFeatureTypeIdentifier"}, {"_UIFontFeatureSelectorIdentifierKey", "CTFeatureSelectorIdentifier"},
+             {"_NSLocaleDecimalSeparator", "kCFLocaleDecimalSeparatorKey"}, {"_NSLocaleGroupingSeparator", "kCFLocaleGroupingSeparatorKey"},
+             {"_kCFPreferencesAnyHost", "kCFPreferencesAnyHost"}, {"_kCFPreferencesCurrentUser", "kCFPreferencesCurrentUser"}})
+        if (!m.count(c.first)) const_string_symbol(m, c.first, c.second);
     const_string_symbol(m, "_NSFontAttributeName", "NSFont");
-    const_string_symbol(m, "_NSForegroundColorAttributeName", "NSForegroundColor");
+    const_string_symbol(m, "_NSForegroundColorAttributeName", "NSColor");
     const_string_symbol(m, "_NSParagraphStyleAttributeName", "NSParagraphStyle");
     const_string_symbol(m, "_NSShadowAttributeName", "NSShadow");
     const_string_symbol(m, "_NSBackgroundColorAttributeName", "NSBackgroundColor");

@@ -604,8 +604,10 @@ namespace {
 struct SideKey { id o; const void* type; };
 }  // namespace
 
+static std::mutex g_ext_side_mu;
 static std::unordered_map<id, std::unordered_map<const void*, Ext*>> g_ext_side;
 Ext* ext_side_find(id o, const void* type) {
+    std::lock_guard<std::mutex> l(g_ext_side_mu);
     auto it = g_ext_side.find(o);
     if (it == g_ext_side.end()) return nullptr;
     auto jt = it->second.find(type);
@@ -614,8 +616,20 @@ Ext* ext_side_find(id o, const void* type) {
 Ext* ext_side(id o, const void* type, Ext* (*make)()) {
     if (Ext* have = ext_side_find(o, type)) return have;
     Ext* e = make();
+    std::lock_guard<std::mutex> l(g_ext_side_mu);
     g_ext_side[o][type] = e;
     return e;
+}
+static void ext_side_drop(id o) {
+    std::unordered_map<const void*, Ext*> records;
+    {
+        std::lock_guard<std::mutex> l(g_ext_side_mu);
+        auto it = g_ext_side.find(o);
+        if (it == g_ext_side.end()) return;
+        records.swap(it->second);
+        g_ext_side.erase(it);
+    }
+    for (auto& r : records) delete r.second;
 }
 
 Ext* ext_checked(id o) {
@@ -962,6 +976,7 @@ void dealloc_object(id o) {
     if (!ext_intact(o, h->ext)) return;   // leaked: freeing it would abort in the allocator
     for (auto hook : g_dealloc_hooks) hook(o);
     clear_side_tables(o);
+    ext_side_drop(o);
     scrub_ext(o, h);
     Ext* e = h->ext;
     h->ext = nullptr;

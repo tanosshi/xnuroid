@@ -14,6 +14,25 @@ namespace armv7bridge {
 inline bool (*is_imp)(uint64_t imp) = nullptr;
 // Calls a guest method: args are the message arguments after (self, sel), packed as 64-bit slots.
 inline uint64_t (*send)(uint64_t imp, uint64_t self, uint64_t sel, const uint64_t* args, int nargs) = nullptr;
+// The same with the message already laid out for the guest: `words` follow (self, sel) in the registers and the stack.
+// An aggregate result of `buffer_words` words, else r0 and r1, lands in `result`.
+inline void (*send_words)(uint64_t imp, uint32_t self, uint64_t sel, const uint32_t* words, int count, uint32_t* result,
+                          int buffer_words) = nullptr;
+// A guest message answered by the native method it resolves to, marshalled by that method's C++ type. `above` is the
+// class a [super ...] is written in, or 0; `buffer` is where an aggregate result goes, or 0. For a guest_method,
+// result[0] is the implementation to run.
+constexpr int kFrameWords = 16;   // argument words carried after (self, sel)
+enum class Reply { unknown, answered, guest_method };
+inline Reply (*reply)(uint32_t receiver, const char* selector, uint64_t above, uint32_t buffer, const uint32_t* words,
+                      uint32_t* result) = nullptr;
+// The native class a 32-bit word names (guest class metadata or a class import), 0 for any other value.
+inline uint64_t (*host_class)(uint32_t word) = nullptr;
+// Memory the guest can read, never freed.
+inline uint32_t (*allocate)(uint32_t size) = nullptr;
+// A C function the guest imports: arguments and result are the words in r0-r3. False when it is not provided.
+inline bool (*system_call)(const char* name, uint32_t* r) = nullptr;
+// The address of a data symbol the guest imports, in its 32-bit layout, or 0.
+inline uint32_t (*system_data)(const char* symbol) = nullptr;
 // A guest message for a host object: args are the values the guest put in r2/r3.
 inline uint64_t (*host_send)(uint64_t receiver, uint64_t selector, const uint64_t* args, int nargs) = nullptr;
 // A guest `[super ...]` (objc_msgSendSuper2): `from` is the class the message is written in, so the search starts at
@@ -46,23 +65,6 @@ inline void (*register_foreign_method)(const char* class_name, const char* selec
 // class_t.super when it initializes the class metadata, so it is correct after the app has run a little,
 // even though the file value was 0 and the load-time scan saw no bind for it.
 inline const char* (*guest_super)(uint32_t guest_class) = nullptr;
-
-// A selector whose result is a composite type a 64-bit host call cannot express (CGRect, CGPoint, CGSize,
-// CGAffineTransform are returned in the armv7 VFP registers; NSRange through the sret pointer; float in s0).
-// Answers a shape id: 0 unclassified, 1 rect, 2 point, 3 size, 4 transform, 5 range, 6 float.
-inline int (*value_shape)(const char* selector) = nullptr;
-
-// Delivers the TextKit notifications the host deferred while a guest construction path was on the stack.
-inline void (*flush_text_notifications)() = nullptr;
-
-// Answers an integer-valued selector straight from the host model, before the generic host dispatch: a bitmask/count/
-// delta must never come back as a boxed host object (that made `-editedMask` answer an _XNHostObjectProxy).
-inline int (*scalar_reply)(uint64_t receiver, const char* selector, uint64_t* out) = nullptr;
-// Answers one classified selector: writes the words the guest register file needs into `out`, returns their count.
-// `args` always carries six guest words in this fixed order: s0, s1, s2, s3 (the VFP argument registers, which is
-// where armv7 passes CGRect/CGPoint/CGSize), then r2, r3 (the first two integer argument registers).
-inline int (*send_value)(uint64_t receiver, uint64_t selector, int shape, const uint64_t* args, uint64_t* out,
-                         int max_words) = nullptr;
 
 // Resolves a host class by name (for `_OBJC_CLASS_$_…` import stubs used as class objects).
 inline uint64_t (*class_object)(const char* name) = nullptr;

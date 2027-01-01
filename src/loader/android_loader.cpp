@@ -2910,6 +2910,9 @@ static void* make_direct_trace_stub(void* target, const char* name) {
     return stub;
 }
 
+// LOADER_APP_TRACE=glcall: every GL entry point the app imports logs its first calls.
+void* trace_call_stub(void* target, const char* name) { return make_direct_trace_stub(target, strdup(name)); }
+
 struct DirectBound {
     std::string name;
     bool libcxx;

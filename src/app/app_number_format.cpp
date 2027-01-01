@@ -62,7 +62,7 @@ Digits digits_of(const std::string& s) {
 }
 Digits digits_of(id n, double multiplier) {
     static const Class exact = class_named("NSDecimalNumber");
-    if (multiplier == 1 && is_kind(n, exact)) return digits_of(utf8(send(n, "stringValue")));
+    if (multiplier == 1 && is_kind(n, exact) && std::isfinite(num_dval(n))) return digits_of(utf8(send(n, "stringValue")));
     if (multiplier == 1 && !is_float_number(n)) return digits_of(std::to_string(num_ival(n)));
     const double v = num_dval(n) * multiplier;
     if (!std::isfinite(v)) { Digits r; r.finite = false; r.nan = std::isnan(v); r.negative = v < 0; return r; }
@@ -219,6 +219,7 @@ void init_number_format() {
     TEXT("percentSymbol", "setPercentSymbol:", "%");
     TEXT("exponentSymbol", "setExponentSymbol:", "E");
     TEXT("notANumberSymbol", "setNotANumberSymbol:", "NaN");
+    TEXT("nilSymbol", "setNilSymbol:", "");
     TEXT("positiveInfinitySymbol", "setPositiveInfinitySymbol:", "∞");
     TEXT("positivePrefix", "setPositivePrefix:", "");
     TEXT("positiveSuffix", "setPositiveSuffix:", "");

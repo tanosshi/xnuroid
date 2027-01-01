@@ -44,15 +44,71 @@ struct ViewExt : Ext {
     }
 };
 
+struct Insets { double top = 0, left = 0, bottom = 0, right = 0; };
+namespace armv7 { template <> struct Value<Insets> : Aggregate<Insets, double> {}; }
+
+struct VCExt : Ext {
+    id view = nullptr, presented = nullptr, title = nullptr, nib_name = nullptr, storyboard = nullptr;
+    id presenting = nullptr, parent = nullptr;   // weak
+    std::vector<id> children;
+    std::unordered_map<std::string, id> props;
+    bool loading = false, did_load = false;
+    Insets bars;               // what this container draws over the edges of its children (a tab bar, a navigation bar)
+    NSUInteger selected = 0;   // UITabBarController: index of the child on screen
+    ~VCExt() override {
+        if (view) if (ViewExt* e = view_find(view)) e->controller = nullptr;
+        release(view); release(presented); release(title); release(nib_name); release(storyboard);
+        for (id c : children) release(c);
+        for (auto& kv : props) release(kv.second);
+    }
+};
+
 void view_place(id v, CGRect frame);                      // sets the frame without sending anything to the guest
 CGSize text_size(id s, id f, double max_w, long lines = 0);
 double screen_scale();                                    // pixels per point
-struct Insets { double top = 0, left = 0, bottom = 0, right = 0; };
+CGSize screen_points();
 Insets view_safe_insets(id v);                            // how far the system bars and the cutout reach into v, in its window
+
+void view_add(id parent, id child, long index = -1);
+void view_remove(id child);
+id view_get(id v, const char* key);                       // a property of the view; nil when unset
+void view_put(id v, const char* key, id value);           // strings are copied, objects retained
+VCExt* controller_state(id controller);
+void controller_appear(id controller, bool appear);       // the callbacks of a controller entering or leaving the screen
+id make_color(double r, double g, double b, double a);
+
+// ---- app_scroll.cpp, app_table.cpp: scrolling, lists ----
+void init_scroll_views();
+void init_text_views();
+void init_tables();
+enum class TouchPhase { Began, Moved, Ended, Cancelled };
+bool scroll_touch(id touched, TouchPhase phase, CGPoint window_point, double time);   // true once a scroll view has taken the touch
+bool scroll_indicator(id v, CGRect* bar);                 // the bar to paint, in v's coordinates on screen
+void scroll_set_offset(id v, CGPoint offset, bool animated);
+Insets scroll_inset(id v);
+void table_sweep(id root, int depth = 0);                 // brings every table under root up to date
+void table_touch(id touched, TouchPhase phase);
+
+// ---- app_bars.cpp, app_widgets.cpp: tab and navigation bars and their controllers; switches, sliders and the like ----
+void init_bars();
+void init_widgets();
+enum class Glyph : long { Chevron, Check, Back, Search, Spinner, Info };
+id glyph_view(Glyph g, double size, id color);            // autoreleased
+
+// ---- app_nib.cpp ----
+bool is_nib_archive(const std::string& data);             // app_nib_archive.cpp
+id storyboard_controller(const std::string& name, const std::string& identifier);
+void controller_decode(id vc, id coder);                  // tab item, segues and so on of a storyboard scene
+bool perform_segue(id controller, id identifier, id sender);
+
+// ---- app_gl.cpp ----
+bool gl_drawable_layer(id layer);                         // OpenGL ES draws into this layer
+bool gl_present_ui(const std::vector<uint8_t>& px, int w, int h, bool changed, bool over_gl);
 
 // ---- app_autolayout.cpp ----
 void init_autolayout();                                   // anchors, guides, constraints, UIStackView; after UIView exists
 void layout_changed(id v);                                // v's own layout, and the constraints around it, are out of date
+void constraints_detach(id v);                            // v leaves its superview: drops the constraints that tie its subtree to the rest
 void layout_tree(id root, int depth = 0);                 // solves the constraints, then lays out the views that need it
 void view_autoresize(id v, CGSize old_size);              // applies the children's autoresizing masks
 

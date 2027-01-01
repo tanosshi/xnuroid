@@ -39,6 +39,8 @@ struct NSRange { NSUInteger location, length; };
 struct CGAffineTransform { double a, b, c, d, tx, ty; };
 constexpr NSUInteger NSNotFound = 0x7fffffffffffffffUL;
 
+#include "app_armv7_abi.hpp"
+
 namespace app {
 
 // ---- logging ----
@@ -110,40 +112,21 @@ Class def_class(const char* name, const char* super_name, uint32_t instance_size
 void def(Class c, const char* sel_name, IMP imp);          // instance method
 void defc(Class c, const char* sel_name, IMP imp);         // class method
 template <class F> inline void def(Class c, const char* s, F f) { def(c, s, reinterpret_cast<IMP>(f)); }
+template <class R, class... A> inline void def(Class c, const char* s, R (*f)(id, SEL, A...)) { armv7::note(f); def(c, s, reinterpret_cast<IMP>(f)); }
 template <class F> inline void defc(Class c, const char* s, F f) { defc(c, s, reinterpret_cast<IMP>(f)); }
+template <class R, class... A> inline void defc(Class c, const char* s, R (*f)(id, SEL, A...)) { armv7::note(f); defc(c, s, reinterpret_cast<IMP>(f)); }
 Class metaclass_of(Class c);
 
 // message sends from native code (receiver nil -> zero value). SEL is const char*, so the selector may be a
 // string literal or an already-interned selector; sel() canonicalizes either.
-template <class T> inline uint64_t arg_bits(T v) {
-    if constexpr (std::is_pointer_v<T>) return reinterpret_cast<uint64_t>(v);
-    else if constexpr (std::is_integral_v<T> || std::is_enum_v<T>) return static_cast<uint64_t>(v);
-    else return 0;
-}
-template <class R> inline R from_bits(uint64_t v) {
-    if constexpr (std::is_pointer_v<R>) return reinterpret_cast<R>(v);
-    else if constexpr (std::is_integral_v<R> || std::is_enum_v<R>) return static_cast<R>(v);
-    else if constexpr (std::is_floating_point_v<R>) return static_cast<R>(v);
-    else return R();
-}
-
-// Messages whose IMP is 32-bit guest code go through the armv7 interpreter instead of a native call. Arguments are
-// limited to two register-sized values (self and _cmd occupy the first two guest registers).
+// Messages whose IMP is 32-bit guest code go through the armv7 interpreter instead of a native call.
 template <class R = id, class... A>
 inline R send(id obj, const char* name, A... a) {
     if (!obj) return R();
     SEL s = sel(name);
     IMP imp = lookup(obj, s);
-    if (armv7bridge::is_imp && armv7bridge::send && armv7bridge::is_imp(reinterpret_cast<uint64_t>(imp))) {
-        if constexpr (sizeof...(A) <= 2 && ((sizeof(A) <= 8 && (std::is_arithmetic_v<A> || std::is_pointer_v<A>)) && ...)) {
-            uint64_t bits[2] = {0, 0};
-            int i = 0;
-            ((bits[i++] = arg_bits(a)), ...);
-            return from_bits<R>(armv7bridge::send(reinterpret_cast<uint64_t>(imp), reinterpret_cast<uint64_t>(obj),
-                                                  reinterpret_cast<uint64_t>(s), bits, static_cast<int>(sizeof...(A))));
-        } else {
-            return R();
-        }
+    if (armv7bridge::is_imp && armv7bridge::is_imp(reinterpret_cast<uint64_t>(imp))) {
+        return armv7::send_guest<R>(imp, obj, s, a...);
     }
     return reinterpret_cast<R (*)(id, SEL, A...)>(imp)(obj, s, a...);
 }
@@ -159,16 +142,8 @@ inline R send_super(id obj, Class from, const char* name, A... a) {
     if (!obj || !imp) return R();
     // The superclass implementation can be guest code (a Swift class inheriting from another): it cannot be called
     // natively, so run it in the 32-bit interpreter exactly like send() does.
-    if (armv7bridge::is_imp && armv7bridge::send && armv7bridge::is_imp(reinterpret_cast<uint64_t>(imp))) {
-        if constexpr (sizeof...(A) <= 2 && ((sizeof(A) <= 8 && (std::is_arithmetic_v<A> || std::is_pointer_v<A>)) && ...)) {
-            uint64_t bits[2] = {0, 0};
-            int i = 0;
-            ((bits[i++] = arg_bits(a)), ...);
-            return from_bits<R>(armv7bridge::send(reinterpret_cast<uint64_t>(imp), reinterpret_cast<uint64_t>(obj),
-                                                  reinterpret_cast<uint64_t>(s), bits, static_cast<int>(sizeof...(A))));
-        } else {
-            return R();
-        }
+    if (armv7bridge::is_imp && armv7bridge::is_imp(reinterpret_cast<uint64_t>(imp))) {
+        return armv7::send_guest<R>(imp, obj, s, a...);
     }
     return reinterpret_cast<R (*)(id, SEL, A...)>(imp)(obj, s, a...);
 }
@@ -290,6 +265,7 @@ void reset_fault_frames();
 void note_fault_frame(uint64_t addr);
 void fault_guard_disarm();
 void add_dealloc_hook(void (*hook)(id));
+void set_operation_hook(void (*hook)());         // called on a queue's thread after each NSOperation
 void set_frame_hook(void (*hook)());             // called once per main-loop pass (touch delivery)
 void run_loop_wake();                            // ends the main loop's current sleep (any thread)
 // spawns a thread that can run guest code (Apple TSD bound, autorelease pool)
@@ -314,6 +290,7 @@ id cg_bitmap_context(int w, int h, double scale);
 bool cg_context_pixels(id ctx, const uint8_t** rgba, int* w, int* h);
 id cg_context_image(id ctx);     // autoreleased CGImage of what the context holds
 id cg_path_new();                // autoreleased mutable CGPath
+double* cg_context_color(id ctx, bool stroke);   // the current colour, four components; null without a context
 void cg_fill_path_obj(id ctx, id path, bool evenodd, const double col[4], double alpha);
 void cg_stroke_path_obj(id ctx, id path, const double col[4], double line_width, double alpha);
 void cg_clip_path_obj(id ctx, id path, bool evenodd);
@@ -322,6 +299,7 @@ bool cg_color_components(id c, double out[4]);         // its four components (f
 // UIGraphics: the context stack UIKit drawing goes to (UILabel/UIImageView/UIView, image contexts).
 id uigraphics_begin(CGSize size, double scale);        // pushes a top-left-origin context of size*scale pixels
 id uigraphics_current();
+id uiimage_tinted(id image, double most, const double c[4]);   // its alpha in one colour, at most `most` points large
 id uigraphics_end();                                    // pops; autoreleased UIImage of the drawing, or nil
 void uigraphics_push(id ctx);
 void uigraphics_pop();
@@ -347,6 +325,7 @@ void register_uikit_symbols(std::unordered_map<std::string, void*>& m);
 // a one-word reference wrapper). Returns true when it wrote the return registers.
 bool swift_value_answer(const char* sym, uint64_t* regs, uint64_t* ret0, uint64_t* ret1);
 void register_gl_symbols(std::unordered_map<std::string, void*>& m);
+void register_dispatch_block_symbols(std::unordered_map<std::string, void*>& m);   // after register_gcd_symbols
 void register_audio_symbols(std::unordered_map<std::string, void*>& m);
 void register_cg_symbols(std::unordered_map<std::string, void*>& m);
 void register_misc_symbols(std::unordered_map<std::string, void*>& m);
