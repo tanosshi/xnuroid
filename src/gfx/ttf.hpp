@@ -36,8 +36,13 @@ struct Font {
     int glyf_len = 0;
     const uint8_t* hmtx = nullptr;
     int hmtx_len = 0;
+    const uint8_t* cff = nullptr;       // OpenType/CFF outlines instead of glyf
+    uint32_t cff_len = 0, cff_chars = 0, cff_global = 0, cff_select = 0;
+    std::vector<uint32_t> cff_local;
     bool valid = false;
 };
+struct Point { float x, y; };
+using Outline = std::vector<std::vector<Point>>;   // closed polygons, y up
 
 // Loads the first of `candidates` that parses (absolute paths). Returns false if none do.
 XNUROID_TTF_API bool load(Font& f, const std::vector<const char*>& candidates);
@@ -52,5 +57,14 @@ XNUROID_TTF_API bool rasterize(const Font& f, uint32_t cp, double size, std::vec
 
 // Line metrics in pixels at `size`.
 XNUROID_TTF_API void metrics(const Font& f, double size, double& ascent, double& descent);
+
+// One code point's contours at `size`, curves flattened; filled by the nonzero rule.
+XNUROID_TTF_API bool outline(const Font& f, uint32_t cp, double size, Outline& out);
+XNUROID_TTF_API bool has_glyph(const Font& f, uint32_t cp);
+XNUROID_TTF_API double cap_height(const Font& f, double size);
+XNUROID_TTF_API std::string name(const Font& f, int id);   // the name table: 1 family, 4 full, 6 PostScript
+
+bool cff_open(Font& f, const uint8_t* table, uint32_t length);   // cff.cpp
+bool cff_outline(const Font& f, int glyph, float scale, Outline& out);
 
 }  // namespace ttf

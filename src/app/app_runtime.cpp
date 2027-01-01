@@ -50,7 +50,22 @@ bool trace_enabled(const char* what) {
 // ---------------------------------------------------------------------------------------------------------------
 static uintptr_t g_img_lo = 0, g_img_hi = 0;
 void set_image_range(uintptr_t lo, uintptr_t hi) { g_img_lo = lo; g_img_hi = hi; }
-bool in_image(const void* p) { auto a = reinterpret_cast<uintptr_t>(p); return a >= g_img_lo && a < g_img_hi; }
+static uintptr_t g_extra_images[16][2];
+static std::atomic<int> g_extra_image_count{0};
+void add_image_range(uintptr_t lo, uintptr_t hi) {
+    const int n = g_extra_image_count.load();
+    if (n >= 16) return;
+    g_extra_images[n][0] = lo;
+    g_extra_images[n][1] = hi;
+    g_extra_image_count.store(n + 1, std::memory_order_release);
+}
+bool in_image(const void* p) {
+    const auto a = reinterpret_cast<uintptr_t>(p);
+    if (a >= g_img_lo && a < g_img_hi) return true;
+    for (int i = 0, n = g_extra_image_count.load(std::memory_order_acquire); i < n; ++i)
+        if (a >= g_extra_images[i][0] && a < g_extra_images[i][1]) return true;
+    return false;
+}
 uintptr_t image_base() { return g_img_lo; }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -100,6 +115,7 @@ struct RClass {
     RClass* meta = nullptr;          // class -> its metaclass
     RClass* instance = nullptr;      // metaclass -> its class
     bool is_meta = false, native = false, zombie = false;
+    bool swift_root = false;                     // descends from SwiftObject: refcounted by the Swift runtime
     bool swift = false;                          // class data carried Swift's FAST_IS_SWIFT_* bits
     uint32_t inst_size = 8;
     std::unordered_map<SEL, MethodEntry*> methods;
@@ -603,7 +619,7 @@ Ext* ext_side(id o, const void* type, Ext* (*make)()) {
 }
 
 Ext* ext_checked(id o) {
-    if (!o || !has_header(o)) return nullptr;
+    if (!o || !has_header(o) || hdr(o)->magic != kObjMagic) return nullptr;   // a class keeps its Swift destructor there
     Ext* e = ext_slot(o);
     const uintptr_t p = reinterpret_cast<uintptr_t>(e);
     if (!p) return nullptr;
@@ -690,6 +706,8 @@ id alloc_extra(Class c, size_t extra) {
     // `o->isa = c` store below is 8 bytes, so a shorter block would overwrite the next object's header. A metadata
     // defect that asks for less is reported and raised, not trusted.
     size_t size = r ? r->inst_size : 8;
+    // Swift completes a class's layout after registration and records the final size in its class_ro_t.
+    if (r && r->swift && r->ro && darwin_swift())         size = std::max<size_t>(size, *reinterpret_cast<const uint32_t*>(r->ro + 8));
     if (size < 8) {
         static std::atomic<int> short_size{0};
         if (short_size.fetch_add(1) < 10)
@@ -802,8 +820,26 @@ id alloc_extra(Class c, size_t extra) {
     return o;
 }
 
+// Instances of pure Swift classes are allocated and counted by the iOS Swift runtime; objc_retain and friends forward
+// to it, which on iOS happens through SwiftObject's own -retain/-release.
+static void* (*g_native_swift_retain)(void*) = nullptr;
+static void (*g_native_swift_release)(void*) = nullptr;
+void bind_native_swift_refcounting(void* retain_fn, void* release_fn) {
+    g_native_swift_release = reinterpret_cast<void (*)(void*)>(release_fn);
+    g_native_swift_retain = reinterpret_cast<void* (*)(void*)>(retain_fn);
+}
+static bool is_opaque(const void* p);
+static bool swift_native(id o) {
+    if (!g_native_swift_retain || !o || is_tagged_pointer(o)) return false;
+    const uintptr_t a = reinterpret_cast<uintptr_t>(o);
+    if ((a & 7) || a < 0x10000 || a >= (1ull << 48) || is_opaque(o)) return false;
+    RClass* r = rc_of_class(static_cast<Class>(o->isa));
+    return r && r->swift_root && !r->is_meta;
+}
+
 id retain(id o) {
     if (!has_header(o)) {
+        if (swift_native(o)) { g_native_swift_retain(o); return o; }
         if (heap_block(o)) app_Block_copy(canon(o));
         return o;
     }
@@ -815,6 +851,7 @@ id retain(id o) {
 
 void release(id o) {
     if (!has_header(o)) {
+        if (swift_native(o)) { g_native_swift_release(o); return; }
         if (heap_block(o)) app_Block_release(canon(o));
         return;
     }
@@ -948,7 +985,7 @@ static thread_local std::vector<id>* t_pool;
 static std::vector<id>& pool() { if (!t_pool) t_pool = new std::vector<id>(); return *t_pool; }
 id autorelease(id o) {
     if (!o) return o;
-    if (!has_header(o) && !heap_block(o)) return o;
+    if (!has_header(o) && !heap_block(o) && !swift_native(o)) return o;
     pool().push_back(o);
     return o;
 }
@@ -1492,7 +1529,7 @@ static const char* safe_class_name(uintptr_t p) {
     return nullptr;
 }
 
-static RClass* register_guest_class_locked(uintptr_t cls) {
+static RClass* register_guest_class_locked(uintptr_t cls, bool heap_metadata = false) {
     auto it = by_addr().find(cls);
     if (it != by_addr().end()) return it->second;
     uintptr_t meta = rd(cls) & ~7ull;
@@ -1508,7 +1545,7 @@ static RClass* register_guest_class_locked(uintptr_t cls) {
         r->swift = swift;
         r->inst_size = 8;
         const char* nm = nullptr;
-        if (ro && (ro & 7) == 0 && in_image(reinterpret_cast<const void*>(ro))) {
+        if (ro && (ro & 7) == 0 && (heap_metadata || in_image(reinterpret_cast<const void*>(ro)))) {
             r->ro = ro;
             // class_ro_t (32-bit): flags, instanceStart, instanceSize. instanceStart is where this class's own ivars
             // begin, i.e. the inline footprint its superclass must already occupy; instanceSize is the total.
@@ -1587,13 +1624,39 @@ static void link_super_locked(RClass* r) {
     }
 }
 
+static void mark_swift_root_locked(RClass* r) {
+    const RClass* top = r;
+    while (top->super && top->super != top && top->super->super != top) top = top->super;
+    r->swift_root = top->name == "_TtCs12_SwiftObject" || top->name == "Swift._SwiftObject";
+}
+
+// Classes the Swift runtime builds or completes while running (generic instantiations, resilient layouts).
+static Class rt_realize_swift_class(Class c) {
+    if (!c) return 0;
+    std::lock_guard<std::recursive_mutex> l(g_rt);
+    const bool known = by_addr().count(c) != 0;
+    RClass* r = register_guest_class_locked(c, true);
+    if (!known) {
+        for (RClass* k : {r, r->meta}) { link_super_locked(k); mark_swift_root_locked(k); }
+        invalidate_caches();
+    }
+    if (r->ro) r->inst_size = std::max<uint32_t>(8, rd32(r->ro + 8));
+    return c;
+}
+static Class rt_realize_class_from_swift(Class c, void*) { return rt_realize_swift_class(c); }
+static Class rt_read_class_pair(Class c, const void*) { return rt_realize_swift_class(c); }
+
 static std::vector<std::pair<RClass*, IMP>> g_load_list;
 
 void boot_guest(const ImageInfo& im) {
     g_no_free = getenv("LOADER_APP_NO_FREE") != nullptr;
     g_zombies = getenv("LOADER_APP_ZOMBIES") != nullptr;
-    std::lock_guard<std::recursive_mutex> l(g_rt);
     set_image_range(im.base, im.base + im.size);
+    register_image(im);
+}
+
+void register_image(const ImageInfo& im) {
+    std::lock_guard<std::recursive_mutex> l(g_rt);
     // uniqued selector references: a slot is either already a rebased pointer to the string or still the raw
     // chained-fixup value (0x1<<56 | target offset). Passing the raw value to sel() would intern whatever bytes
     // live at address 0x10000000xxxxxxxx, so decode it first and leave anything unresolved alone.
@@ -1601,7 +1664,7 @@ void boot_guest(const ImageInfo& im) {
         auto* slot = reinterpret_cast<uintptr_t*>(p);
         uintptr_t str = *slot;
         if (!in_image(reinterpret_cast<const void*>(str))) {
-            const uintptr_t decoded = image_base() + (str & 0xfffffffffull);
+            const uintptr_t decoded = im.base + (str & 0xfffffffffull);
             if (in_image(reinterpret_cast<const void*>(decoded))) str = decoded;
         }
         if (in_image(reinterpret_cast<const void*>(str))) *slot = reinterpret_cast<uintptr_t>(sel(reinterpret_cast<const char*>(str)));
@@ -1622,6 +1685,7 @@ void boot_guest(const ImageInfo& im) {
     }
     if (!guest.empty()) log("%zu guest classes, %zu with Swift metadata", guest.size() / 2, n_swift);
     for (RClass* r : guest) link_super_locked(r);
+    for (RClass* r : guest) mark_swift_root_locked(r);
     size_t ncat = 0;
     auto attach = [&](uintptr_t list, uintptr_t size, bool nonlazy) {
         for (uintptr_t p = list; p < list + size; p += 8) {
@@ -2320,30 +2384,46 @@ static void* swift_get_witness_table_checked(void* conformance, void* type, void
     static uintptr_t dummy[8] = {0};
     return dummy;
 }
-// A Swift class's metadata accessor asks the runtime to complete its metadata, and completing it runs the guest's
-// singleton initializer. The Android runtime refuses descriptors laid out by the iOS toolchain's singleton record
-// (it dereferences a null entry), so for guest classes answer the class object the ObjC runtime already built for
-// that very name: it is the same isa instances carry, and same-module field offsets are compile-time constants.
-static void* swift_get_singleton_metadata_checked(void* request, void* descriptor) {
-    using Fn = void* (*)(void*, void*);
+// A class (or struct/enum) whose layout depends on another module's types is completed lazily: its accessor calls
+// swift_getSingletonMetadata, which runs the descriptor's completion function on the image's incomplete metadata and
+// publishes the result in the descriptor's cache slot. The Android runtime has the ELF ClassMetadata layout (no
+// cache/data words), so classes are completed here; value types have the same layout everywhere and go to it.
+struct SwiftMetadataResponse { void* metadata; uintptr_t state; };
+static SwiftMetadataResponse swift_get_singleton_metadata_checked(uintptr_t request, void* descriptor) {
+    using Fn = SwiftMetadataResponse (*)(uintptr_t, void*);
     static Fn real = nullptr;
     if (!real) real = reinterpret_cast<Fn>(app::swift_runtime_symbol("swift_getSingletonMetadata"));
-    if (descriptor && in_image(descriptor)) {
-        auto rel_name = [](const char* at) -> const char* {
-            int32_t off = *reinterpret_cast<const int32_t*>(at);
-            return at + off;
-        };
-        const char* nm = rel_name(static_cast<const char*>(descriptor) + 8);
-        const char* parent = rel_name(static_cast<const char*>(descriptor) + 4);
-        std::string module = rel_name(parent + 8);
-        std::string full = "_TtC" + std::to_string(module.size()) + module + std::to_string(std::strlen(nm)) + nm;
-        if (Class c = class_named(full.c_str())) {
-            if (getenv("LOADER_TRACE_VC")) log("singleton metadata %s -> class %#lx", full.c_str(), static_cast<unsigned long>(c));
-            return reinterpret_cast<void*>(static_cast<uintptr_t>(c));
-        }
-        if (getenv("LOADER_TRACE_VC")) log("singleton metadata %s: no class", full.c_str());
+    constexpr uint32_t kKindMask = 0x1f, kKindClass = 16, kResilientSuperclass = 1u << 29;
+    const uint32_t flags = descriptor ? *static_cast<const uint32_t*>(descriptor) : 0;
+    if (!descriptor || !in_image(descriptor) || (flags & kKindMask) != kKindClass)
+        return real ? real(request, descriptor) : SwiftMetadataResponse{nullptr, 0};
+
+    auto relative = [](const int32_t* at) -> uintptr_t { return *at ? reinterpret_cast<uintptr_t>(at) + *at : 0; };
+    // TargetClassDescriptor is 11 words; the resilient-superclass reference, when present, precedes the
+    // {cache, incomplete metadata, completion function} record.
+    const int32_t* init = static_cast<const int32_t*>(descriptor) + 11 + ((flags & kResilientSuperclass) ? 1 : 0);
+    auto* cache = reinterpret_cast<std::atomic<uintptr_t>*>(relative(init));
+    const uintptr_t metadata = relative(init + 1);
+    const uintptr_t complete = relative(init + 2);
+    const char* name = reinterpret_cast<const char*>(relative(static_cast<const int32_t*>(descriptor) + 2));
+    if (!cache || !in_image(cache) || !in_image(reinterpret_cast<void*>(metadata))) {
+        log("singleton metadata %s: unusable initialization record", name);
+        return {nullptr, 0};
     }
-    return real ? real(request, descriptor) : nullptr;
+    static std::recursive_mutex mu;
+    static std::unordered_set<uintptr_t> started;
+    std::lock_guard<std::recursive_mutex> l(mu);
+    // A class that mentions itself re-enters here while it is being completed and gets the address early, as on Darwin.
+    if (!cache->load(std::memory_order_acquire) && started.insert(metadata).second) {
+        if (complete && in_image(reinterpret_cast<void*>(complete))) {
+            uintptr_t context[4] = {};
+            auto pending = reinterpret_cast<SwiftMetadataResponse (*)(uintptr_t, void*, void*)>(complete)(metadata, context, nullptr);
+            if (pending.metadata) log("singleton metadata %s: incomplete dependency %p", name, pending.metadata);
+        }
+        cache->store(metadata, std::memory_order_release);
+        if (getenv("LOADER_TRACE_CLASS")) log("singleton metadata %s -> %#lx", name, static_cast<unsigned long>(metadata));
+    }
+    return {reinterpret_cast<void*>(metadata), 0};
 }
 // Runtime type lookup by mangled name: the buffer can carry symbolic references (0x01 direct / 0x02 indirect relative
 // offsets) to descriptors that live in Darwin-only overlays. libswiftCore walks those and branches into unmapped
@@ -2947,49 +3027,53 @@ extern "C" void* app_swift_dynamic_cast_objc_class_uncond(void* object, void* ta
     }
     return object;
 }
-// RuntimeFunctions.def: MetadataDependency swift_updateClassMetadata2(metadata, flags, numFields, fieldTypes,
-// fieldOffsets) -- completes class field offsets. Our metadata is complete at load time, so answer "no
-// dependency" ({0,0}) instead of the terminating stub.
-// swift_updateClassMetadata2(cls, flags, numFields, fieldTypes, fieldOffsets): Swift fills the class's field-offset
-// vector here before any initializer runs. Each field starts after the superclass's instance size, rounded up to the
-// field type's alignment, and advances by its size. Answering this with a no-op (as this used to) left every offset
-// zero, and the app's own initializer then stored its first field over the object's metadata word -- the `10.0` at
-// offset 0 that made the launch sequence fault in `isa & _swift_isaMask` at image+0x6908.
-extern "C" void app_swift_update_class_metadata2(void* self, unsigned long flags, unsigned long numFields,
-                                                  const void* const* fieldTypes, unsigned long* fieldOffsets) {
-    (void)flags;
-    if (!fieldTypes || !fieldOffsets || !numFields || numFields > 256) return;
-    RClass* r = rc_of_class(reinterpret_cast<Class>(self));
-    // NSObject-derived instances begin their Swift fields after the isa word plus the loader's per-object header.
+// MetadataDependency swift_updateClassMetadata2(self, layoutFlags, numFields, const TypeLayout* const* fieldTypes,
+// size_t* fieldOffsets): lays the fields out after the superclass and publishes the result in the metadata, in the
+// field-offset vector and in the ivar-offset variables that the guest's direct field accesses read.
+struct SwiftTypeLayout { size_t size, stride; uint32_t flags, extra_inhabitants; };
+struct SwiftMetadataDependency { void* metadata; uintptr_t requirement; };
+extern "C" SwiftMetadataDependency app_swift_update_class_metadata2(uintptr_t self, uintptr_t, size_t numFields,
+                                                                    const SwiftTypeLayout* const* fieldTypes, size_t* fieldOffsets) {
+    RClass* r = rc_of_class(static_cast<Class>(self));
+    constexpr size_t kInstanceSize = 0x30, kAlignMask = 0x34;
+    const uintptr_t super = rd(self + 8);
     size_t cursor = 16;
-    if (r && r->super) cursor = r->super->inst_size ? r->super->inst_size : 16;
-    if (cursor < 8) cursor = 8;
-    for (unsigned long i = 0; i < numFields; ++i) {
-        size_t size = 8;
-        uint32_t align = 8;
-        const void* t = fieldTypes[i];
-        // A field's type metadata arrives as a pointer; the value witness table sits in the word before it and carries
-        // the layout (size at word 9, stride at 10, alignment mask in the low 16 bits of word 11). Anything unreadable
-        // keeps the 8-byte default, which is safe: the field only has to land below the next one.
-        if (t && addr_mapped(t) && addr_mapped(reinterpret_cast<const char*>(t) - sizeof(void*))) {
-            const void* vwt = *reinterpret_cast<const void* const*>(reinterpret_cast<const char*>(t) - sizeof(void*));
-            if (vwt && addr_mapped(vwt)) {
-                const uint64_t* w = reinterpret_cast<const uint64_t*>(vwt);
-                const uint64_t s = w[9];
-                if (s && s < 0x10000) size = static_cast<size_t>(s);
-                const uint32_t vwt_flags = static_cast<uint32_t>(w[11]);
-                const uint32_t mask = vwt_flags & 0xffffu;
-                align = (mask + 1u) & ~mask;
-                if (!align || (align & (align - 1)) || align > 64) align = 8;
-            }
-        }
-        cursor = (cursor + align - 1) & ~static_cast<size_t>(align - 1);
-        fieldOffsets[i] = cursor;
-        cursor += size;
+    size_t align_mask = 7;
+    if (super && in_image(reinterpret_cast<void*>(super)) && (rd(super + 0x20) & 3)) {
+        cursor = *reinterpret_cast<uint32_t*>(super + kInstanceSize);
+        align_mask = *reinterpret_cast<uint16_t*>(super + kAlignMask);
+    } else if (RClass* s = super ? rc_of_class(static_cast<Class>(super)) : nullptr) {
+        if (s->name.find("SwiftObject") == std::string::npos) cursor = s->inst_size;
     }
-    if (std::getenv("LOADER_TRACE_CLASS"))
-        log("swift_updateClassMetadata2: %s %lu fields, instance size %zu",
-            r ? r->name.c_str() : "?", static_cast<unsigned long>(numFields), cursor);
+    if (cursor < 8) cursor = 8;
+    const uintptr_t ro = rd(self + 0x20) & ~uintptr_t(7);
+    const uintptr_t ivars = ro && in_image(reinterpret_cast<void*>(ro)) ? reinterpret_cast<class_ro_t*>(ro)->ivars : 0;
+    const uint32_t ivar_size = ivars ? *reinterpret_cast<uint32_t*>(ivars) : 0;
+    const uint32_t ivar_count = ivars ? *reinterpret_cast<uint32_t*>(ivars + 4) : 0;
+    const bool trace = std::getenv("LOADER_TRACE_CLASS") != nullptr;
+    const size_t start = cursor;
+    for (size_t i = 0; i < numFields; ++i) {
+        const SwiftTypeLayout* t = fieldTypes[i];
+        size_t size = 8, mask = 7;
+        if (t && addr_mapped(t)) { size = t->size; mask = t->flags & 0xff; }
+        else log("class layout %s: field %zu has no type layout", r ? r->name.c_str() : "?", i);
+        cursor = (cursor + mask) & ~mask;
+        fieldOffsets[i] = cursor;
+        if (i < ivar_count) {
+            const uintptr_t slot = rd(ivars + 8 + i * ivar_size);
+            // Offsets known at compile time live in read-only memory and already hold the right value.
+            if (slot && in_image(reinterpret_cast<void*>(slot)) && *reinterpret_cast<size_t*>(slot) != cursor)
+                *reinterpret_cast<size_t*>(slot) = cursor;
+        }
+        if (trace) log("class layout %s: field %zu offset %#zx size %#zx", r ? r->name.c_str() : "?", i, cursor, size);
+        cursor += size;
+        align_mask |= mask;
+    }
+    *reinterpret_cast<uint32_t*>(self + kInstanceSize) = static_cast<uint32_t>(cursor);
+    *reinterpret_cast<uint16_t*>(self + kAlignMask) = static_cast<uint16_t>(align_mask);
+    if (r) r->inst_size = static_cast<uint32_t>(cursor);
+    if (trace) log("class layout %s: start %#zx size %#zx", r ? r->name.c_str() : "?", start, cursor);
+    return {nullptr, 0};
 }
 // swift_stdlib_bridgeErrorToNSError(error, type) -> NSError: an ObjC-bridged error already is an NSError;
 // anything else is boxed into a generic NSError so the caller's error path has a valid object.
@@ -3005,8 +3089,52 @@ extern "C" void* app_swift_bridge_error_to_nserror(void* swiftError, void* type)
 // A callable nil answer for data-like imports bound as functions (dyld_stub_binder never runs on this port).
 extern "C" void* swift_rt_null_answer() { return nullptr; }
 
+// objc_setHook_*: the Swift runtime chains to the previous hook, so each slot starts with a callable default.
+static BOOL (*g_hook_get_class)(const char*, Class*) = +[](const char*, Class*) -> BOOL { return false; };
+static BOOL (*g_hook_image_name)(Class, const char**) = +[](Class, const char**) -> BOOL { return false; };
+static const char* (*g_hook_lazy_namer)(Class) = +[](Class) -> const char* { return nullptr; };
+template <class F> static void set_hook(F& slot, F fn, F* old) {
+    if (old) *old = slot;
+    slot = fn;
+}
+static void rt_set_hook_get_class(decltype(g_hook_get_class) f, decltype(g_hook_get_class)* old) { set_hook(g_hook_get_class, f, old); }
+static void rt_set_hook_image_name(decltype(g_hook_image_name) f, decltype(g_hook_image_name)* old) { set_hook(g_hook_image_name, f, old); }
+static void rt_set_hook_lazy_namer(decltype(g_hook_lazy_namer) f, decltype(g_hook_lazy_namer)* old) { set_hook(g_hook_lazy_namer, f, old); }
+static Class rt_class_set_superclass(Class c, Class super) {
+    std::lock_guard<std::recursive_mutex> l(g_rt);
+    const Class old = rd(c + 8);
+    reinterpret_cast<class_t*>(c)->superclass = super;
+    if (RClass* k = rc_of_class(c)) { link_super_locked(k); mark_swift_root_locked(k); invalidate_caches(); }
+    return old;
+}
+static uintptr_t* rt_class_copy_ivar_list(Class c, unsigned* count) {
+    if (count) *count = 0;
+    RClass* k = rc_of_class(c);
+    const uintptr_t list = k && k->ro ? reinterpret_cast<class_ro_t*>(k->ro)->ivars : 0;
+    const uint32_t size = list ? *reinterpret_cast<uint32_t*>(list) : 0, n = list ? *reinterpret_cast<uint32_t*>(list + 4) : 0;
+    if (!n) return nullptr;
+    auto* out = static_cast<uintptr_t*>(calloc(n + 1, sizeof(uintptr_t)));
+    for (uint32_t i = 0; i < n; ++i) out[i] = list + 8 + i * size;
+    if (count) *count = n;
+    return out;
+}
+static id rt_object_dispose(id o) { dealloc_object(o); return nullptr; }
+static id rt_destruct_instance(id o) {
+    if (o) { rt_remove_assocs(o); clear_side_tables(o); }
+    return o;
+}
+
 void register_runtime_symbols(std::unordered_map<std::string, void*>& m) {
     auto r = [&](const char* n, auto f) { m[n] = reinterpret_cast<void*>(f); };
+    r("__objc_realizeClassFromSwift", &rt_realize_class_from_swift);
+    r("_objc_readClassPair", &rt_read_class_pair);
+    r("_objc_setHook_getClass", &rt_set_hook_get_class);
+    r("_objc_setHook_getImageName", &rt_set_hook_image_name);
+    r("_objc_setHook_lazyClassNamer", &rt_set_hook_lazy_namer);
+    r("_class_setSuperclass", &rt_class_set_superclass);
+    r("_objc_destructInstance", &rt_destruct_instance);
+    r("_object_dispose", &rt_object_dispose);
+    r("_class_copyIvarList", &rt_class_copy_ivar_list);
     r("_objc_msgSend", &app_objc_msgSend);
     r("_objc_msgSendSuper2", &app_objc_msgSendSuper2);
     r("_objc_msgSendSuper", &app_objc_msgSendSuper);
@@ -3043,6 +3171,7 @@ void register_runtime_symbols(std::unordered_map<std::string, void*>& m) {
         r(ret.c_str(), objc_retain_alias_table[i]);
         r(rel.c_str(), objc_release_alias_table[i]);
     }
+    r("__objc_rootAutorelease", &rt_autorelease);
     r("_objc_autorelease", &rt_autorelease);
     r("_objc_autoreleaseReturnValue", &rt_autorelease);
     r("_objc_retainAutorelease", &rt_retain_autorelease);

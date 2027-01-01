@@ -4,6 +4,11 @@
 //   app::boot(info)        register the guest's own classes and categories, then run +load
 //   app::run_main(entry)   call the guest main(), which calls UIApplicationMain and never returns
 #include "app.hpp"
+#include <cxxabi.h>
+#include <exception>
+#include <unwind.h>
+#include "app_swift_abi.hpp"
+#include "../loader/darwin_dylib.hpp"
 
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -15,6 +20,14 @@
 #include <mutex>
 
 namespace app {
+static std::string describe_address(uintptr_t pc) {
+    Dl_info i{};
+    char b[512];
+    if (dladdr(reinterpret_cast<void*>(pc), &i) && i.dli_fname)
+        std::snprintf(b, sizeof b, "%s+%#lx (%s)", i.dli_fname, static_cast<unsigned long>(pc - reinterpret_cast<uintptr_t>(i.dli_fbase)), i.dli_sname ? i.dli_sname : "?");
+    else std::snprintf(b, sizeof b, "%#lx", static_cast<unsigned long>(pc));
+    return b;
+}
 
 void run_loads();                                 // app_runtime.cpp
 void boot_guest(const ImageInfo& info);           // app_runtime.cpp
@@ -29,6 +42,19 @@ namespace {
 std::once_flag g_prepared;
 std::unordered_map<std::string, void*>* g_symbols;
 
+// The iOS arm64 Swift runtime from a swift.org toolchain (usr/lib/swift/iphoneos). It shares the guest's ABI: String
+// and class-metadata layout, ObjC interop, refcounting. Where it is installed the Android build below is not used.
+bool g_guest_32bit = false;
+const char* darwin_runtime_dir() {
+    if (g_guest_32bit) return nullptr;
+    static const char* const dir = [] () -> const char* {
+        const char* env = getenv("LOADER_SWIFT_IOS_DIR");
+        const char* d = env ? env : "/data/local/tmp/swiftrt_ios";
+        return access((std::string(d) + "/libswiftCore.dylib").c_str(), R_OK) == 0 ? d : nullptr;
+    }();
+    return dir;
+}
+
 // The device has no arm64 Swift runtime of its own. A real Android aarch64 Swift 6.2 runtime (libswiftCore.so and
 // friends) is pushed next to the loader and dlopen'ed here; guest imports mangled as $s... resolve straight into it
 // with the arm64 Swift ABI intact. Loader-provided shims still win where they exist (dispatch overlay, concurrency
@@ -38,7 +64,7 @@ struct SwiftRuntime {
     void* concurrency = nullptr;
     bool tried = false;
     void open() {
-        if (tried) return;
+        if (tried || darwin_runtime_dir()) return;
         tried = true;
         const char* dir = getenv("LOADER_SWIFT_RUNTIME_DIR");
         const std::string d = dir ? dir : "/data/local/tmp/swiftrt";
@@ -80,6 +106,7 @@ struct SwiftRuntime {
         reinterpret_cast<void (*)(void*)>(orig)(job);
     }
     void* find(const char* name) {
+        if (darwin_runtime_dir()) return darwin_dylib::symbol(name[0] == '_' ? name : std::string("_") + name);
         open();
         const char* bare = name[0] == '_' ? name + 1 : name;
         for (void* h : {core, concurrency}) {
@@ -201,7 +228,22 @@ void prepare() {
         // An escaping C++ exception (a noexcept violation, a throwing destructor) reaches std::terminate, whose
         // default is abort(). Report it and, when a recovery point is armed, let the guard take over instead.
         std::set_terminate([] {
-            log("std::terminate called");
+            const std::type_info* t = abi::__cxa_current_exception_type();
+            std::string what;
+            if (std::exception_ptr e = std::current_exception()) {
+                try { std::rethrow_exception(e); } catch (const std::exception& x) { what = x.what(); } catch (...) {}
+            }
+            log("std::terminate called: %s %s", t ? t->name() : "no exception", what.c_str());
+            for (_Unwind_Ptr pc : [] {
+                     std::vector<_Unwind_Ptr> v;
+                     _Unwind_Backtrace([](_Unwind_Context* c, void* out) {
+                         auto& l = *static_cast<std::vector<_Unwind_Ptr>*>(out);
+                         l.push_back(_Unwind_GetIP(c));
+                         return l.size() < 24 ? _URC_NO_REASON : _URC_END_OF_STACK;
+                     }, &v);
+                     return v;
+                 }())
+                log("  from %s", describe_address(pc).c_str());
             if (recover_to_loop()) return;
             abort();
         });
@@ -238,10 +280,93 @@ static Class stub_class(const char* name) {
 extern "C" void* app_swift_struct_metadata();
 extern "C" void* app_swift_metadata_accessor(void* metadata);
 
+extern "C" void* loader_resolve_import(const char* name);   // android_loader.cpp
+extern "C" void* native_guest_malloc(size_t n);
+extern "C" void native_guest_free(void* p);
+extern "C" int native_guest_posix_memalign(void** out, size_t align, size_t n);
+// The dylibs' inlined C++ frees with operator delete what the Apple-layout std::string shims allocated on the guest
+// heap, so their operator new/delete have to be that heap too.
+static void* swift_operator_new(size_t n) { return native_guest_malloc(n ? n : 1); }
+static void* swift_operator_new_aligned(size_t n, size_t align) {
+    void* p = nullptr;
+    return native_guest_posix_memalign(&p, align < 16 ? 16 : align, n ? n : 1) == 0 ? p : nullptr;
+}
+// The runtime looks up Foundation's half of error bridging with Darwin's pseudo-handles (RTLD_NEXT .. RTLD_MAIN_ONLY).
+static void* swift_dylib_dlsym(void* handle, const char* name) {
+    const intptr_t h = reinterpret_cast<intptr_t>(handle);
+    if (!name || h > 0 || h < -5) return name ? dlsym(handle, name) : nullptr;
+    const std::string n = std::string("_") + name;
+    if (void* p = darwin_dylib::symbol(n)) return p;
+    return std::strncmp(name, "$s", 2) == 0 ? resolve_symbol(n) : dlsym(RTLD_DEFAULT, name);
+}
+// Task.sleep's timer. The runtime builds the dispatch_time_t itself instead of calling dispatch_time(): 24 MHz ticks, with
+// the top bit set for the continuous clock (Darwin id 4) and clear for the suspending one (8).
+static void swift_dispatch_after_f(uint64_t when, void* queue, void* context, void (*fn)(void*)) {
+    static auto after = reinterpret_cast<decltype(&swift_dispatch_after_f)>(loader_resolve_import("_dispatch_after_f"));
+    const bool continuous = when >> 63;
+    timespec ts{};
+    clock_gettime(continuous ? CLOCK_MONOTONIC_RAW : CLOCK_MONOTONIC, &ts);
+    const double deadline = static_cast<double>(when & ~(1ull << 63)) * 125 / 3 * 1e-9, now = ts.tv_sec + ts.tv_nsec * 1e-9;
+    after(static_cast<uint64_t>((now_s() + std::max(0.0, deadline - now)) * 1e9), queue, context, fn);
+}
+static void* resolve_for_swift_dylib(const std::string& n) {
+    static const std::unordered_map<std::string, void*> own = {
+        {"_dlsym", reinterpret_cast<void*>(&swift_dylib_dlsym)},
+        {"_dispatch_after_f", reinterpret_cast<void*>(&swift_dispatch_after_f)},
+        {"__Znwm", reinterpret_cast<void*>(&swift_operator_new)},
+        {"__ZnwmSt11align_val_t", reinterpret_cast<void*>(&swift_operator_new_aligned)},
+        {"__ZdlPvm", reinterpret_cast<void*>(&native_guest_free)},
+        {"__ZdlPvmSt11align_val_t", reinterpret_cast<void*>(&native_guest_free)},
+    };
+    auto it = own.find(n);
+    return it != own.end() ? it->second : loader_resolve_import(n.c_str());
+}
+static void load_darwin_swift() {
+    static bool started = false;
+    if (started || !darwin_runtime_dir()) return;
+    started = true;
+    darwin_dylib::load_all(darwin_runtime_dir(),
+                           {"libswiftCore.dylib", "libswift_Concurrency.dylib", "libswift_Builtin_float.dylib",
+                            "libswiftSwiftOnoneSupport.dylib", "libswift_RegexParser.dylib", "libswift_StringProcessing.dylib", "libswiftRegexBuilder.dylib",
+                            "libswiftObservation.dylib", "libswiftSynchronization.dylib", "libswiftDistributed.dylib"},
+                           resolve_for_swift_dylib);
+}
+void set_guest_32bit() { g_guest_32bit = true; }   // armv7 images bring their own Swift runtime
+bool darwin_swift() { return !darwin_dylib::images().empty(); }
+
+void start_swift_runtime() {
+    if (!darwin_swift()) return;
+    bind_native_swift_refcounting(darwin_dylib::symbol("_swift_retain"), darwin_dylib::symbol("_swift_release"));
+    for (auto* im : darwin_dylib::images()) {
+        ImageInfo ai;
+        ai.base = reinterpret_cast<uintptr_t>(im->base);
+        ai.size = im->size;
+        ai.slide = im->slide;
+        auto set = [&](const char* n, uintptr_t& at, uintptr_t& size) {
+            if (auto* s = im->section(n)) { at = s->addr; size = s->size; }
+        };
+        set("__objc_classlist", ai.classlist, ai.classlist_size);
+        set("__objc_catlist", ai.catlist, ai.catlist_size);
+        set("__objc_selrefs", ai.selrefs, ai.selrefs_size);
+        set("__objc_protolist", ai.protolist, ai.protolist_size);
+        add_image_range(ai.base, ai.base + ai.size);
+        if (ai.protolist) register_guest_protocols(ai.protolist, ai.protolist_size);
+        register_image(ai);
+    }
+}
+
 void* resolve_symbol(const std::string& name) {
     prepare();
+    load_darwin_swift();
+    if (void* p = darwin_dylib::symbol(name)) return p;
+    if (darwin_swift()) {
+        auto o = swift::overlay().find(name);
+        if (o != swift::overlay().end()) return o->second;
+    }
     auto it = g_symbols->find(name);
-    if (it != g_symbols->end()) return it->second;
+    // the Android runtime's stand-in metadata has the wrong shape here; app_swift_synth.cpp builds the real thing
+    const bool metadata = name.size() > 5 && name.rfind("_$s", 0) == 0 && (name.compare(name.size() - 2, 2, "Ma") == 0 || name.compare(name.size() - 2, 2, "Mn") == 0);
+    if (it != g_symbols->end() && !(metadata && darwin_swift())) return it->second;
     // Objective-C class / metaclass descriptors -> our native class objects
     if (name.rfind("_OBJC_CLASS_$_", 0) == 0) {
         return reinterpret_cast<void*>(stub_class(name.c_str() + 14));
@@ -260,6 +385,7 @@ void* resolve_symbol(const std::string& name) {
     // Swift ABI symbols from the side-loaded Android aarch64 runtime.
     if (name.rfind("_$s", 0) == 0 || name.rfind("_swift_", 0) == 0) {
         if (void* p = g_swift_runtime.find(name.c_str())) return p;
+        if (void* p = swift_synth_symbol(name)) return p;
         // Foundation overlay type metadata (libswiftFoundation is Darwin-only): answer the accessor with a plain
         // eight-byte value layout so the guest's bridging keeps running instead of aborting on an unresolved import.
         if (name.size() > 2 && name.rfind("Ma", name.size() - 2) != std::string::npos)
@@ -319,7 +445,9 @@ void boot(const ImageInfo& info) {
     if (info.protolist) register_guest_protocols(info.protolist, info.protolist_size);
     // boot_guest (app_runtime.cpp) reads class/category/selector sections and wires superclasses to the native
     // classes already bound into the image by dyld; the guest classes must exist before we can neuter any.
+    start_swift_runtime();
     boot_guest(info);
+    darwin_dylib::run_initializers();
     disable_sdk_noise();
     apply_game_patches();
 }

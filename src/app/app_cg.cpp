@@ -1647,6 +1647,20 @@ void init_cg() {
     C_UIImage = def_class("UIImage", "NSObject");
     Class I = C_UIImage;
     defc(I, "imageNamed:", +[](id, SEL, id n) -> id { return n ? image_named(utf8(n)) : nullptr; });
+    // A nested bundle's loose files are looked up in that bundle; its catalog is already part of the shared one.
+    auto in_bundle = +[](id, SEL, id n, id bundle, id) -> id {
+        if (!n) return nullptr;
+        if (bundle) {
+            for (const char* suffix : {"@3x", "@2x", ""}) {
+                id p = send(bundle, "pathForResource:ofType:", str(utf8(n) + suffix), str("png"));
+                if (!p) continue;
+                if (auto b = load_bitmap_file(utf8(p))) return make_uiimage(b, suffix[0] ? suffix[1] - '0' : 1);
+            }
+        }
+        return image_named(utf8(n));
+    };
+    defc(I, "imageNamed:inBundle:withConfiguration:", in_bundle);
+    defc(I, "imageNamed:inBundle:compatibleWithTraitCollection:", in_bundle);
     defc(I, "imageWithContentsOfFile:", +[](id, SEL, id path) -> id { auto b = load_bitmap_file(remap_path(utf8(path))); double sc = utf8(path).find("@2x") != std::string::npos ? 2 : 1; return make_uiimage(b, sc); });
     defc(I, "imageWithData:", +[](id, SEL, id d) -> id {
         auto b = std::make_shared<Bitmap>();
@@ -1717,7 +1731,8 @@ void init_cg() {
 
 // CoreText cannot install a face into Android's font stack, so report success: the caller's fallback path (an
 // exception or a user-visible error) is worse than a no-op that keeps the app's font list consistent.
-static bool ct_font_manager_register(void*, unsigned, void*) { return true; }
+bool fonts_register(const std::string& path);              // app_font.cpp
+static bool ct_font_manager_register(id url, unsigned, void*) { return url && fonts_register(utf8(send(url, "path"))); }
 
 void register_cg_symbols(std::unordered_map<std::string, void*>& m) {
     auto r = [&](const char* n, auto f) { m[n] = reinterpret_cast<void*>(f); };

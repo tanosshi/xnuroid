@@ -4,6 +4,7 @@
 // URL loading system and the smaller value classes.
 #include "app.hpp"
 
+#include <mutex>
 #include <dirent.h>
 
 extern "C" void app_mark_opaque(void*);
@@ -29,6 +30,8 @@ extern "C" void app_mark_opaque(void*);
 extern "C" void loader_bind_thread();   // android_loader.cpp: Apple TSD for threads created outside the guest
 
 namespace app {
+void init_bundles();                                       // app_bundle.cpp
+void init_number_format();                                 // app_number_format.cpp
 
 id block_copy(id b);
 void block_release(id b);
@@ -1209,11 +1212,15 @@ static bool file_exists(const std::string& p, bool* is_dir = nullptr) {
 // root first (that is where `Foo.strings` without a .lproj lives), then Base.lproj, then the rest of the .lproj
 // directories the bundle contains. Enumerating the bundle instead of testing a fixed list of language names is what
 // makes localization work for an arbitrary app, whatever languages it was built with.
-static std::vector<std::string> localization_dirs() {
-    std::vector<std::string> out;
+const std::vector<std::string>& localization_dirs(const std::string& base) {
+    static std::mutex mu;
+    static std::map<std::string, std::vector<std::string>> known;   // map nodes stay put, so the references do too
+    std::lock_guard<std::mutex> lock(mu);
+    auto [it, fresh] = known.try_emplace(base);
+    std::vector<std::string>& out = it->second;
+    if (!fresh) return out;
     out.push_back("");
     std::vector<std::string> found;
-    const std::string base = bundle_dir();
     if (DIR* d = opendir(base.c_str())) {
         while (dirent* e = readdir(d)) {
             const std::string n = e->d_name;
@@ -1240,7 +1247,7 @@ static std::string bundle_find(const std::string& name, const std::string& type,
     if (!type.empty()) file += "." + type;
     std::string base = bundle_dir();
     if (!dir.empty()) base += "/" + dir;
-    for (const auto& l : localization_dirs()) {
+    for (const auto& l : localization_dirs(bundle_dir())) {
         std::string p = l.empty() ? base + "/" + file : base + "/" + l + "/" + file;
         if (file_exists(p)) return p;
     }
@@ -1326,6 +1333,16 @@ static id parse_ascii_strings(const std::string& s, std::vector<std::string>& ke
     return d;
 }
 
+id read_strings_file(const std::string& path) {
+    std::string data;
+    if (!read_file(path, data)) return nullptr;
+    id d = plist_parse(reinterpret_cast<const uint8_t*>(data.data()), data.size(), false);
+    if (d && is_dict(d)) return d;
+    release(d);
+    std::vector<std::string> keys;
+    return parse_ascii_strings(data, keys);
+}
+
 static id strings_table(const std::string& table) {
     if (!g_strings_tables) g_strings_tables = new std::unordered_map<std::string, id>();
     if (!g_strings_keys) g_strings_keys = new std::unordered_map<std::string, std::vector<std::string>>();
@@ -1368,7 +1385,6 @@ static void init_bundle() {
     defc(B, "mainBundle", +[](id, SEL) -> id { return g_main_bundle; });
     defc(B, "bundleForClass:", +[](id, SEL, Class) -> id { return g_main_bundle; });
     defc(B, "bundleWithIdentifier:", +[](id, SEL, id) -> id { return nullptr; });
-    defc(B, "bundleWithPath:", +[](id, SEL, id p) -> id { return utf8(p) == bundle_dir() ? g_main_bundle : nullptr; });
     defc(B, "allBundles", +[](id, SEL) -> id { return arr({g_main_bundle}); });
     defc(B, "allFrameworks", +[](id, SEL) -> id { return arr({}); });
     def(B, "bundlePath", +[](id, SEL) -> id { return str(bundle_dir()); });
@@ -1449,6 +1465,7 @@ static void init_bundle() {
     def(B, "localizedStringForKey:value:table:", +[](id, SEL, id key, id value, id table) -> id {
         return localized_lookup(key, value, table);
     });
+    init_bundles();
     def(B, "loadNibNamed:owner:options:", +[](id, SEL, id n, id, id) -> id { log("loadNibNamed:%s not supported", utf8(n).c_str()); return arr({}); });
     // Drive the same path the guest uses against this bundle's own tables, so a real key and value are proven from the
     // file rather than assumed: the keys come from the parsed table, and the lookup goes through the registered handler.
@@ -2397,28 +2414,7 @@ static void init_locale() {
     defc(DF, "localizedStringFromDate:dateStyle:timeStyle:", +[](id, SEL, id d, long, long) -> id { return str(format_date("MMM d, y h:mm a", date_t(d), false)); });
     defc(DF, "dateFormatFromTemplate:options:locale:", +[](id, SEL, id t, NSUInteger, id) -> id { return t; });
 
-    Class NF = def_class("NSNumberFormatter", "NSFormatter");
-    struct NumFmtExt : Ext { long style = 0; long max_frac = 3; };
-    def(NF, "setNumberStyle:", +[](id self, SEL, long s) { ext_get<NumFmtExt>(self)->style = s; });
-    def(NF, "setFormatterBehavior:", +[](id, SEL, NSUInteger) {});
-    def(NF, "setLocale:", +[](id, SEL, id) {});
-    def(NF, "setMaximumFractionDigits:", +[](id self, SEL, long n) { ext_get<NumFmtExt>(self)->max_frac = n; });
-    def(NF, "setMinimumFractionDigits:", +[](id, SEL, long) {});
-    def(NF, "setGroupingSeparator:", +[](id, SEL, id) {});
-    def(NF, "setUsesGroupingSeparator:", +[](id, SEL, bool) {});
-    def(NF, "setCurrencySymbol:", +[](id, SEL, id) {});
-    def(NF, "stringFromNumber:", +[](id self, SEL, id n) -> id {
-        auto* e = ext_get<NumFmtExt>(self);
-        char b[64];
-        double v = num_dval(n);
-        if (e->style == 2) snprintf(b, sizeof b, "$%.2f", v);
-        else if (e->style == 3) snprintf(b, sizeof b, "%.0f%%", v * 100);
-        else if (v == std::floor(v)) snprintf(b, sizeof b, "%.0f", v);
-        else snprintf(b, sizeof b, "%.*f", static_cast<int>(e->max_frac), v);
-        return str(b);
-    });
-    def(NF, "numberFromString:", +[](id, SEL, id s) -> id { std::string v = utf8(s); char* end; double d = strtod(v.c_str(), &end); return end == v.c_str() ? nullptr : num_d(d); });
-    defc(NF, "localizedStringFromNumber:numberStyle:", +[](id, SEL, id n, long) -> id { return send(n, "stringValue"); });
+    init_number_format();
 }
 
 // ---------------------------------------------------------------------------------------------------------------

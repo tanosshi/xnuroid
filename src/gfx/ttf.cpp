@@ -320,7 +320,11 @@ bool load(Font& f, const std::vector<const char*>& candidates) {
         const uint8_t* glyf_tbl = find_table(f, "glyf", &glyf_len);
         uint32_t hmtx_len = 0;
         const uint8_t* hmtx_tbl = find_table(f, "hmtx", &hmtx_len);
-        if (!head || !maxp || !hhea || !cmap_tbl || !loca_tbl || !glyf_tbl || !hmtx_tbl) continue;
+        uint32_t cff_len = 0;
+        const uint8_t* cff_tbl = find_table(f, "CFF ", &cff_len);
+        f.cff = nullptr;
+        if (!head || !maxp || !hhea || !cmap_tbl || !hmtx_tbl) continue;
+        if ((!loca_tbl || !glyf_tbl) && !(cff_tbl && cff_open(f, cff_tbl, cff_len))) continue;
 
         f.units_per_em = rd16(head + 18);
         f.index_to_loc_format = rds16(head + 50);
@@ -375,104 +379,107 @@ void metrics(const Font& f, double size, double& ascent, double& descent) {
     descent = f.descender < 0 ? -f.descender * scale : size * 0.2;
 }
 
-bool rasterize(const Font& f, uint32_t cp, double size, std::vector<uint8_t>& cov, int& w, int& h, int& xoff, int& yoff) {
-    w = h = 0;
-    xoff = yoff = 0;
+bool has_glyph(const Font& f, uint32_t cp) { return f.valid && glyph_index(f, cp) > 0; }
+
+double cap_height(const Font& f, double size) {
+    uint32_t n = 0;
+    const uint8_t* t = find_table(f, "OS/2", &n);
+    return t && n >= 90 && rd16(t) >= 2 && rds16(t + 88) > 0 ? rds16(t + 88) * size / f.units_per_em : size * 0.7;
+}
+
+std::string name(const Font& f, int id) {
+    uint32_t n = 0;
+    const uint8_t* t = find_table(f, "name", &n);
+    if (!t || n < 6) return "";
+    const uint32_t count = rd16(t + 2), strings = rd16(t + 4);
+    std::string best;
+    for (uint32_t i = 0; i < count && 6 + (i + 1) * 12 <= n; ++i) {
+        const uint8_t* r = t + 6 + i * 12;
+        const uint32_t length = rd16(r + 8), at = strings + rd16(r + 10);
+        if (rd16(r + 6) != id || at + length > n) continue;
+        const bool wide = rd16(r) != 1;                    // UTF-16BE except on the Macintosh platform
+        std::string s;
+        for (uint32_t k = wide ? 1 : 0; k < length; k += wide ? 2 : 1) s.push_back(static_cast<char>(t[at + k]));
+        if (best.empty() || (rd16(r) == 3 && rd16(r + 4) == 0x409)) best = s;
+    }
+    return best;
+}
+
+bool outline(const Font& f, uint32_t cp, double size, Outline& out) {
     if (!f.valid) return false;
     const int glyph = glyph_index(f, cp);
     if (glyph <= 0) return false;
     const float scale = static_cast<float>(size / f.units_per_em);
-    std::vector<Contour> contours;
-    GlyphBuilder builder{f, contours};
-    float adv = 0;
-    builder.build(glyph, 0, 0, scale, adv);
-    if (contours.empty()) return false;
-
-    if (getenv("LOADER_UI_TRACE_TEXT") && cp == 'W') {
-        for (size_t ci = 0; ci < contours.size(); ++ci) {
-            const auto& c = contours[ci];
-            fprintf(stderr, "ttf: contour %zu of %zu points\n", ci, contours.size(), c.xs.size());
-            std::string line;
-            char buf[32];
-            for (size_t i = 0; i < c.xs.size() && i < 40; ++i) {
-                std::snprintf(buf, sizeof buf, "%s%.1f/%.1f", c.on[i] ? "" : "~", c.xs[i], c.ys[i]);
-                line += buf;
-                line += ' ';
-            }
-            fprintf(stderr, "ttf: %s\n", line.c_str());
+    if (f.cff) { if (!cff_outline(f, glyph, scale, out)) return false; }
+    else {
+        std::vector<Contour> contours;
+        GlyphBuilder builder{f, contours};
+        float adv = 0;
+        builder.build(glyph, 0, 0, scale, adv);
+        for (const auto& c : contours) {
+            std::vector<float> x, y;
+            flatten(c, x, y);
+            out.emplace_back();
+            for (size_t i = 0; i < x.size(); ++i) out.back().push_back({x[i], y[i]});
         }
     }
-    std::vector<float> xs, ys;
-    std::vector<std::pair<size_t, size_t>> spans;   // [begin, end) of each contour inside xs/ys
-    for (const auto& c : contours) {
-        const size_t before = xs.size();
-        flatten(c, xs, ys);
-        if (xs.size() <= before + 1) continue;
-        xs.push_back(xs[before]);   // close the contour
-        ys.push_back(ys[before]);
-        spans.emplace_back(before, xs.size());
-    }
-    if (xs.size() < 3) return false;
+    out.erase(std::remove_if(out.begin(), out.end(), [](const auto& c) { return c.size() < 3; }), out.end());
+    return !out.empty();
+}
 
-    float minx = xs[0], maxx = xs[0], miny = ys[0], maxy = ys[0];
-    for (size_t i = 1; i < xs.size(); ++i) {
-        minx = std::min(minx, xs[i]);
-        maxx = std::max(maxx, xs[i]);
-        miny = std::min(miny, ys[i]);
-        maxy = std::max(maxy, ys[i]);
-    }
-    // Pixel box plus one pixel of margin for the antialiased edge.
-    const int x0 = static_cast<int>(std::floor(minx)) - 1;
-    const int y0 = static_cast<int>(std::floor(miny)) - 1;
-    const int x1 = static_cast<int>(std::ceil(maxx)) + 1;
-    const int y1 = static_cast<int>(std::ceil(maxy)) + 1;
+bool rasterize(const Font& f, uint32_t cp, double size, std::vector<uint8_t>& cov, int& w, int& h, int& xoff, int& yoff) {
+    w = h = 0;
+    xoff = yoff = 0;
+    Outline shape;
+    if (!outline(f, cp, size, shape)) return false;
+    float minx = shape[0][0].x, maxx = minx, miny = shape[0][0].y, maxy = miny;
+    for (const auto& c : shape) for (const Point& p : c) { minx = std::min(minx, p.x); maxx = std::max(maxx, p.x); miny = std::min(miny, p.y); maxy = std::max(maxy, p.y); }
+    const int x0 = static_cast<int>(std::floor(minx)), y0 = static_cast<int>(std::floor(miny));
+    const int x1 = static_cast<int>(std::ceil(maxx)), y1 = static_cast<int>(std::ceil(maxy));
     w = x1 - x0;
     h = y1 - y0;
-    if (w <= 0 || h <= 0 || w > 2048 || h > 2048) return false;
+    if (w <= 0 || h <= 0 || w > 4096 || h > 4096) { w = h = 0; return false; }
     xoff = x0;
     yoff = -y1;   // row 0 is the glyph's top; the caller draws it at `baseline + yoff` and moves down
 
-    // 4x4 supersampled nonzero winding scan-line fill.
-    constexpr int kSub = 4;
+    // Nonzero winding; five sub-scanlines per row, exact coverage along each.
+    constexpr int kSub = 5;
     std::vector<float> acc(static_cast<size_t>(w) * h, 0.0f);
-    std::vector<float> crossings;
-    // Font space is y-up and bitmap rows are y-down, so the sub-scanlines walk from the top (y1) downwards.
+    struct Edge { float x0, y0, x1, y1; int way; };
+    std::vector<Edge> edges;
+    for (const auto& c : shape)
+        for (size_t i = 0; i < c.size(); ++i) {
+            const Point a = c[i], b = c[(i + 1) % c.size()];
+            if (a.y < b.y) edges.push_back({a.x, a.y, b.x, b.y, 1});
+            else if (a.y > b.y) edges.push_back({b.x, b.y, a.x, a.y, -1});
+        }
+    std::sort(edges.begin(), edges.end(), [](const Edge& a, const Edge& b) { return a.y1 > b.y1; });
+    std::vector<std::pair<float, int>> crossings;
+    std::vector<const Edge*> active;
+    size_t next = 0;
     for (int py = 0; py < h * kSub; ++py) {
         const float sy = y1 - (py + 0.5f) / kSub;
+        while (next < edges.size() && edges[next].y1 > sy) active.push_back(&edges[next++]);
+        active.erase(std::remove_if(active.begin(), active.end(), [sy](const Edge* e) { return e->y0 > sy; }), active.end());
         crossings.clear();
-        // Each contour is walked on its own: the segment from one contour's last point to the next contour's first is
-        // not an edge of anything, and counting it filled phantom triangles across the glyph.
-        for (const auto& span : spans) {
-            for (size_t i = span.first; i + 1 < span.second; ++i) {
-                const float ay = ys[i], by = ys[i + 1];
-                if ((ay <= sy && by > sy) || (by <= sy && ay > sy)) {
-                    const float t = (sy - ay) / (by - ay);
-                    crossings.push_back(xs[i] + t * (xs[i + 1] - xs[i]));
-                }
-            }
-        }
-        if (crossings.size() < 2) continue;
+        for (const Edge* e : active) crossings.push_back({e->x0 + (sy - e->y0) / (e->y1 - e->y0) * (e->x1 - e->x0), e->way});
         std::sort(crossings.begin(), crossings.end());
-        for (size_t i = 0; i + 1 < crossings.size(); i += 2) {
-            const float span_a = crossings[i], span_b = crossings[i + 1];
-            if (span_b <= span_a) continue;
-            const int px0 = static_cast<int>(std::floor((span_a - x0) * kSub));
-            const int px1 = static_cast<int>(std::ceil((span_b - x0) * kSub));
-            for (int sx = std::max(0, px0); sx < px1 && sx < w * kSub; ++sx) {
-                const float cx = x0 + (sx + 0.5f) / kSub;
-                if (cx < span_a || cx > span_b) continue;
-                const int col = sx / kSub;
-                const int row = py / kSub;
-                acc[static_cast<size_t>(row) * w + col] += 1.0f;
-            }
+        float* row = acc.data() + static_cast<size_t>(py / kSub) * w;
+        int winding = 0;
+        for (size_t i = 0; i + 1 < crossings.size(); ++i) {
+            winding += crossings[i].second;
+            if (!winding) continue;
+            const float a = std::max(0.f, crossings[i].first - x0), b = std::min(static_cast<float>(w), crossings[i + 1].first - x0);
+            if (b <= a) continue;
+            const int ia = static_cast<int>(a), ib = std::min(w - 1, static_cast<int>(b));
+            if (ia == ib) { row[ia] += b - a; continue; }
+            row[ia] += static_cast<float>(ia + 1) - a;
+            for (int x = ia + 1; x < ib; ++x) row[x] += 1;
+            row[ib] += b - static_cast<float>(ib);
         }
     }
-    cov.assign(static_cast<size_t>(w) * h, 0);
-    const float norm = 1.0f / (kSub * kSub);
-    for (size_t i = 0; i < cov.size(); ++i) {
-        const float v = acc[i] * norm;
-        cov[i] = static_cast<uint8_t>(std::lround(std::min(1.0f, v) * 255.0f));
-    }
+    cov.resize(static_cast<size_t>(w) * h);
+    for (size_t i = 0; i < cov.size(); ++i) cov[i] = static_cast<uint8_t>(std::min(255.0f, acc[i] * (255.0f / kSub) + 0.5f));
     return true;
 }
 

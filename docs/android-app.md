@@ -47,6 +47,11 @@ iPhone with a notch.
 
 ## Running
 
+Apps written in Swift need Apple's build of the Swift runtime. `python tools/fetch_swift_runtime.py` takes it from the
+toolchain swift.org publishes and stores it in `build/swift_ios`; the APK carries it whenever the configured app links
+`/usr/lib/swift/libswiftCore.dylib`. For the command-line loader, push that directory to `/data/local/tmp/swiftrt_ios`
+(or name it with `LOADER_SWIFT_IOS_DIR`). SwiftUI itself is not provided: screens an app builds with it stay empty.
+
 `./build_apk.sh install` installs the APK and starts the activity. If no game bundle is configured, the APK
 carries no game; the script then copies `/data/local/tmp/game` into the app's internal files directory with
 `run-as` if the app has no game yet.

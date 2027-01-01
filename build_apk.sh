@@ -8,14 +8,16 @@
 set -euo pipefail
 export MSYS_NO_PATHCONV=1
 cd "$(dirname "$0")"
+source ./build_sources.sh
 
 SDK=$(cygpath -m "${ANDROID_SDK:-/c/Users/${USERNAME}/AppData/Local/Android/Sdk}")
 NDK=$SDK/ndk/28.2.13676358
 # Newest installed build-tools (the pinned 36.1.0 is not on every machine); override with BUILD_TOOLS.
 BT=$SDK/build-tools/${BUILD_TOOLS:-$(ls "$SDK/build-tools" | sort -V | tail -1)}
 PLATFORM=$SDK/platforms/android-36/android.jar
-CXX=$NDK/toolchains/llvm/prebuilt/windows-x86_64/bin/aarch64-linux-android31-clang++.cmd
-CC=$NDK/toolchains/llvm/prebuilt/windows-x86_64/bin/aarch64-linux-android31-clang.cmd
+CXX=$NDK/toolchains/llvm/prebuilt/windows-x86_64/bin/clang++.exe
+CC=$NDK/toolchains/llvm/prebuilt/windows-x86_64/bin/clang.exe
+TARGET=--target=aarch64-linux-android31
 ADB=$SDK/platform-tools/adb.exe
 GLUE=$NDK/sources/android/native_app_glue
 OUT=build/apk
@@ -23,20 +25,18 @@ OUT=build/apk
 rm -rf "$OUT"
 mkdir -p "$OUT/lib/arm64-v8a"
 
-"$CC" -c -O2 -fPIC -I"$GLUE" "$GLUE/android_native_app_glue.c" -o build/native_app_glue.o
-"$CXX" -std=c++17 -O3 -fPIC -fvisibility=hidden -c src/gfx/pvrtc.cpp -o build/pvrtc_apk.o
+"$CC" "$TARGET" -c -O2 -fPIC -I"$GLUE" "$GLUE/android_native_app_glue.c" -o build/native_app_glue.o
+"$CXX" "$TARGET" -std=c++17 -O3 -fPIC -fvisibility=hidden -c src/gfx/pvrtc.cpp -o build/pvrtc_apk.o
 # iOS ships libsqlite3; the amalgamation is built in with default visibility so guest imports bind to it
-[ build/sqlite3_apk.o -nt src/third_party/sqlite/sqlite3.c ] || "$CC" -c -O2 -fPIC -DSQLITE_THREADSAFE=1 -DSQLITE_TEMP_STORE=3 -DSQLITE_OMIT_LOAD_EXTENSION=1 -DHAVE_USLEEP=1 src/third_party/sqlite/sqlite3.c -o build/sqlite3_apk.o
+[ build/sqlite3_apk.o -nt src/third_party/sqlite/sqlite3.c ] || "$CC" "$TARGET" -c -O2 -fPIC -DSQLITE_THREADSAFE=1 -DSQLITE_TEMP_STORE=3 -DSQLITE_OMIT_LOAD_EXTENSION=1 -DHAVE_USLEEP=1 src/third_party/sqlite/sqlite3.c -o build/sqlite3_apk.o
 # KEEP_SPLASH=1 bakes LOADER_NO_VIDEO_SKIP=1 into the APK, so the game plays its own splash; loader.env can still
 # turn skipping back on with LOADER_NO_VIDEO_SKIP=0.
-SPLASH_FLAGS=""
-[ -n "${KEEP_SPLASH:-}" ] && SPLASH_FLAGS="-DXNUROID_KEEP_SPLASH"
-"$CXX" -std=c++17 -O1 -g -fno-omit-frame-pointer -fPIC -fvisibility=hidden -shared -DLOADER_LIBRARY $SPLASH_FLAGS -I"$GLUE" \
-    -Isrc/loader -Isrc/objc -Isrc/gfx -Isrc/platform -Isrc/app \
-    src/loader/android_loader.cpp src/loader/armv7.cpp src/loader/apple_string.cpp src/loader/trampolines.s src/gfx/gles_backend.cpp src/gfx/msl_glsl.cpp src/gfx/ttf.cpp src/platform/audio_unit.cpp \
-    src/platform/haptics.cpp src/loader/darwin_pthread.cpp src/platform/android_app.cpp \
-    src/app/app_runtime.cpp src/app/app_foundation.cpp src/app/app_foundation2.cpp src/app/app_scenekit.cpp src/app/app_plist.cpp src/app/app_uikit.cpp src/app/app_text.cpp src/app/app_nib.cpp src/app/app_gl.cpp src/app/app_audio.cpp src/app/app_cg.cpp src/app/app_misc.cpp src/app/app_patches.cpp src/app/app_darwin.cpp src/app/app_crypto.cpp src/app/app_av.cpp src/app/app_main.cpp src/app/app_msgsend.s \
-    build/native_app_glue.o build/pvrtc_apk.o build/sqlite3_apk.o \
+CFLAGS=("$TARGET" -std=c++17 -O1 -g1 -fno-omit-frame-pointer -fPIC -fvisibility=hidden -DLOADER_LIBRARY -I"$GLUE" "${INCLUDES[@]}")
+[ -n "${KEEP_SPLASH:-}" ] && CFLAGS+=(-DXNUROID_KEEP_SPLASH)
+ASFLAGS=("$TARGET" -fPIC "${INCLUDES[@]}")
+SRCS+=(src/platform/android_app.cpp)
+compile_sources apk
+"$CXX" "$TARGET" -shared "${OBJS[@]}" build/native_app_glue.o build/pvrtc_apk.o build/sqlite3_apk.o \
     -u ANativeActivity_onCreate -static-libstdc++ -landroid -llog -lEGL -lGLESv3 -lz -laaudio -ldl -ljnigraphics \
     -o "$OUT/lib/arm64-v8a/libxnuroid.so"
 
@@ -45,7 +45,9 @@ SPLASH_FLAGS=""
 FINGERPRINT=$("$ADB" shell getprop ro.build.fingerprint 2>/dev/null | tr -d '\r' || true)
 if [ ! -f build/libsysc++.so ] || { [ -n "$FINGERPRINT" ] && [ "$FINGERPRINT" != "$(cat build/libsysc++.device 2>/dev/null)" ]; }; then
     # Pulled under another name first: an interrupted pull must not leave a partial file that later builds reuse.
-    "$ADB" pull /system/lib64/libc++.so build/libsysc++.so.part >/dev/null ||
+    # An x86_64 emulator keeps the arm64 copy its translator uses in a directory of its own.
+    LIBCXX=$("$ADB" shell 'ls /system/lib64/arm64/libc++.so 2>/dev/null || echo /system/lib64/libc++.so' | tr -d '\r')
+    "$ADB" pull "$LIBCXX" build/libsysc++.so.part >/dev/null ||
         { rm -f build/libsysc++.so.part; echo "connect the arm64 device once so build/libsysc++.so can be pulled" >&2; exit 1; }
     mv -f build/libsysc++.so.part build/libsysc++.so
     echo "$FINGERPRINT" > build/libsysc++.device
@@ -92,23 +94,31 @@ with zipfile.ZipFile(apk, "a", zipfile.ZIP_DEFLATED) as z:
     if bundle is None or not (bundle / "Info.plist").is_file():
         print("assets: no game bundle configured; the APK carries no game", file=sys.stderr)
         sys.exit(0)
-    names, h, total = [], hashlib.sha1(), 0
-    for d, dirs, files in os.walk(bundle):
-        dirs.sort()
-        for f in sorted(files):
-            p = os.path.join(d, f)
-            rel = os.path.relpath(p, bundle).replace(os.sep, "/")
-            st = os.stat(p)
-            h.update(f"{rel}\0{st.st_size}\0{st.st_mtime_ns}\n".encode())
-            stored = os.path.splitext(f)[1].lower() in STORED
-            z.write(p, "assets/game/" + rel, zipfile.ZIP_STORED if stored else zipfile.ZIP_DEFLATED)
-            names.append(rel)
-            total += st.st_size
-    stamp = h.hexdigest()[:16]
-    z.writestr("assets/game.files", "\n".join(names) + "\n")
-    z.writestr("assets/game.stamp", stamp)
-    open(os.path.join(root, "game.stamp"), "w").write(stamp)
-    print(f"assets: {bundle.name}, {len(names)} files, {total >> 20} MB, stamp {stamp}", file=sys.stderr)
+    def pack(kind, source):
+        names, h, total = [], hashlib.sha1(), 0
+        for d, dirs, files in os.walk(source):
+            dirs.sort()
+            for f in sorted(files):
+                p = os.path.join(d, f)
+                rel = os.path.relpath(p, source).replace(os.sep, "/")
+                st = os.stat(p)
+                h.update(f"{rel}\0{st.st_size}\0{st.st_mtime_ns}\n".encode())
+                stored = os.path.splitext(f)[1].lower() in STORED
+                z.write(p, f"assets/{kind}/" + rel, zipfile.ZIP_STORED if stored else zipfile.ZIP_DEFLATED)
+                names.append(rel)
+                total += st.st_size
+        stamp = h.hexdigest()[:16]
+        z.writestr(f"assets/{kind}.files", "\n".join(names) + "\n")
+        z.writestr(f"assets/{kind}.stamp", stamp)
+        open(os.path.join(root, f"{kind}.stamp"), "w").write(stamp)
+        print(f"assets: {os.path.basename(source)}, {len(names)} files, {total >> 20} MB, stamp {stamp}", file=sys.stderr)
+    pack("game", bundle)
+    # Apps written in Swift run on Apple's own build of the Swift runtime (tools/fetch_swift_runtime.py).
+    if b"/usr/lib/swift/libswiftCore.dylib" in game_config.app_executable_path().read_bytes():
+        if os.path.isfile("build/swift_ios/libswiftCore.dylib"):
+            pack("swift", "build/swift_ios")
+        else:
+            print("assets: this app needs the Swift runtime; run tools/fetch_swift_runtime.py", file=sys.stderr)
 EOF
 "$BT/zipalign.exe" -f -P 16 4 build/base.apk build/aligned.apk
 "$BT/apksigner.bat" sign --ks "$(cygpath -m "$HOME/.android/debug.keystore")" --ks-pass pass:android --key-pass pass:android \

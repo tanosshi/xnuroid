@@ -30,6 +30,7 @@
 #include "il2cpp_syms.hpp"
 #include "il2cpp_query.hpp"
 #include "chained_fixups.hpp"
+#include "darwin_dylib.hpp"
 #include "guest_fde.hpp"
 #include "armv7.hpp"
 #include "objc_runtime.hpp"
@@ -227,8 +228,9 @@ static const char* base_name(const char* p) {
 // this 39-bit-VA device). Code addresses never carry a tag byte, so strip bits >= 39 when the top
 // byte is zero.
 static uint64_t strip_pac(uint64_t a) {
-    if ((a >> 39) != 0 && (a >> 56) == 0) return a & 0x7fffffffffULL;
-    return a;
+    // 39-bit user addresses on phones, 47-bit under the emulator's translator: PAC bits start above whichever is in use.
+    static const uint64_t mask = (reinterpret_cast<uintptr_t>(&a) >> 39) ? 0x0000ffffffffffffull : 0x0000007fffffffffull;
+    return a & mask;
 }
 
 // Prints "[kind] detail" for an address. kind: image / tramp / loader / libc / libc++ / other.
@@ -283,7 +285,8 @@ static int describe_addr(int fd, uint64_t a, bool is_return_addr = false) {
         }
         return kind;
     }
-    wr_str(fd, "[other] unmapped/unknown");
+    const std::string side = darwin_dylib::describe(static_cast<uintptr_t>(a));
+    wr_str(fd, side.empty() ? "[other] unmapped/unknown" : side.c_str());
     return 0;
 }
 
@@ -419,6 +422,7 @@ static void* allocate_trampoline(ShimHandler handler, const char* symbol_name) {
 
     *reinterpret_cast<uint64_t*>(&stub[4]) = reinterpret_cast<uint64_t>(&g_trampoline_entries[idx]);
     *reinterpret_cast<uint64_t*>(&stub[6]) = reinterpret_cast<uint64_t>(&callframe_trampoline);
+    __builtin___clear_cache(reinterpret_cast<char*>(stub), reinterpret_cast<char*>(stub + TRAMPOLINE_STUB_WORDS));
 
     return stub;
 }
@@ -467,6 +471,8 @@ extern "C" void native_memset_pattern16(void* b, const void* pattern16, size_t l
         std::memcpy(dst + chunks * 16, pattern16, rem);
     }
 }
+
+extern "C" size_t native_malloc_size(const void* ptr);
 
 // Apple Darwin TSD / pthread_key emulation
 static std::atomic<int> g_next_apple_key{1};
@@ -521,6 +527,27 @@ static const std::string& game_binary_path() {
     return p;
 }
 
+// Whether the bundle's executable is armv7 only. Looked up by content: reading CFBundleExecutable initialises the app
+// runtime, which already depends on the answer.
+static bool bundle_is_32bit() {
+    bool arm32 = false, arm64 = false;
+    DIR* d = opendir(game_dir());
+    while (dirent* e = d ? readdir(d) : nullptr) {
+        if (std::strchr(e->d_name, '.') || e->d_type == DT_DIR) continue;
+        uint32_t w[64] = {};
+        FILE* f = fopen((game_dir() + std::string("/") + e->d_name).c_str(), "rb");
+        const size_t n = f ? fread(w, 4, 64, f) : 0;
+        if (f) fclose(f);
+        if (n < 8) continue;
+        if (w[0] == 0xfeedface) arm32 = true;
+        else if (w[0] == 0xfeedfacf) arm64 = true;
+        else if (w[0] == 0xbebafeca)
+            for (size_t i = 0, count = std::min<size_t>(__builtin_bswap32(w[1]), 12); i < count; ++i) (__builtin_bswap32(w[2 + 5 * i]) == 12 ? arm32 : arm64) = true;
+    }
+    if (d) closedir(d);
+    return arm32 && !arm64;
+}
+
 extern "C" int native_NSGetExecutablePath(char* buf, uint32_t* bufsize) {
     const char* path = game_binary_path().c_str();
     uint32_t len = static_cast<uint32_t>(std::strlen(path));
@@ -539,29 +566,150 @@ extern "C" char*** native_NSGetEnviron(void) {
     return &p_env;
 }
 
-extern "C" uint32_t native_dyld_image_count(void) {
-    return 1;
+// libSystem entry points the iOS Swift runtime imports.
+extern "C" int native_issetugid() { return 0; }
+extern "C" void* native_malloc_default_zone() { static uint64_t zone[32] = {}; return zone; }
+extern "C" void* native_malloc_zone_from_ptr(const void* p) { return native_malloc_size(p) ? native_malloc_default_zone() : nullptr; }
+extern "C" int native_pthread_key_init_np(int key, void (*)(void*)) { return key > 0 && key < 512 ? 0 : EINVAL; }
+extern "C" int native_pthread_main_np_real() { return gettid() == getpid(); }
+extern "C" size_t native_pthread_get_stacksize_np(pthread_t t) {
+    pthread_attr_t a;
+    size_t size = 0;
+    if (pthread_getattr_np(t, &a) == 0) { pthread_attr_getstacksize(&a, &size); pthread_attr_destroy(&a); }
+    return size ? size : 1u << 20;
 }
-
-extern "C" const void* native_dyld_get_image_header(uint32_t image_index) {
-    if (image_index == 0) return g_loaded_image_base;
-    return nullptr;
+struct DarwinSystemVersion { uint32_t major, minor, patch; };
+extern "C" int native_os_system_version_get_current_version(DarwinSystemVersion* v) { *v = {17, 5, 0}; return 0; }
+extern "C" int* native_NSGetArgc() { static int argc = 1; return &argc; }
+extern "C" char*** native_NSGetArgv() {
+    static char* argv[] = {const_cast<char*>(game_binary_path().c_str()), nullptr};
+    static char** pargv = argv;
+    return &pargv;
 }
-
-extern "C" intptr_t native_dyld_get_image_vmaddr_slide(uint32_t image_index) {
-    if (image_index == 0) return g_loaded_image_slide;
-    return 0;
-}
-
-extern "C" const char* native_dyld_get_image_name(uint32_t image_index) {
-    if (image_index == 0) return game_binary_path().c_str();
-    return nullptr;
-}
-
-extern "C" void native_dyld_register_func_for_add_image(void (*func)(const void* mh, intptr_t vmaddr_slide)) {
-    if (func && g_loaded_image_base) {
-        func(g_loaded_image_base, g_loaded_image_slide);
+extern "C" uint64_t native_os_signpost_id() { return 1; }
+extern "C" bool native_os_signpost_enabled(void*) { return false; }
+extern "C" void native_ignore() {}
+extern "C" char* __cxa_demangle(const char*, char*, size_t*, int*);
+extern "C" __int128 __divti3(__int128, __int128);
+extern "C" __int128 __modti3(__int128, __int128);
+extern "C" unsigned __int128 __udivti3(unsigned __int128, unsigned __int128);
+extern "C" unsigned __int128 __umodti3(unsigned __int128, unsigned __int128);
+extern "C" int native_dladdr(const void* p, Dl_info* out) {
+    const char* name = nullptr;
+    uintptr_t addr = 0;
+    if (const auto* im = darwin_dylib::find(reinterpret_cast<uintptr_t>(p), &name, &addr)) {
+        *out = {im->path.c_str(), im->base, name && *name == '_' ? name + 1 : name, reinterpret_cast<void*>(addr)};
+        return 1;
     }
+    const auto base = reinterpret_cast<uintptr_t>(g_loaded_image_base);
+    const auto a = reinterpret_cast<uintptr_t>(p);
+    if (base && a >= base && app::in_image(p)) {
+        *out = {game_binary_path().c_str(), g_loaded_image_base, nullptr, nullptr};
+        return 1;
+    }
+    return dladdr(p, out);
+}
+extern "C" size_t native_malloc_good_size(size_t n) { return (n + 15) & ~size_t{15}; }
+extern "C" int native_memset_s(void* d, size_t cap, int c, size_t n) {
+    if (!d) return EINVAL;
+    std::memset(d, c, std::min(n, cap));
+    __asm__ volatile("" : : "r"(d) : "memory");
+    return n > cap ? EOVERFLOW : 0;
+}
+extern "C" uint32_t native_qos_class_self() { return gettid() == getpid() ? 0x21 : 0x15; }   // user-interactive / default
+template <class Shims> static void register_swift_runtime_imports(Shims& shims) {
+    auto r = [&](const char* n, auto f) { shims.insert_or_assign(n, reinterpret_cast<void*>(f)); };
+    r("_dladdr", &native_dladdr);
+    r("_issetugid", &native_issetugid);
+    r("_malloc_good_size", &native_malloc_good_size);
+    r("_memset_s", &native_memset_s);
+    r("_qos_class_self", &native_qos_class_self);
+    r("_asl_log", &native_ignore);
+    r("_malloc_default_zone", &native_malloc_default_zone);
+    r("_malloc_zone_from_ptr", &native_malloc_zone_from_ptr);
+    r("_pthread_key_init_np", &native_pthread_key_init_np);
+    r("_pthread_main_np", &native_pthread_main_np_real);
+    r("_pthread_get_stacksize_np", &native_pthread_get_stacksize_np);
+    r("_os_system_version_get_current_version", &native_os_system_version_get_current_version);
+    r("__NSGetArgc", &native_NSGetArgc);
+    r("__NSGetArgv", &native_NSGetArgv);
+    r("_os_signpost_id_generate", &native_os_signpost_id);
+    r("_os_signpost_id_make_with_pointer", &native_os_signpost_id);
+    r("_os_signpost_enabled", &native_os_signpost_enabled);
+    for (const char* n : {"__os_signpost_emit_with_name_impl", "_dispatch_activate", "_dispatch_assert_queue", "_dispatch_assert_queue$V2",
+                          "_dispatch_set_context", "_dispatch_source_set_event_handler_f", "_voucher_copy", "_voucher_adopt"})
+        r(n, &native_ignore);
+    r("___cxa_demangle", &__cxa_demangle);
+    r("___divti3", &__divti3);
+    r("___modti3", &__modti3);
+    r("___udivti3", &__udivti3);
+    r("___umodti3", &__umodti3);
+}
+
+// Image 0 is the app; the Swift runtime's dylibs, when present, follow it.
+struct DyldImage { const void* header; intptr_t slide; const char* name; };
+static std::vector<DyldImage> dyld_images() {
+    std::vector<DyldImage> out;
+    if (g_loaded_image_base) out.push_back({g_loaded_image_base, g_loaded_image_slide, game_binary_path().c_str()});
+    for (auto* im : darwin_dylib::images()) out.push_back({im->base, static_cast<intptr_t>(im->slide), im->path.c_str()});
+    return out;
+}
+extern "C" uint32_t native_dyld_image_count(void) { return static_cast<uint32_t>(dyld_images().size()); }
+extern "C" const void* native_dyld_get_image_header(uint32_t i) {
+    const auto v = dyld_images();
+    return i < v.size() ? v[i].header : nullptr;
+}
+extern "C" intptr_t native_dyld_get_image_vmaddr_slide(uint32_t i) {
+    const auto v = dyld_images();
+    return i < v.size() ? v[i].slide : 0;
+}
+extern "C" const char* native_dyld_get_image_name(uint32_t i) {
+    const auto v = dyld_images();
+    return i < v.size() ? v[i].name : nullptr;
+}
+extern "C" void native_dyld_register_func_for_add_image(void (*func)(const void* mh, intptr_t vmaddr_slide)) {
+    if (func) for (auto& im : dyld_images()) func(im.header, im.slide);
+}
+extern "C" const void* native_NSGetMachExecuteHeader() { return g_loaded_image_base; }
+extern "C" bool native_dyld_is_objc_constant(int, const void*) { return false; }
+// getsectiondata(mh, segment, section, &size): the load commands are mapped with __TEXT, so walk them in place.
+extern "C" uint8_t* native_getsectiondata(const uint8_t* mh, const char* seg, const char* sect, unsigned long* size) {
+    if (size) *size = 0;
+    if (!mh || *reinterpret_cast<const uint32_t*>(mh) != 0xfeedfacf) return nullptr;
+    const uint32_t ncmds = *reinterpret_cast<const uint32_t*>(mh + 16);
+    intptr_t slide = 0;
+    for (int pass = 0; pass < 2; ++pass) {
+        const uint8_t* c = mh + 32;
+        for (uint32_t i = 0; i < ncmds; ++i, c += *reinterpret_cast<const uint32_t*>(c + 4)) {
+            if (*reinterpret_cast<const uint32_t*>(c) != 0x19) continue;
+            const char* name = reinterpret_cast<const char*>(c + 8);
+            if (pass == 0) {
+                if (!std::strncmp(name, "__TEXT", 16))
+                    slide = reinterpret_cast<intptr_t>(mh) - static_cast<intptr_t>(*reinterpret_cast<const uint64_t*>(c + 24));
+                continue;
+            }
+            if (std::strncmp(name, seg, 16)) continue;
+            const uint32_t n = *reinterpret_cast<const uint32_t*>(c + 64);
+            for (uint32_t k = 0; k < n; ++k) {
+                const uint8_t* s = c + 72 + 80 * k;
+                if (std::strncmp(reinterpret_cast<const char*>(s), sect, 16)) continue;
+                if (size) *size = *reinterpret_cast<const uint64_t*>(s + 40);
+                return reinterpret_cast<uint8_t*>(*reinterpret_cast<const uint64_t*>(s + 32) + slide);
+            }
+        }
+    }
+    return nullptr;
+}
+// os_unfair_recursive_lock: {os_unfair_lock, count}. The owner is recorded in the lock word, as on Darwin.
+struct RecursiveUnfairLock { uint32_t owner, count; };
+extern "C" void native_os_unfair_recursive_lock_lock(RecursiveUnfairLock* l, uint32_t) {
+    const uint32_t me = static_cast<uint32_t>(gettid());
+    if (__atomic_load_n(&l->owner, __ATOMIC_RELAXED) == me) { ++l->count; return; }
+    for (uint32_t free = 0; !__atomic_compare_exchange_n(&l->owner, &free, me, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED); free = 0) sched_yield();
+}
+extern "C" void native_os_unfair_recursive_lock_unlock(RecursiveUnfairLock* l) {
+    if (l->count) { --l->count; return; }
+    __atomic_store_n(&l->owner, 0, __ATOMIC_RELEASE);
 }
 
 extern "C" void native_dyld_register_func_for_remove_image(void (*func)(const void* mh, intptr_t vmaddr_slide)) {}
@@ -1277,7 +1425,7 @@ extern "C" int native_guest_posix_memalign(void** out, size_t align, size_t n) {
     *out = p;
     return 0;
 }
-extern "C" size_t native_malloc_size(const void* ptr) {
+size_t native_malloc_size(const void* ptr) {
     if (!ptr || !guest_arena::enabled() || !guest_arena::inside(ptr)) return 0;
     return guest_arena::usable(ptr);
 }
@@ -3501,6 +3649,13 @@ static void init_custom_shims() {
     // Other Darwin APIs
     g_custom_shims["__NSGetExecutablePath"] = reinterpret_cast<void*>(&native_NSGetExecutablePath);
     g_custom_shims["__NSGetEnviron"] = reinterpret_cast<void*>(&native_NSGetEnviron);
+    register_swift_runtime_imports(g_custom_shims);
+    g_custom_shims["_getsectiondata"] = reinterpret_cast<void*>(&native_getsectiondata);
+    g_custom_shims["_objc_addLoadImageFunc"] = reinterpret_cast<void*>(&native_dyld_register_func_for_add_image);
+    g_custom_shims["__NSGetMachExecuteHeader"] = reinterpret_cast<void*>(&native_NSGetMachExecuteHeader);
+    g_custom_shims["__dyld_is_objc_constant"] = reinterpret_cast<void*>(&native_dyld_is_objc_constant);
+    g_custom_shims["_os_unfair_recursive_lock_lock_with_options"] = reinterpret_cast<void*>(&native_os_unfair_recursive_lock_lock);
+    g_custom_shims["_os_unfair_recursive_lock_unlock"] = reinterpret_cast<void*>(&native_os_unfair_recursive_lock_unlock);
     g_custom_shims["__dyld_image_count"] = reinterpret_cast<void*>(&native_dyld_image_count);
     g_custom_shims["__dyld_get_image_header"] = reinterpret_cast<void*>(&native_dyld_get_image_header);
     g_custom_shims["__dyld_get_image_name"] = reinterpret_cast<void*>(&native_dyld_get_image_name);
@@ -3791,6 +3946,7 @@ static void* resolve_symbol(const std::string& name) {
     g_resolved_cache[name] = stub;
     return stub;
 }
+extern "C" void* loader_resolve_import(const char* name) { return resolve_symbol(name); }
 
 static void il2cpp_log_callback(const char* log) {
     printf("[IL2CPP LOG] %s\n", log ? log : "");
@@ -4452,6 +4608,7 @@ extern "C" int loader_main(int argc, char** argv) {
     }
 
     // 3. Open UnityFramework binary
+    if (bundle_is_32bit()) app::set_guest_32bit();
     const char* bin_path = game_binary_path().c_str();
     int fd = open(bin_path, O_RDONLY);
     if (fd < 0) {
@@ -4634,9 +4791,10 @@ extern "C" int loader_main(int argc, char** argv) {
                     if (std::memcmp(p, sym, n) == 0) return true;
                 return false;
             };
-            bool imports_uikit = has_symbol(bind_off, bind_size, "_UIApplicationMain") ||
-                                 has_symbol(lazy_off, lazy_size, "_UIApplicationMain") ||
-                                 chained_imports_symbol(file_data, file_size, chained_off, chained_size, "_UIApplicationMain");
+            bool imports_uikit = false;
+            for (const char* entry : {"_UIApplicationMain", "_$s5UIKit17UIApplicationMainys5Int32VAD_SpySpys4Int8VGGSgSSSgAJtF"})   // C, and Swift's overlay
+                imports_uikit |= has_symbol(bind_off, bind_size, entry) || has_symbol(lazy_off, lazy_size, entry) ||
+                                 chained_imports_symbol(file_data, file_size, chained_off, chained_size, entry);
             g_app_mode = lc_main_entryoff != 0 && imports_uikit;
         }
         if (g_app_mode) printf("[*] App mode: Objective-C / UIKit / OpenGL ES iOS app\n");
@@ -4727,6 +4885,27 @@ extern "C" int loader_main(int argc, char** argv) {
             printf("[map] probe vmaddr=0x%llx guest=(image+0x%llx) mem=%08x  file[v-min_vm]=%08x  file[v-min_vm-0x4000]=%08x\n",
                    (unsigned long long)v, (unsigned long long)(v - min_vm), g, a, b);
         }
+    }
+
+    // Loads the iOS Swift runtime if it is installed, then lets the stand-in modules number what the app imports.
+    if (g_app_mode) {
+        app::resolve_symbol("_swift_retain");
+        std::vector<std::string> undefined;
+        const uint8_t* c = file_data + 32;
+        for (uint32_t i = 0, n = *reinterpret_cast<uint32_t*>(file_data + 16); i < n; ++i, c += *reinterpret_cast<const uint32_t*>(c + 4)) {
+            if (*reinterpret_cast<const uint32_t*>(c) != 0x2) continue;
+            const auto* t = reinterpret_cast<const uint32_t*>(c + 8);   // symoff, nsyms, stroff, strsize
+            if (static_cast<uint64_t>(t[0]) + 16ull * t[1] > file_size || static_cast<uint64_t>(t[2]) + t[3] > file_size) break;
+            for (uint32_t k = 0; k < t[1]; ++k) {
+                const uint8_t* sym = file_data + t[0] + 16 * k;
+                const uint32_t strx = *reinterpret_cast<const uint32_t*>(sym);
+                if (!(sym[4] & 0xee) && strx < t[3]) undefined.emplace_back(reinterpret_cast<const char*>(file_data + t[2] + strx));
+            }
+        }
+        // The stand-ins call the Swift demangler while binding is still under way, and it reaches the loader's stubs. The
+        // pool goes back to read+execute with the rest of the page protections below.
+        if (app::darwin_swift()) mprotect(g_trampoline_code, TRAMPOLINE_POOL_SIZE, PROT_READ | PROT_WRITE | PROT_EXEC);
+        app::prepare_swift_synth(undefined);
     }
 
     // 5. Chained fixups (iOS 15+): the same relocations as the rebase/bind streams, as one table of linked words.
@@ -4988,7 +5167,11 @@ extern "C" int loader_main(int argc, char** argv) {
             if (app::swift_runtime_symbol(n.c_str())) ++served;
         }
         const size_t swift_total = swift_abi + swift_rt;
-        if (swift_total && served * 10 >= swift_total * 9) {
+        if (swift_total && !darwin_dylib::images().empty()) {
+            // The iOS runtime was bound with the image; what is left belongs to SwiftUI, StoreKit and other system
+            // frameworks, which the guest only meets where it uses them.
+            fprintf(stderr, "[preflight] iOS Swift runtime loaded; %zu Swift imports of system frameworks stay unbound\n", swift_total);
+        } else if (swift_total && served * 10 >= swift_total * 9) {
             fprintf(stderr, "[preflight] %zu of %zu Swift imports are served by the side-loaded runtime; booting\n", served,
                     swift_total);
         } else if (swift_total) {

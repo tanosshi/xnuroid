@@ -321,6 +321,15 @@ void __ZNKSt3__121__basic_string_commonILb1EE20__throw_length_errorEv(const void
 void __ZNKSt3__121__basic_string_commonILb1EE20__throw_out_of_rangeEv(const void*) { fprintf(stderr, "[FATAL] std::string out of range\n"); std::abort(); }
 
 struct RetStr { String s; };
+static RetStr number_string(const std::string& t) {
+    RetStr r; r.s.init_empty();
+    r.s.assign(t.data(), t.size());
+    return r;
+}
+RetStr __ZNSt3__19to_stringEi(int v) { return number_string(std::to_string(v)); }
+RetStr __ZNSt3__19to_stringEj(unsigned v) { return number_string(std::to_string(v)); }
+RetStr __ZNSt3__19to_stringEm(unsigned long v) { return number_string(std::to_string(v)); }
+RetStr __ZNSt3__19to_stringEy(unsigned long long v) { return number_string(std::to_string(v)); }
 RetStr __ZNSt3__1plIcNS_11char_traitsIcEENS_9allocatorIcEEEENS_12basic_stringIT_T0_T1_EEPKS6_RKS9_(const char* lhs, const void* rhs) {
     RetStr r; r.s.init_empty();
     if (lhs) r.s.assign(lhs);
@@ -354,6 +363,10 @@ RetStr __ZNSt3__14__fs10filesystem10__absoluteERKNS1_4pathEPNS_10error_codeE(con
 void register_apple_string_shims(std::unordered_map<std::string, void*>& m) {
     auto r = [&](const char* n, void* f) { m[n] = f; };
 #define A(sym) r(#sym, reinterpret_cast<void*>(&sym))
+    A(__ZNSt3__19to_stringEi);
+    A(__ZNSt3__19to_stringEj);
+    A(__ZNSt3__19to_stringEm);
+    A(__ZNSt3__19to_stringEy);
     A(__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6__initEPKcm);
     A(__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6__initEmc);
     A(__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6assignEPKc);

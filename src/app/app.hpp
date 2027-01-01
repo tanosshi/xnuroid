@@ -248,6 +248,9 @@ bool json_write(id root, std::string& out, bool pretty);
 
 // ---- environment ----
 std::string bundle_dir();                        // the .app directory
+const std::vector<std::string>& localization_dirs(const std::string& bundle);   // "", then its .lproj directories
+id read_strings_file(const std::string& path);                                 // nil when unreadable
+bool is_float_number(id number);
 std::string sandbox_dir(const char* sub);        // writable container subdirectory, created on demand
 void set_documents_dir(const std::string& dir);  // put the container's Documents elsewhere (before the app runs)
 std::string remap_path(const std::string& p);    // guest absolute paths -> device paths
@@ -383,6 +386,14 @@ struct ImageInfo {
     uintptr_t tlv_data = 0, tlv_data_size = 0;      // its initialized part
 };
 void tlv_setup(const ImageInfo& info);           // app_darwin.cpp
+void register_image(const ImageInfo& info);       // selectors, classes and categories of one mapped image
+void add_image_range(uintptr_t lo, uintptr_t hi); // in_image() answers true for it
+void set_guest_32bit();                           // before anything else resolves: never use the arm64 iOS runtime
+bool darwin_swift();                              // the iOS build of the Swift runtime is loaded
+void prepare_swift_synth(const std::vector<std::string>& imports);   // app_swift_synth.cpp
+void* swift_synth_symbol(const std::string& symbol);
+void bind_native_swift_refcounting(void* retain, void* release);
+void start_swift_runtime();                       // register its classes and run its initializers
 void prepare();                                   // register native classes + C symbols (idempotent)
 void* resolve_symbol(const std::string& name);    // null if app mode does not provide it
 void boot(const ImageInfo& info);                 // after binds: register classes, attach categories, +load
