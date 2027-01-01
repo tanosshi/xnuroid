@@ -119,7 +119,31 @@ std::vector<uint8_t> g_window_columns;
 void set_window_probe(int x) { g_window_probe_x = x; }
 const std::vector<uint8_t>& window_columns() { return g_window_columns; }
 
+static bool t_released = false;
+void release_window() {
+    t_released = true;
+    if (t_window_surface == EGL_NO_SURFACE) return;
+    ContextScope scope;
+    eglMakeCurrent(g_display, t_surface, t_surface, t_context);
+    eglDestroySurface(g_display, t_window_surface);
+    t_window_surface = EGL_NO_SURFACE;
+}
+
+ContextScope::ContextScope()
+    : context_(eglGetCurrentContext()), draw_(eglGetCurrentSurface(EGL_DRAW)), read_(eglGetCurrentSurface(EGL_READ)) {
+    ok_ = ensure_context();
+    if (!ok_ || eglGetCurrentContext() == t_context) return;
+    const EGLSurface s = t_window_surface != EGL_NO_SURFACE ? t_window_surface : t_surface;
+    ok_ = eglMakeCurrent(g_display, s, s, t_context) || eglMakeCurrent(g_display, t_surface, t_surface, t_context);
+    if (!ok_) fprintf(stderr, "[GLES] cannot return to the UI context: 0x%x\n", eglGetError());
+}
+
+ContextScope::~ContextScope() {
+    if (context_ != EGL_NO_CONTEXT && context_ != t_context) eglMakeCurrent(g_display, draw_, read_, context_);
+}
+
 bool present_texture(unsigned tex, int w, int h) {
+    if (t_released) return false;
     ANativeWindow* win = host_window ? host_window() : nullptr;
     // LOADER_PRESENT_LOG=1: the first presents of each thread, so a window that stays black can be told apart from a
     // present that never ran, a surface that came back 0x0, or a present that went to the wrong surface.

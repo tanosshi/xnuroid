@@ -15,6 +15,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <dirent.h>
+#include <algorithm>
+#include <map>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -107,6 +109,8 @@ struct Csi {
     std::string name;
     const uint8_t* payload = nullptr;
     uint32_t payload_len = 0;
+    const uint8_t* link = nullptr;   // a packed image: where it lies in which atlas
+    uint32_t link_len = 0;
 };
 
 static inline uint32_t le32(const uint8_t* p) {
@@ -132,8 +136,10 @@ static bool parse_csi(const uint8_t* blk, uint32_t len, Csi* out) {
     size_t p = tlv_start, end = tlv_start + total_tlv;
     while (p + 8 <= end) {
         uint32_t ln = le32(blk + p + 4);
+        const bool link = le32(blk + p) == 1010;
         p += 8;
         if (p + ln > end) break;
+        if (link && ln >= 30 && memcmp(blk + p, "KLNI", 4) == 0) { out->link = blk + p; out->link_len = ln; }
         p += ln;   // TLVs in real catalogs are 4-aligned naturally; no extra pad (mirrors validated parser)
     }
     if (p > len) p = len;
@@ -161,17 +167,8 @@ static bool decode_kcbc(const uint8_t* payload, uint32_t plen, uint32_t w, uint3
         const size_t next_off = off + 20 + comp_len;
         off += 20;
         if (chunk_h == 0 || next_off > plen) return false;
-        // Xcode 16 catalogs (compression type 11) put a small "dmp2" descriptor in front of the LZFSE stream and count it
-        // inside comp_len. The block itself still starts with an LZFSE magic, so find it rather than assuming a fixed
-        // descriptor length (the launch art here uses 32 bytes: a 16-byte sub-header plus a 16-byte dmp2 record).
-        size_t skip = 0, stream_len = comp_len;
-        for (; skip + 4 <= comp_len && skip < 64; ++skip) {
-            const uint8_t* p = payload + off + skip;
-            if (!memcmp(p, "bvx2", 4) || !memcmp(p, "bvx-", 4) || !memcmp(p, "bvxn", 4) || !memcmp(p, "bvx$", 4)) break;
-        }
-        if (skip + 4 <= comp_len && skip < 64) { stream_len = comp_len - skip; off += skip; }
         std::vector<uint8_t> dst((size_t)chunk_h * w * bpp + 4096);
-        size_t decoded = lzfse_decode_buffer(dst.data(), dst.size(), payload + off, stream_len, scratch.data());
+        size_t decoded = lzfse_decode_buffer(dst.data(), dst.size(), payload + off, comp_len, scratch.data());
         off = next_off;
         if (decoded == 0 || decoded < (size_t)chunk_h * w * bpp) return false;
         size_t rowbytes = decoded / chunk_h;
@@ -184,9 +181,98 @@ static bool decode_kcbc(const uint8_t* payload, uint32_t plen, uint32_t w, uint3
     return rows_done == h;
 }
 
+// ------------------------------------------------------- deepmap2 decode --
+// 'dmp2', mode, 1, 10, pixel format (2 gray+alpha, 4 BGRA, 20 ten-bit BGR+alpha), u16 width, u16 rows per block. Mode 4 adds a
+// palette (u16 count, u16 entry size, entries). Then blocks: u32 length and an LZFSE stream of
+//   mode 3: plain pixels; mode 4: one palette index per pixel;
+//   mode 2: alpha, one predictor per row, then 16-bit residuals (the high bytes, then the low bytes) with the sign in bit 0.
+//           Colour is YCoCg-R, interleaved. Predictors: 0 none, 1 left or up (luma decides for all channels), 2 left, 3 up,
+//           4 their average rounded up. In the first column 1, 3 and 4 all mean up.
+static bool dmp2_block(const uint8_t* s, size_t n, size_t w, size_t h, int mode, int format, uint8_t* out) {
+    const size_t px = w * h, k = format == 2 ? 1 : 3, bpp = format == 2 ? 2 : 4;
+    if (mode == 3) { if (n < px * bpp || format == 20) return false; memcpy(out, s, px * bpp); return true; }
+    if (mode != 2 || n < px + h + 2 * k * px) return false;
+    const uint8_t *alpha = s, *filter = s + px, *hi = filter + h, *lo = hi + k * px;
+    std::vector<int> rows(2 * k * (w + 1), 0);             // column 0 is a zero border
+    for (size_t y = 0; y < h; ++y) {
+        int *cur = rows.data() + (y & 1) * k * (w + 1), *up = rows.data() + (~y & 1) * k * (w + 1);
+        if (y == 0) std::fill(up, up + k * (w + 1), 0);
+        const int f = filter[y];
+        for (size_t x = 0; x < w; ++x) {
+            int *c = cur + (x + 1) * k, *l = c - k, *u = up + (x + 1) * k, *ul = u - k;
+            const bool left = x && f == 1 && std::abs(u[0] - ul[0]) <= std::abs(l[0] - ul[0]);
+            for (size_t i = 0; i < k; ++i, ++hi, ++lo) {
+                const int v = *hi << 8 | *lo, r = v & 1 ? -(v >> 1) : v >> 1;
+                const int p = f == 0 ? 0 : f == 2 ? (x ? l[i] : 0) : f == 3 || !x ? u[i] : f == 4 ? (l[i] + u[i] + 1) >> 1 : left ? l[i] : u[i];
+                c[i] = r + p;
+            }
+            auto byte = [&](int v) { if (format == 20) v >>= 2; return (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v); };
+            if (k == 1) { *out++ = byte(c[0]); *out++ = *alpha++; continue; }
+            const int t = c[0] - (c[2] >> 1), g = c[2] + t, b = t - (c[1] >> 1);
+            *out++ = byte(b); *out++ = byte(g); *out++ = byte(b + c[1]); *out++ = *alpha++;
+        }
+        std::fill(cur, cur + k, 0);
+    }
+    return true;
+}
+
+static bool decode_dmp2(const uint8_t* p, size_t len, uint32_t w, uint32_t h, std::vector<uint8_t>* out) {
+    if (len < 16) return false;
+    const int mode = p[4], format = p[7];
+    const uint32_t block = p[10] | p[11] << 8;
+    if ((uint32_t)(p[8] | p[9] << 8) != w || !block || (format != 2 && format != 4 && format != 20)) return false;
+    const size_t bpp = format == 2 ? 2 : 4;
+    size_t at = 12;
+    const uint8_t* palette = nullptr;
+    size_t colors = 0;
+    if (mode == 4) {
+        colors = p[12] | p[13] << 8;
+        if ((size_t)(p[14] | p[15] << 8) != bpp || len < 16 + colors * bpp) return false;
+        palette = p + 16;
+        at = 16 + colors * bpp;
+    }
+    const size_t start = out->size();
+    out->resize(start + (size_t)w * h * bpp);
+    uint8_t* dst = out->data() + start;
+    std::vector<uint8_t> raw((size_t)w * block * 7 + block + 64), scratch(lzfse_decode_scratch_size());
+    for (uint32_t y = 0; y < h; y += block) {
+        if (at + 4 > len) return false;
+        const uint32_t n = le32(p + at), rows = std::min(block, h - y);
+        at += 4;
+        if (n > len - at) return false;
+        const size_t got = lzfse_decode_buffer(raw.data(), raw.size(), p + at, n, scratch.data());
+        at += n;
+        if (mode == 4) {
+            if (got < (size_t)w * rows) return false;
+            for (size_t i = 0; i < (size_t)w * rows; ++i) { if (raw[i] >= colors) return false; memcpy(dst + i * bpp, palette + raw[i] * bpp, bpp); }
+        } else if (!dmp2_block(raw.data(), got, w, rows, mode, format, dst)) return false;
+        dst += (size_t)w * rows * bpp;
+    }
+    return true;
+}
+
+// Compression type 11: one deepmap2 image, or KCBC chunks that each hold one.
+static bool decode_deepmap(const Csi& csi, std::vector<uint8_t>* out) {
+    const uint8_t* p = csi.payload + 16;
+    size_t len = csi.payload_len - 16;
+    if (len > 32 && memcmp(p + 16, "dmp2", 4) == 0) return decode_dmp2(p + 16, len - 16, csi.w, csi.h, out);
+    for (uint32_t rows = 0; rows < csi.h;) {
+        if (len < 20 || memcmp(p, "KCBC", 4) != 0) return false;
+        const uint32_t h = le32(p + 12), n = le32(p + 16);
+        if (!h || h > csi.h - rows || n > len - 20 || n < 32 || memcmp(p + 36, "dmp2", 4) != 0) return false;
+        if (!decode_dmp2(p + 36, n - 16, csi.w, h, out)) return false;
+        rows += h;
+        p += 20 + n;
+        len -= 20 + n;
+    }
+    return true;
+}
+
 // -------------------------------------------------------------- registry --
 struct Entry {
     Csi csi;
+    std::map<uint16_t, uint16_t> key;                 // rendition attributes: 1 element, 2 part, 8 dimension, 12 scale, 17 identifier, ...
+    int file = 0;
     // decoded cache
     CarImage* img = nullptr;
 };
@@ -195,6 +281,7 @@ struct Registry {
     std::mutex mu;
     std::vector<Entry> entries;                       // in load order
     std::unordered_map<std::string, std::vector<size_t>> by_name;  // base name -> entry indexes
+    std::unordered_map<std::string, std::vector<size_t>> by_facet; // the name the app asks for -> entry indexes
     std::unordered_map<std::string, std::vector<size_t>> by_norm;  // base name with case/separators folded -> entry indexes
     // CSI payload pointers point into these buffers; they must outlive lookups.
     std::vector<std::vector<uint8_t>*> file_data;
@@ -228,6 +315,30 @@ static uint32_t bpp_for(uint32_t pixfmt) {
     if (!strcmp(f, "BGRA") || !strcmp(f, "ABGR")) return 4;
     if (!strcmp(f, " 8AG") || !strcmp(f, "WBGR") || !strcmp(f, "5BGR")) return 2;
     return 0;
+}
+
+// Every (key block, value block) of a BOM tree.
+template <class F> static void each_leaf(BOM& bom, const char* name, F fn) {
+    auto it = bom.var_ids.find(name);
+    uint32_t n = 0;
+    const uint8_t* tree = it == bom.var_ids.end() ? nullptr : bom.block(it->second, &n);
+    if (!tree || n < 12 || memcmp(tree, "tree", 4) != 0) return;
+    auto be = [](const uint8_t* p) { return (uint32_t)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3]; };
+    std::vector<uint32_t> stack{be(tree + 8)};
+    while (!stack.empty()) {
+        const uint8_t* b = bom.block(stack.back(), &n);
+        stack.pop_back();
+        if (!b || n < 12) continue;
+        const bool leaf = b[0] || b[1];
+        const uint32_t count = b[2] << 8 | b[3];
+        for (uint32_t i = 0; i < count && 12 + 8ull * i + 8 <= n; ++i) {
+            const uint8_t* e = b + 12 + 8 * i;
+            if (!leaf) { stack.push_back(be(e)); continue; }
+            uint32_t vn = 0, kn = 0;
+            const uint8_t *v = bom.block(be(e), &vn), *k = bom.block(be(e + 4), &kn);
+            if (v && k) fn(k, kn, v, vn);
+        }
+    }
 }
 
 int load(const char* car_path) {
@@ -267,6 +378,13 @@ int load(const char* car_path) {
     // Node headers, root id, entries and child pointers are all big-endian.
     uint32_t root = ((uint32_t)tree[8] << 24) | (tree[9] << 16) | (tree[10] << 8) | tree[11];
 
+    std::vector<uint16_t> format;                      // which attribute each half-word of a rendition key holds
+    if (bom.var_ids.count("KEYFORMAT")) {
+        uint32_t n = 0;
+        const uint8_t* k = bom.block(bom.var_ids["KEYFORMAT"], &n);
+        for (uint32_t i = 0; k && n >= 12 && i < le32(k + 8) && 16 + 4 * i <= n; ++i) format.push_back((uint16_t)le32(k + 12 + 4 * i));
+    }
+    const size_t first = g_reg.entries.size();
     std::vector<uint32_t> stack{root};
     int added = 0;
     while (!stack.empty()) {
@@ -290,6 +408,11 @@ int load(const char* car_path) {
                 if (!csi_blk || !parse_csi(csi_blk, clen, &csi)) continue;
                 Entry ent;
                 ent.csi = csi;
+                ent.file = (int)g_reg.file_data.size();
+                uint32_t kn = 0;
+                if (const uint8_t* k = bom.block((uint32_t)e[4] << 24 | e[5] << 16 | e[6] << 8 | e[7], &kn))
+                    for (size_t a = 0; a < format.size() && a * 2 + 2 <= kn; ++a)
+                        if (const uint16_t v = (uint16_t)(k[a * 2] | k[a * 2 + 1] << 8)) ent.key[format[a]] = v;
                 size_t idx = g_reg.entries.size();
                 g_reg.entries.push_back(ent);
                 std::string base = Registry::base_name(csi.name);
@@ -317,13 +440,62 @@ int load(const char* car_path) {
             }
         }
     }
+    std::unordered_map<uint16_t, std::vector<size_t>> by_id;
+    for (size_t i = first; i < g_reg.entries.size(); ++i) if (auto it = g_reg.entries[i].key.find(17); it != g_reg.entries[i].key.end()) by_id[it->second].push_back(i);
+    each_leaf(bom, "FACETKEYS", [&](const uint8_t* k, uint32_t kn, const uint8_t* v, uint32_t vn) {
+        for (uint32_t i = 0; vn >= 6 && i < (uint32_t)(v[4] | v[5] << 8) && 10 + 4 * i <= vn; ++i) {
+            const uint8_t* a = v + 6 + 4 * i;
+            if ((a[0] | a[1] << 8) != 17) continue;
+            auto it = by_id.find((uint16_t)(a[2] | a[3] << 8));
+            if (it == by_id.end()) continue;
+            auto& to = g_reg.by_facet[std::string((const char*)k, strnlen((const char*)k, kn))];
+            to.insert(to.end(), it->second.begin(), it->second.end());
+        }
+    });
     car_log("[CAR] %s: %d renditions (total %zu)", car_path, added, g_reg.entries.size());
     g_reg.file_data.push_back(data);
     return added;
 }
 
 // Decode one rendition's KCBC payload (thread-safe-ish: cache guarded by mu).
+static CarImage* keep(Entry& ent, const std::vector<uint8_t>& rows, uint32_t bpp, uint32_t pixfmt) {
+    CarImage* img = (CarImage*)malloc(sizeof(CarImage));
+    img->pixels = (uint8_t*)malloc(rows.size());
+    memcpy(img->pixels, rows.data(), rows.size());
+    img->w = (int)ent.csi.w;
+    img->h = (int)ent.csi.h;
+    img->scale = (int)ent.csi.scale;
+    img->bpp = (int)bpp;
+    img->pixfmt = pixfmt;
+    return ent.img = img;
+}
+
+static const CarImage* decode_entry(Entry& ent);
+
+// A packed image is a rectangle of an atlas, which is a rendition of its own, named by its attributes. Rows count from the bottom.
+static const CarImage* decode_link(Entry& ent) {
+    const uint8_t* k = ent.csi.link;
+    const uint32_t x = le32(k + 8), y = le32(k + 12), w = le32(k + 16), h = le32(k + 20), n = std::min<uint32_t>(k[26] | k[27] << 8, ent.csi.link_len - 30);
+    std::map<uint16_t, uint16_t> key;
+    for (uint32_t i = 0; i + 4 <= n; i += 4)
+        if (const uint16_t v = (uint16_t)(k[32 + i] | k[33 + i] << 8)) key[(uint16_t)(k[30 + i] | k[31 + i] << 8)] = v;
+    for (Entry& e : g_reg.entries) {
+        if (e.csi.link || e.file != ent.file || e.key != key) continue;
+        const CarImage* atlas = decode_entry(e);
+        if (!atlas || w != ent.csi.w || h != ent.csi.h || x + w > (uint32_t)atlas->w || y + h > (uint32_t)atlas->h) return nullptr;
+        std::vector<uint8_t> rows;
+        for (uint32_t r = 0; r < h; ++r) {
+            const uint8_t* s = atlas->pixels + ((size_t)(atlas->h - y - h + r) * atlas->w + x) * atlas->bpp;
+            rows.insert(rows.end(), s, s + (size_t)w * atlas->bpp);
+        }
+        std::lock_guard<std::mutex> l(g_reg.mu);
+        return ent.img ? ent.img : keep(ent, rows, (uint32_t)atlas->bpp, atlas->pixfmt);
+    }
+    return nullptr;
+}
+
 static const CarImage* decode_entry(Entry& ent) {
+    if (ent.csi.link && !ent.img) return decode_link(ent);
     std::lock_guard<std::mutex> l(g_reg.mu);
     if (ent.img) return ent.img;
     const Csi& csi = ent.csi;
@@ -347,26 +519,17 @@ static const CarImage* decode_entry(Entry& ent) {
     if (csi.payload_len < 24) return skip("payload too short");
     const uint32_t comp_type = le32(csi.payload + 8);
     if (comp_type != 4 && comp_type != 11) return skip("unsupported compression type");
-    if (csi.payload_len < 20 || memcmp(csi.payload + 16, "KCBC", 4) != 0) return skip("no KCBC chunk stream");
-    car_log("[CAR] decoding %s %dx%d fmt=%08x pay=%u", csi.name.c_str(), csi.w, csi.h, csi.pixfmt, csi.payload_len);
-
     std::vector<uint8_t> rows;
-    if (!decode_kcbc(csi.payload, csi.payload_len, csi.w, csi.h, bpp, &rows)) {
-        car_log("[CAR] decode failed for %s", csi.name.c_str());
-        return nullptr;
+    uint32_t pixfmt = csi.pixfmt;
+    if (comp_type == 11) {
+        if (!decode_deepmap(csi, &rows)) return skip("deepmap2 stream not understood");
+        if (rows.size() == (size_t)csi.w * csi.h * 4) { bpp = 4; memcpy(&pixfmt, "BGRA", 4); }   // ten-bit colour arrives as 8-bit
+    } else {
+        if (csi.payload_len < 20 || memcmp(csi.payload + 16, "KCBC", 4) != 0) return skip("no KCBC chunk stream");
+        if (!decode_kcbc(csi.payload, csi.payload_len, csi.w, csi.h, bpp, &rows)) return skip("KCBC stream not understood");
     }
-    CarImage* img = (CarImage*)malloc(sizeof(CarImage));
-    img->pixels = (uint8_t*)malloc(rows.size());
-    memcpy(img->pixels, rows.data(), rows.size());
-    img->w = (int)csi.w;
-    img->h = (int)csi.h;
-    img->scale = (int)csi.scale;
-    img->bpp = (int)bpp;
-    img->pixfmt = csi.pixfmt;
-    ent.img = img;
-    car_log("[CAR] decoded %s %dx%d@%d fmt=%c%c%c%c", csi.name.c_str(), img->w, img->h, img->scale,
-            (char)(csi.pixfmt & 0xff), (char)((csi.pixfmt >> 8) & 0xff), (char)((csi.pixfmt >> 16) & 0xff),
-            (char)((csi.pixfmt >> 24) & 0xff));
+    const CarImage* img = keep(ent, rows, bpp, pixfmt);
+    car_log("[CAR] decoded %s %dx%d@%d", csi.name.c_str(), img->w, img->h, img->scale);
     return img;
 }
 
@@ -377,7 +540,9 @@ const CarImage* image_named(const char* name, int scale_hint) {
     {
         std::lock_guard<std::mutex> l(g_reg.mu);
         auto it = g_reg.by_name.find(base);
-        if (it != g_reg.by_name.end()) {
+        if (auto facet = g_reg.by_facet.find(name); facet != g_reg.by_facet.end()) {
+            idxs = facet->second;
+        } else if (it != g_reg.by_name.end()) {
             idxs = it->second;
         } else {
             auto norm = g_reg.by_norm.find(Registry::norm_name(base));
@@ -410,6 +575,23 @@ const CarImage* image_named(const char* name, int scale_hint) {
     return best;
 }
 
+const uint8_t* data_named(const char* name, uint32_t* length) {
+    std::lock_guard<std::mutex> l(g_reg.mu);
+    auto find = [&](const std::unordered_map<std::string, std::vector<size_t>>& in, const std::string& key) -> const uint8_t* {
+        auto it = in.find(key);
+        if (it == in.end()) return nullptr;
+        for (size_t i : it->second) {
+            const Csi& c = g_reg.entries[i].csi;          // 'RAWD', a zero, the length, then the file as it was
+            if (c.payload_len < 12 || memcmp(c.payload, "DWAR", 4) != 0) continue;
+            *length = std::min(le32(c.payload + 8), c.payload_len - 12);
+            return c.payload + 12;
+        }
+        return nullptr;
+    };
+    if (const uint8_t* p = find(g_reg.by_facet, name)) return p;
+    return find(g_reg.by_name, Registry::base_name(name));
+}
+
 void shutdown() {
     std::lock_guard<std::mutex> l(g_reg.mu);
     for (Entry& e : g_reg.entries) {
@@ -421,6 +603,7 @@ void shutdown() {
     }
     g_reg.entries.clear();
     g_reg.by_name.clear();
+    g_reg.by_facet.clear();
     for (std::vector<uint8_t>* d : g_reg.file_data) delete d;
     g_reg.file_data.clear();
 }

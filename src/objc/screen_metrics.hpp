@@ -24,3 +24,6 @@ extern "C" void host_set_safe_area(int top_px, int left_px, int bottom_px, int r
     const int px[4] = {top_px, left_px, bottom_px, right_px};
     for (int i = 0; i < 4; ++i) screen::g_insets[i].store(px[i] * pt, std::memory_order_relaxed);
 }
+
+// The same insets (0 top, 1 left, 2 bottom, 3 right) as a fraction of the surface's width.
+extern "C" double host_safe_inset(int side) { return screen::g_insets[side & 3].load(std::memory_order_relaxed) / screen::kWidth; }

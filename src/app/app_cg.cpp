@@ -3,6 +3,7 @@
 // CGGeometry helpers, color spaces, data providers and gradients a 2-D iOS game touches.
 #include "app.hpp"
 #include "app_car.hpp"
+#include "app_text.hpp"
 
 #include <android/imagedecoder.h>
 #include <zlib.h>
@@ -26,7 +27,8 @@ namespace {
 
 struct Bitmap {
     int w = 0, h = 0;
-    std::vector<uint8_t> rgba;   // premultiplied RGBA8, top-down
+    std::vector<uint8_t> rgba;   // RGBA8, top-down, premultiplied unless `straight`
+    bool straight = false;       // as a plain PNG with alpha holds it; drawing converts it first (image_bitmap)
     int scale = 1;
 };
 
@@ -128,6 +130,7 @@ bool decode_png(const uint8_t* p, size_t n, Bitmap& out) {
             dst[x * 4 + 1] = g;
             dst[x * 4 + 2] = b;
             dst[x * 4 + 3] = a;
+            if (a != 255 && !cgbi) out.straight = true;
         }
     }
     return true;
@@ -175,27 +178,30 @@ struct Path {
 };
 struct PathExt : Ext { Path p; };
 
-struct ContextExt : Ext {
-    Bitmap bmp;
-    int bpp = 4;
-    bool gray = false;
-    std::vector<CGAffineTransform> stack;
+// What CGContextSaveGState keeps. The path is not part of it.
+struct DrawState {
     CGAffineTransform ctm{1, 0, 0, 1, 0, 0};
-    uint8_t* user = nullptr;      // the caller's backing store (CGBitmapContextCreate data), kept in sync with bmp
-    size_t user_bpr = 0;
-    int order = 0;                // byte order of a pixel in the backing store, from the bitmap info (kPixelOrder)
-    std::vector<uint8_t> own;     // the backing store of a context made without one, when its order is not RGBA
     double fill[4] = {0, 0, 0, 1};
     double stroke[4] = {0, 0, 0, 1};
     double lw = 1, alpha = 1, font_size = 12;
     int cap = 0, join = 0;            // kCGLineCap / kCGLineJoin
-    CGPoint text_pos{0, 0};
-    Path path;                        // the path drawing ops accumulate into
-    std::vector<CGAffineTransform> gstack;
     bool clip_on = false;
     std::vector<uint8_t> clip;        // 1 = inside, one byte per pixel, bottom-up rows
+};
+struct ContextExt : Ext, DrawState {
+    Bitmap bmp;
+    int bpp = 4;
+    bool gray = false;
+    uint8_t* user = nullptr;      // the caller's backing store (CGBitmapContextCreate data), kept in sync with bmp
+    size_t user_bpr = 0;
+    int order = 0;                // byte order of a pixel in the backing store, from the bitmap info (kPixelOrder)
+    std::vector<uint8_t> own;     // the backing store of a context made without one, when its order is not RGBA
+    CGPoint text_pos{0, 0};
+    Path path;                        // the path drawing ops accumulate into
+    std::vector<DrawState> saved;
     std::vector<uint8_t> td;          // top-down copy handed to the compositor
     bool td_dirty = true;
+    double scale = 1;                 // pixels per point of an image made from a UIKit context
 };
 // Drawing goes to bmp; a context created over the caller's memory mirrors it there, where the caller reads it.
 // Where R, G, B and A sit in a pixel: RGBA (alpha last), BGRA (alpha first, 32-bit little endian: the native iOS
@@ -235,7 +241,8 @@ struct ProviderExt : Ext {
     }
 };
 
-std::shared_ptr<Bitmap> image_bitmap(id img);
+std::shared_ptr<Bitmap> image_raw(id img);                // the pixels as decoded
+std::shared_ptr<Bitmap> image_bitmap(id img);             // premultiplied, for drawing
 
 id make_cgimage(std::shared_ptr<Bitmap> b) {
     if (!b) return nullptr;
@@ -304,6 +311,17 @@ static std::shared_ptr<Bitmap> bitmap_from_car(const app_car::CarImage* ci) {
     return b;
 }
 
+static int catalog_count() {
+    static const int n = [] {
+        const std::string dir = bundle_dir();
+        const int count = app_car::load_bundle_dir(dir.c_str());
+        log("asset catalog: %d renditions from %s", count, dir.c_str());
+        return count;
+    }();
+    return n;
+}
+
+struct DataAssetExt : Ext { id name = nullptr, data = nullptr; ~DataAssetExt() override { release(name); release(data); } };
 id image_named(const std::string& name) {
     std::string base = bundle_dir() + "/";
     std::string stem = name, ext;
@@ -320,13 +338,7 @@ id image_named(const std::string& name) {
     }
     // Most of this app's artwork exists only as asset-catalog renditions (the launch art among them), so imageNamed:
     // has to fall through to Assets.car or every view using one of those images paints nothing.
-    static std::once_flag car_once;
-    static int car_count = 0;
-    std::call_once(car_once, [] {
-        const std::string dir = bundle_dir();
-        car_count = app_car::load_bundle_dir(dir.c_str());
-        log("asset catalog: %d bitmap renditions from %s", car_count, dir.c_str());
-    });
+    const int car_count = catalog_count();
     static const bool trace_img = getenv("LOADER_TRACE_IMAGE") != nullptr;
     if (car_count > 0) {
         if (const app_car::CarImage* ci = app_car::image_named(name.c_str(), 2)) {
@@ -341,13 +353,41 @@ id image_named(const std::string& name) {
     return nullptr;
 }
 
-std::shared_ptr<Bitmap> image_bitmap(id img) {
+std::shared_ptr<Bitmap> image_raw(id img) {
     if (ImageExt* e = ext_as<ImageExt>(img)) return e->bmp;
     if (CGImageExt* e = ext_as<CGImageExt>(img)) return e->bmp;
     return nullptr;
 }
+std::mutex g_alpha_mu;                                    // the switch from straight to premultiplied happens in place
+std::shared_ptr<Bitmap> image_bitmap(id img) {
+    auto b = image_raw(img);
+    if (!b) return b;
+    std::lock_guard<std::mutex> l(g_alpha_mu);
+    if (b->straight) {
+        for (size_t i = 0; i + 3 < b->rgba.size(); i += 4)
+            for (int k = 0; k < 3; ++k) b->rgba[i + k] = static_cast<uint8_t>((b->rgba[i + k] * b->rgba[i + 3] + 127) / 255);
+        b->straight = false;
+    }
+    return b;
+}
 
 }  // namespace
+
+void init_data_asset() {
+    Class C = def_class("NSDataAsset", "NSObject");
+    def(C, "initWithName:", +[](id self, SEL, id name) -> id {
+        uint32_t n = 0;
+        const uint8_t* p = catalog_count() > 0 ? app_car::data_named(utf8(name).c_str(), &n) : nullptr;
+        if (!p) { log("NSDataAsset: no \"%s\"", utf8(name).c_str()); release(self); return nullptr; }
+        auto* e = ext_get<DataAssetExt>(self);
+        e->name = send(name, "copy");
+        e->data = data_new_nocopy(const_cast<uint8_t*>(p), n, false);   // the catalog stays loaded
+        return self;
+    });
+    def(C, "initWithName:bundle:", +[](id self, SEL, id name, id) -> id { return send(self, "initWithName:", name); });
+    def(C, "name", +[](id self, SEL) -> id { return ext_get<DataAssetExt>(self)->name; });
+    def(C, "data", +[](id self, SEL) -> id { return ext_get<DataAssetExt>(self)->data; });
+}
 
 bool uiimage_bitmap(id img, const uint8_t** rgba, int* w, int* h) {
     auto b = image_bitmap(img);
@@ -526,15 +566,23 @@ static id cg_image_from_jpeg(id provider, void*, bool, int) {
     ext_get<CGImageExt>(img)->bmp = b;
     return img;
 }
-static size_t cg_image_get_width(id img) { auto b = image_bitmap(img); return b ? b->w : 0; }
-static size_t cg_image_get_height(id img) { auto b = image_bitmap(img); return b ? b->h : 0; }
+static size_t cg_image_get_width(id img) { auto b = image_raw(img); return b ? b->w : 0; }
+static size_t cg_image_get_height(id img) { auto b = image_raw(img); return b ? b->h : 0; }
 static size_t cg_image_get_bpc(id) { return 8; }
 static size_t cg_image_get_bpp(id) { return 32; }
-static size_t cg_image_get_bpr(id img) { auto b = image_bitmap(img); return b ? static_cast<size_t>(b->w) * 4 : 0; }
+static size_t cg_image_get_bpr(id img) { auto b = image_raw(img); return b ? static_cast<size_t>(b->w) * 4 : 0; }
 static void* cg_image_get_colorspace(id) { return reinterpret_cast<void*>(1); }
-static uint32_t cg_image_get_alpha(id) { return 1; }   // kCGImageAlphaPremultipliedLast
-static uint32_t cg_image_get_bitmapinfo(id) { return 1; }
-static id cg_image_create_copy(id img) { auto b = image_bitmap(img); if (!b) return nullptr; id c = alloc(C_CGImageRef); ext_get<CGImageExt>(c)->bmp = b; return c; }
+static uint32_t cg_image_get_alpha(id img) { auto b = image_raw(img); return b && b->straight ? 3 : 1; }   // kCGImageAlphaLast, kCGImageAlphaPremultipliedLast
+static id cg_image_get_provider(id img) {
+    auto b = image_raw(img);
+    if (!b) return nullptr;
+    std::lock_guard<std::mutex> l(g_alpha_mu);
+    id p = alloc(C_CGDataProvider);
+    ext_get<ProviderExt>(p)->data = retain(data_new(b->rgba.data(), b->rgba.size()));
+    return autorelease(p);
+}
+static id cg_provider_copy_data(id provider) { auto* e = ext_as<ProviderExt>(provider); return e && e->data ? retain(e->data) : nullptr; }
+static id cg_image_create_copy(id img) { auto b = image_raw(img); if (!b) return nullptr; id c = alloc(C_CGImageRef); ext_get<CGImageExt>(c)->bmp = b; return c; }
 static id cg_image_create_with_image_in_rect(id img, CGRect r) {
     auto b = image_bitmap(img);
     if (!b) return nullptr;
@@ -977,6 +1025,39 @@ id cg_bitmap_context(int w, int h, double scale) {
     return autorelease(c);
 }
 
+void cg_draw_text(id context, const std::u16string& text, id font, double size, double kern, const double color[4], CGPoint at) {
+    ContextExt* e = ext_as<ContextExt>(context);
+    if (!e || text.empty()) return;
+    load_user(e);
+    const CGAffineTransform& m = e->ctm;
+    const double k = std::hypot(m.a, m.b), pixels = size * k;
+    const Face face = face_of(font);
+    double pen = m.a * at.x + m.c * at.y + m.tx;
+    const double row = e->bmp.h - (m.b * at.x + m.d * at.y + m.ty);
+    for (size_t i = 0; i < text.size(); ++i) {
+        uint32_t c = text[i];
+        if (c >= 0xd800 && c < 0xdc00 && i + 1 < text.size()) c = 0x10000 + ((c - 0xd800) << 10) + (text[++i] - 0xdc00u);
+        if (c < 0x20) continue;
+        if (const GlyphBitmap* g = glyph_bitmap(face_for(face, c), c, pixels)) {
+            const int gx = static_cast<int>(std::lround(pen)) + g->x, gy = static_cast<int>(std::lround(row)) + g->y;
+            for (int y = std::max(0, gy); y < std::min(e->bmp.h, gy + g->h); ++y) {
+                for (int x = std::max(0, gx); x < std::min(e->bmp.w, gx + g->w); ++x) {
+                    const size_t pixel = static_cast<size_t>(y) * e->bmp.w + x;
+                    if (e->clip_on && !e->clip[pixel]) continue;
+                    const double a = g->cover[static_cast<size_t>(y - gy) * g->w + (x - gx)] * std::clamp(color[3] * e->alpha, 0.0, 1.0);
+                    if (a <= 0.5) continue;
+                    uint8_t* p = e->bmp.rgba.data() + pixel * 4;
+                    for (int j = 0; j < 3; ++j) p[j] = static_cast<uint8_t>(std::min(255.0, color[j] * a + p[j] * (255 - a) / 255));
+                    p[3] = static_cast<uint8_t>(std::min(255.0, a + p[3] * (255 - a) / 255));
+                }
+            }
+        }
+        pen += (glyph_advance(font, c, size) + kern) * k;
+    }
+    e->td_dirty = true;
+    sync_user(e);
+}
+
 bool cg_context_pixels(id ctx, const uint8_t** rgba, int* w, int* h) {
     auto* e = ext_as<ContextExt>(ctx);
     if (!e || e->bmp.w <= 0) return false;
@@ -1113,6 +1194,7 @@ id uigraphics_begin(CGSize size, double scale) {
     id ctx = cg_bitmap_context(static_cast<int>(std::lround(size.width * scale)),
                                static_cast<int>(std::lround(size.height * scale)), scale);
     retain(ctx);
+    ext_get<ContextExt>(ctx)->scale = scale;
     std::lock_guard<std::mutex> l(g_ui_mu);
     g_ui_stack.push_back(ctx);
     return ctx;
@@ -1138,12 +1220,16 @@ id uigraphics_end() {
         b->w = e->bmp.w;
         b->h = e->bmp.h;
         b->rgba = e->bmp.rgba;
-        img = make_uiimage(b, 1);
+        img = make_uiimage(b, e->scale);
     }
     release(ctx);
     return img;
 }
 
+double* cg_context_color(id ctx, bool stroke) {
+    ContextExt* e = ctx ? ext_as<ContextExt>(ctx) : nullptr;
+    return !e ? nullptr : stroke ? e->stroke : e->fill;
+}
 void cg_fill_path_obj(id ctx, id path, bool evenodd, const double col[4], double alpha) {
     ContextExt* e = ext_as<ContextExt>(ctx);
     Path* p = path_of(path);
@@ -1394,6 +1480,7 @@ void ctx_clip(id ctx, int evenodd) {
             if (!inside) e->clip[i] = 0;
         }
     e->clip_on = true;
+    e->path = {};   // clipping consumes the path
 }
 
 void ctx_clip_to_rect(id ctx, CGRect r) {
@@ -1441,13 +1528,13 @@ void ctx_set_join(id ctx, int j) { if (ContextExt* e = cxe(ctx)) e->join = j; }
 void ctx_save(id ctx) {
     ContextExt* e = cxe(ctx);
     if (!e) return;
-    e->gstack.push_back(e->ctm);
+    e->saved.push_back(*e);
 }
 void ctx_restore(id ctx) {
     ContextExt* e = cxe(ctx);
-    if (!e || e->gstack.empty()) return;
-    e->ctm = e->gstack.back();
-    e->gstack.pop_back();
+    if (!e || e->saved.empty()) return;
+    static_cast<DrawState&>(*e) = std::move(e->saved.back());
+    e->saved.pop_back();
 }
 void ctx_translate(id ctx, double tx, double ty) {
     ContextExt* e = cxe(ctx);
@@ -1468,6 +1555,16 @@ void ctx_concat(id ctx, CGAffineTransform t) {
 CGAffineTransform ctx_get_ctm(id ctx) {
     ContextExt* e = cxe(ctx);
     return e ? e->ctm : CGAffineTransform{1, 0, 0, 1, 0, 0};
+}
+
+// The image at (x, y) in its own pixels, blended from the four around it, times alpha.
+void sample(const Bitmap& b, double x, double y, double alpha, uint8_t out[4]) {
+    const double fx = std::min(b.w - 1.0, std::max(0.0, x - 0.5)), fy = std::min(b.h - 1.0, std::max(0.0, y - 0.5));
+    const int x0 = static_cast<int>(fx), y0 = static_cast<int>(fy), x1 = std::min(b.w - 1, x0 + 1), y1 = std::min(b.h - 1, y0 + 1);
+    const double ax = fx - x0, ay = fy - y0;
+    auto at = [&](int px, int py) { return b.rgba.data() + (static_cast<size_t>(py) * b.w + px) * 4; };
+    const uint8_t *p00 = at(x0, y0), *p10 = at(x1, y0), *p01 = at(x0, y1), *p11 = at(x1, y1);
+    for (int i = 0; i < 4; ++i) out[i] = static_cast<uint8_t>(alpha * ((p00[i] * (1 - ax) + p10[i] * ax) * (1 - ay) + (p01[i] * (1 - ax) + p11[i] * ax) * ay) + 0.5);
 }
 
 void ctx_draw_image_now(id ctx, CGRect r, id img) {
@@ -1493,9 +1590,8 @@ void ctx_draw_image_now(id ctx, CGRect r, id img) {
             const double u = (ux - r.origin.x) / r.size.width;
             const double v = (uy - r.origin.y) / r.size.height;
             if (u < 0 || u >= 1 || v < 0 || v >= 1) continue;
-            const int sx = std::min(b->w - 1, static_cast<int>(u * b->w));
-            const int sy = std::min(b->h - 1, static_cast<int>((1 - v) * b->h));   // image row 0 is its top
-            const uint8_t* s = b->rgba.data() + (static_cast<size_t>(sy) * b->w + sx) * 4;
+            uint8_t s[4];
+            sample(*b, u * b->w, (1 - v) * b->h, e->alpha, s);                     // image row 0 is its top
             uint8_t* p = d + static_cast<size_t>(x) * 4;
             const int a = s[3];
             p[0] = static_cast<uint8_t>(std::min(255, s[0] + p[0] * (255 - a) / 255));
@@ -1507,6 +1603,35 @@ void ctx_draw_image_now(id ctx, CGRect r, id img) {
     e->td_dirty = true;
 }
 }  // namespace
+
+// UIKit draws images the right way up in its flipped contexts.
+void draw_upright(id image, CGRect r, double alpha) {
+    id ctx = uigraphics_current();
+    ContextExt* e = cxe(ctx);
+    if (!e || r.size.width <= 0 || r.size.height <= 0) return;
+    const CGAffineTransform ctm = e->ctm;
+    const double was = e->alpha;
+    e->ctm = mat_mul(ctm, {1, 0, 0, -1, 0, 2 * r.origin.y + r.size.height});
+    e->alpha *= alpha;
+    ctx_draw_image_now(ctx, r, image);
+    e->ctm = ctm;
+    e->alpha = was;
+}
+
+// The image as a stencil, its alpha in one colour, scaled down to fit `most` points.
+id uiimage_tinted(id image, double most, const double c[4]) {
+    auto b = image_bitmap(image);
+    if (!b || b->w <= 0 || b->h <= 0) return nullptr;
+    auto out = std::make_shared<Bitmap>(*b);
+    for (size_t i = 0; i + 3 < out->rgba.size(); i += 4) {
+        const double a = out->rgba[i + 3] * c[3];
+        for (int k = 0; k < 3; ++k) out->rgba[i + k] = static_cast<uint8_t>(a * c[k] + 0.5);
+        out->rgba[i + 3] = static_cast<uint8_t>(a + 0.5);
+    }
+    const CGSize z = send<CGSize>(image, "size");
+    const double k = std::min(1.0, most / std::max(1.0, std::max(z.width, z.height)));
+    return make_uiimage(out, b->w / std::max(1.0, z.width * k));
+}
 
 namespace {
 
@@ -1534,7 +1659,7 @@ id uigraphics_image() {
     b->w = e->bmp.w;
     b->h = e->bmp.h;
     b->rgba = e->bmp.rgba;
-    return make_uiimage(b, 1);
+    return make_uiimage(b, e->scale);
 }
 
 void path_append(id dst, id src) {
@@ -1647,6 +1772,20 @@ void init_cg() {
     C_UIImage = def_class("UIImage", "NSObject");
     Class I = C_UIImage;
     defc(I, "imageNamed:", +[](id, SEL, id n) -> id { return n ? image_named(utf8(n)) : nullptr; });
+    // A nested bundle's loose files are looked up in that bundle; its catalog is already part of the shared one.
+    auto in_bundle = +[](id, SEL, id n, id bundle, id) -> id {
+        if (!n) return nullptr;
+        if (bundle) {
+            for (const char* suffix : {"@3x", "@2x", ""}) {
+                id p = send(bundle, "pathForResource:ofType:", str(utf8(n) + suffix), str("png"));
+                if (!p) continue;
+                if (auto b = load_bitmap_file(utf8(p))) return make_uiimage(b, suffix[0] ? suffix[1] - '0' : 1);
+            }
+        }
+        return image_named(utf8(n));
+    };
+    defc(I, "imageNamed:inBundle:withConfiguration:", in_bundle);
+    defc(I, "imageNamed:inBundle:compatibleWithTraitCollection:", in_bundle);
     defc(I, "imageWithContentsOfFile:", +[](id, SEL, id path) -> id { auto b = load_bitmap_file(remap_path(utf8(path))); double sc = utf8(path).find("@2x") != std::string::npos ? 2 : 1; return make_uiimage(b, sc); });
     defc(I, "imageWithData:", +[](id, SEL, id d) -> id {
         auto b = std::make_shared<Bitmap>();
@@ -1658,8 +1797,8 @@ void init_cg() {
         if (!decode_image(data_bytes(d), data_len(d), *b)) return nullptr;
         return make_uiimage(b, s);
     });
-    defc(I, "imageWithCGImage:", +[](id, SEL, id cg) -> id { return make_uiimage(image_bitmap(cg), 1); });
-    defc(I, "imageWithCGImage:scale:orientation:", +[](id, SEL, id cg, double s, long) -> id { return make_uiimage(image_bitmap(cg), s); });
+    defc(I, "imageWithCGImage:", +[](id, SEL, id cg) -> id { return make_uiimage(image_raw(cg), 1); });
+    defc(I, "imageWithCGImage:scale:orientation:", +[](id, SEL, id cg, double s, long) -> id { return make_uiimage(image_raw(cg), s); });
     def(I, "initWithContentsOfFile:", +[](id self, SEL, id path) -> id {
         auto b = load_bitmap_file(remap_path(utf8(path)));
         if (!b) { release(self); return nullptr; }
@@ -1674,7 +1813,7 @@ void init_cg() {
         ext_get<ImageExt>(self)->bmp = b;
         return self;
     });
-    def(I, "initWithCGImage:", +[](id self, SEL, id cg) -> id { ext_get<ImageExt>(self)->bmp = image_bitmap(cg); return self; });
+    def(I, "initWithCGImage:", +[](id self, SEL, id cg) -> id { ext_get<ImageExt>(self)->bmp = image_raw(cg); return self; });
     def(I, "size", +[](id self, SEL) -> CGSize {
         auto* e = ext_get<ImageExt>(self);
         if (!e->bmp) return {0, 0};
@@ -1694,9 +1833,9 @@ void init_cg() {
     def(I, "imageFlippedForRightToLeftLayoutDirection", +[](id self, SEL) -> id { return self; });
     def(I, "leftCapWidth", +[](id, SEL) -> long { return 0; });
     def(I, "topCapHeight", +[](id, SEL) -> long { return 0; });
-    def(I, "drawInRect:", +[](id, SEL, CGRect) {});
-    def(I, "drawAtPoint:", +[](id, SEL, CGPoint) {});
-    def(I, "drawInRect:blendMode:alpha:", +[](id, SEL, CGRect, long, double) {});
+    def(I, "drawInRect:", +[](id self, SEL, CGRect r) { draw_upright(self, r, 1); });
+    def(I, "drawAtPoint:", +[](id self, SEL, CGPoint p) { draw_upright(self, {p, send<CGSize>(self, "size")}, 1); });
+    def(I, "drawInRect:blendMode:alpha:", +[](id self, SEL, CGRect r, long, double a) { draw_upright(self, r, a); });
     def(I, "drawAsPatternInRect:", +[](id, SEL, CGRect) {});
     def(I, "copyWithZone:", +[](id self, SEL, void*) -> id { return retain(self); });
 
@@ -1717,7 +1856,8 @@ void init_cg() {
 
 // CoreText cannot install a face into Android's font stack, so report success: the caller's fallback path (an
 // exception or a user-visible error) is worse than a no-op that keeps the app's font list consistent.
-static bool ct_font_manager_register(void*, unsigned, void*) { return true; }
+bool fonts_register(const std::string& path);              // app_font.cpp
+static bool ct_font_manager_register(id url, unsigned, void*) { return url && fonts_register(utf8(send(url, "path"))); }
 
 void register_cg_symbols(std::unordered_map<std::string, void*>& m) {
     auto r = [&](const char* n, auto f) { m[n] = reinterpret_cast<void*>(f); };
@@ -1791,10 +1931,12 @@ void register_cg_symbols(std::unordered_map<std::string, void*>& m) {
     r("_CGImageGetBytesPerRow", &cg_image_get_bpr);
     r("_CGImageGetColorSpace", &cg_image_get_colorspace);
     r("_CGImageGetAlphaInfo", &cg_image_get_alpha);
-    r("_CGImageGetBitmapInfo", &cg_image_get_bitmapinfo);
+    r("_CGImageGetBitmapInfo", &cg_image_get_alpha);
     r("_CGImageIsMask", +[](id) -> bool { return false; });
     // data providers
     r("_CGDataProviderCreateWithData", &cg_provider_with_data);
+    r("_CGImageGetDataProvider", &cg_image_get_provider);
+    r("_CGDataProviderCopyData", &cg_provider_copy_data);
     r("_CGDataProviderCreateWithCFData", &cg_provider_with_cfdata);
     r("_CGDataProviderCreateWithFilename", &cg_provider_with_file);
     r("_CGDataProviderRelease", +[](id provider) { release(provider); });

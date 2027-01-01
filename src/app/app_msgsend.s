@@ -157,6 +157,32 @@ app_tlv_get_addr:
     ret
     .size app_tlv_get_addr, .-app_tlv_get_addr
 
+// Shared tail of every synthesized Swift stub: x16 = {name, x0, x1, indirect}. Reports the first call, then returns the
+// result; an indirect one is an empty reference written through x8. Swift's self (x20) and error (x21) are untouched.
+    .globl app_synth_enter
+    .type app_synth_enter, %function
+    .p2align 4
+app_synth_enter:
+    stp x29, x30, [sp, #-32]!
+    mov x29, sp
+    stp x8, x16, [sp, #16]
+    ldr x0, [x16]
+    bl app_synth_note
+    ldp x8, x16, [sp, #16]
+    ldp x0, x1, [x16, #8]
+    ldr x9, [x16, #24]
+    cbz x9, 1f
+    str xzr, [x8]
+1:  mov x2, xzr
+    mov x3, xzr
+    movi d0, #0
+    movi d1, #0
+    movi d2, #0
+    movi d3, #0
+    ldp x29, x30, [sp], #32
+    ret
+    .size app_synth_enter, .-app_synth_enter
+
 // ___chkstk_darwin: the stack probe called (x15 = size / 16) before frames over a page. Android stacks are mapped up
 // front, so there is nothing to touch; it only has to leave every register alone.
     .globl app_chkstk_darwin

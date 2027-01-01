@@ -34,7 +34,7 @@ try:
     import game_config_local as _local
 except ImportError:
     _local = None
-if _local is not None:
+if _local is not None and not (GAME_ROOT and APP_NAME):   # the environment wins when it names an app
     for _name in ("GAME_ROOT", "APP_NAME", "APP_EXECUTABLE"):
         _value = getattr(_local, _name, None)
         if _value:

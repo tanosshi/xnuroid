@@ -128,18 +128,19 @@ void remove_tree(const std::string& path) {
 // them with assets/game.stamp. The guest opens its bundle with ordinary file calls, so the bundle is copied out to
 // LOADER_GAME_DIR on first launch and again whenever the stamp changes. The stamp is written last, so an
 // interrupted copy starts over. An APK without a bundled game uses whatever LOADER_GAME_DIR already holds.
-bool extract_bundled_game() {
-    const std::string stamp = read_asset("game.stamp");
+// The Swift runtime a Swift app needs travels the same way, as assets/swift.
+bool extract_assets(const std::string& kind, const std::string& dir) {
+    const std::string stamp = read_asset((kind + ".stamp").c_str());
     if (stamp.empty()) return true;
-    const std::string dir = getenv("LOADER_GAME_DIR"), stamp_path = dir + ".stamp";
+    const std::string stamp_path = dir + ".stamp";
     if (read_file(stamp_path) == stamp) return true;
-    __android_log_print(ANDROID_LOG_INFO, kTag, "extracting bundled game to %s", dir.c_str());
+    __android_log_print(ANDROID_LOG_INFO, kTag, "extracting %s to %s", kind.c_str(), dir.c_str());
     timespec t0{}, t1{};
     clock_gettime(CLOCK_MONOTONIC, &t0);
     unlink(stamp_path.c_str());
     remove_tree(dir);
     make_dirs(dir);
-    const std::string list = read_asset("game.files");
+    const std::string list = read_asset((kind + ".files").c_str());
     std::string buf(1 << 20, '\0');
     size_t files = 0, bytes = 0;
     for (size_t pos = 0, end; pos < list.size(); pos = end + 1) {
@@ -147,7 +148,7 @@ bool extract_bundled_game() {
         if (end == std::string::npos) end = list.size();
         const std::string rel = list.substr(pos, end - pos);
         if (rel.empty()) continue;
-        AAsset* a = AAssetManager_open(g_assets, ("game/" + rel).c_str(), AASSET_MODE_STREAMING);
+        AAsset* a = AAssetManager_open(g_assets, (kind + "/" + rel).c_str(), AASSET_MODE_STREAMING);
         const std::string out = dir + "/" + rel;
         make_dirs(out.substr(0, out.rfind('/')));
         FILE* fp = a ? fopen(out.c_str(), "wb") : nullptr;
@@ -159,8 +160,8 @@ bool extract_bundled_game() {
         if (fp && fclose(fp) != 0) ok = false;
         if (a) AAsset_close(a);
         if (!ok) {
-            __android_log_print(ANDROID_LOG_ERROR, kTag, "extracting game/%s failed", rel.c_str());
-            fprintf(stderr, "[FATAL] extracting bundled game/%s failed (storage full?)\n", rel.c_str());
+            __android_log_print(ANDROID_LOG_ERROR, kTag, "extracting %s/%s failed", kind.c_str(), rel.c_str());
+            fprintf(stderr, "[FATAL] extracting bundled %s/%s failed (storage full?)\n", kind.c_str(), rel.c_str());
             return false;
         }
         ++files;
@@ -197,7 +198,7 @@ void* loader_thread(void*) {
     char* argv[] = {arg0, nullptr};
     int rc = 1;
     choose_storage();
-    if (extract_bundled_game()) {
+    if (extract_assets("game", getenv("LOADER_GAME_DIR")) && extract_assets("swift", getenv("LOADER_SWIFT_IOS_DIR"))) {
         log("loader_main starting");
         rc = loader_main(1, argv);
     }
@@ -530,7 +531,7 @@ bool display_size(android_app* app, int& w, int& h) {
 // UI thread: hides the system bars (a swipe shows them transiently) and reports their full extent, the display cutout
 // and the mandatory gesture areas (the home-indicator analogue) to the guest as safe-area insets. Root insets exist
 // once the window is attached, i.e. by the first focus.
-void apply_system_ui(ANativeActivity* activity) {
+void apply_system_ui(ANativeActivity* activity, int window_width = 0) {
     JNIEnv* env = activity->env;
     if (env->PushLocalFrame(16) != JNI_OK) return;
     auto failed = [env] {
@@ -572,6 +573,7 @@ void apply_system_ui(ANativeActivity* activity) {
         jobject inset = env->CallStaticObjectMethod(rect_class,
             env->GetStaticMethodID(rect_class, "max", "(Landroid/graphics/Insets;Landroid/graphics/Insets;)Landroid/graphics/Insets;"), unsafe, gesture);
         jint width = env->CallIntMethod(decor, env->GetMethodID(view_class, "getWidth", "()I"));
+        if (window_width > 0) width = window_width;        // the decor view is measured after the window
         if (failed() || !inset) return;
         auto side = [&](const char* name) { return env->GetIntField(inset, env->GetFieldID(rect_class, name, "I")); };
         const jint top = side("top"), left = side("left"), bottom = side("bottom"), right = side("right");
@@ -587,6 +589,13 @@ void (*g_glue_focus_changed)(ANativeActivity*, int) = nullptr;
 void on_focus_changed(ANativeActivity* activity, int focused) {
     if (focused) apply_system_ui(activity);
     g_glue_focus_changed(activity, focused);
+}
+
+// Turning the device moves the system bars and the cutout to other sides without a change of focus.
+void (*g_glue_window_resized)(ANativeActivity*, ANativeWindow*) = nullptr;
+void on_window_resized(ANativeActivity* activity, ANativeWindow* window) {
+    apply_system_ui(activity, ANativeWindow_getWidth(window));
+    g_glue_window_resized(activity, window);
 }
 
 void on_app_cmd(android_app* app, int32_t cmd) {
@@ -651,6 +660,7 @@ void configure(android_app* app) {
     std::string tmp = internal + "/tmp/";
     mkdir(tmp.c_str(), 0700);
     setenv("LOADER_GAME_DIR", (internal + "/game").c_str(), 0);
+    setenv("LOADER_SWIFT_IOS_DIR", (internal + "/swift").c_str(), 0);
     setenv("LOADER_TMP_DIR", tmp.c_str(), 0);
     setenv("LOADER_SANDBOX_DIR", (internal + "/sandbox").c_str(), 0);
     setenv("LOADER_LIBCXX", (library_dir() + "/libsysc++.so").c_str(), 0);
@@ -856,6 +866,8 @@ extern "C" JNIEXPORT void xnuroid_on_create(ANativeActivity* activity, void* sav
     ANativeActivity_onCreate(activity, saved_state, saved_state_size);
     g_glue_focus_changed = activity->callbacks->onWindowFocusChanged;
     activity->callbacks->onWindowFocusChanged = on_focus_changed;
+    g_glue_window_resized = activity->callbacks->onNativeWindowResized;
+    activity->callbacks->onNativeWindowResized = on_window_resized;
     apply_system_ui(activity);
 }
 

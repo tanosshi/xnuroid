@@ -1,9 +1,27 @@
 # 32-bit (armv7) iOS bundles on a 64-bit-only phone
 
-Status: loader, interpreter and the first half of the Objective-C bridge are implemented and device-verified. The
-loader parses a 32-bit Mach-O, maps its segments into an arena below 4 GB, applies the classic dyld rebases and binds
-with 4-byte slots, loads `libswiftCore` as a side image, and executes the ARM entry point under an ARM + Thumb-2
-interpreter.
+## Current status (2027-01-01)
+
+The iOS 9.3 Calculator (`Calculator.app.ipa`, armv7, Swift 2) runs from an installed APK on the emulator. 8x6, AC, and
+8/0 were checked with real taps.
+
+- The loader parses a 32-bit Mach-O, maps it below 4 GB, and applies classic rebases and binds with 4-byte slots.
+- ARM, Thumb-2, and VFP/NEON code runs in an interpreter. Plain instructions use a fast loop (`armv7_fast.hpp`); tracing
+  switches select the slower instrumented step. There is no block translator (JIT).
+- The app's own 32-bit Swift libraries are found in its `Frameworks` folder and run as guest code. No IPSW is needed when
+  the app bundles them.
+- Messages and C calls are marshalled from their C++ signatures, including out parameters, to the same `src/app`
+  frameworks that arm64 apps use.
+- Guest memory windows are relocatable. They are placed wherever the Android runtime leaves room below 4 GB.
+
+Known gaps: only this one armv7 app has a recorded working result, the instruction fuzz suite has not been rerun since the
+latest changes, and `tools/ipa_preflight.py` and the helper still report armv7 bundles as unsupported. Chained fixups are
+not used by armv7 images and are not handled here.
+
+**The rest of this document is the design and the investigation log that led here.** Entries describe the state when they
+were written. Where they report traps, blank frames, or open blockers for the Calculator, this section supersedes them.
+
+## Earlier status: first half of the bridge
 
 Current reach on the sample (device, SM-S926B):
 
@@ -60,7 +78,7 @@ For the sample it reports 6651 rebases, 1068
 binds and 512 import stubs, then Apple's `main` runs 22 instructions and calls `_swift_once` with
 `_globalinit_33_1BDF70FFC18749BAB495A73B459ED2F0_token5`/`_func5`, the Swift global-initializer pair.
 `tools/ipa_preflight.py` still reports armv7 bundles as `unsupported` (exit 5), which is the honest verdict for the
-loader's app-mode path: there is no 32-bit UIKit/Swift runtime behind the interpreter yet.
+loader at that time. The tool has not been updated since, although the loader now runs this app.
 
 ## Why this is not a build flag
 
@@ -273,7 +291,7 @@ Two consequences:
    Android and are not in the loader's tables; each symbol has to be provided by a shim or by loading the
    framework from the IPSW cache.
 
-## Where the iOS 9.3 Calculator app stands (device log `run_calc_ios9_final.log`)
+## Investigation log: the iOS 9.3 Calculator app (device log `run_calc_ios9_final.log`)
 
 Run: SM-S926B over adb, `Calculator.app` staged at `/data/local/tmp/calc8`, `LOADER_APP=1 LOADER_KEEP_ALIVE=1
 LOADER_ARMV7_CALC_TRACE=1`, `LOADER_ARMV7_SWIFTCORE=Frameworks/libswiftCore.dylib`, `LOADER_ARMV7_DYLIBS=` the other
@@ -540,7 +558,7 @@ The trap now prints its own instruction word, so nothing here depends on an exte
 [pc] A 100da740 r0=00000028 r5=00000000
 ```
 
-- The selector pointer `0x100f9b10` is guest vm `0xfdb10`, and the bytes there are `editedMask `. So the misread
+- The selector pointer `0x100f9b10` is guest vm `0xfdb10`, and the bytes there are `editedMask\0`. So the misread
   "vm 0x388c78" was arithmetic of mine, not a mapping defect: the load lands inside the image and yields the cstring.
 - The callee is this loader's own `_objc_msgSend` stub, not a missing dylib symbol or a fabricated entry.
 - `[storage editedMask]` answers **`0x5001b298`**, an `_XNHostObjectProxy` (isa `0x50019fc8`), where NSTextStorage returns

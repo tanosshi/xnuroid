@@ -2,10 +2,14 @@
 // NSDictionary, NSSet, NSData, NSCharacterSet and enumerators.
 #include "app.hpp"
 
+#include <dlfcn.h>
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstdlib>
 #include <unordered_set>
+
+extern "C" void native_guest_free(void* p);
 
 namespace app {
 
@@ -329,55 +333,92 @@ static DecExt dec_norm(DecExt d) {
     while (d.m && d.m % 10 == 0) { d.m /= 10; ++d.e; }
     return d;
 }
+constexpr short kNoScale = 32767;                       // NSDecimalNoScale
+constexpr int kDecNaN = INT_MIN;                       // the exponent that marks NSDecimalNumber's not-a-number
+static bool dec_nan(const DecExt* d) { return d->e == kDecNaN; }
+static int dec_digits(__int128 m) {
+    int n = 0;
+    for (; m; m /= 10) ++n;
+    return n;
+}
+// At most `digits` digits of mantissa, rounded half away from zero, so that the next operation stays inside 128 bits.
+static DecExt dec_fit(DecExt d, int digits) {
+    const int drop = dec_digits(d.m) - digits;
+    if (drop <= 0) return d;
+    for (int i = 1; i < drop; ++i) d.m /= 10;
+    d.m = (d.m + (d.m < 0 ? -5 : 5)) / 10;
+    d.e += drop;
+    return d;
+}
 static id dec_make(DecExt d) {
     d = dec_norm(d);
     id o = alloc(class_named("NSDecimalNumber"));
     auto* e = ext_get<DecExt>(o);
     e->m = d.m; e->e = d.e;
     e->type = 'd';   // the approximate value the inherited NSNumber accessors report
-    e->d = static_cast<double>(d.m) * std::pow(10.0, d.e);
+    e->d = dec_nan(&d) ? NAN : static_cast<double>(static_cast<long double>(d.m) * powl(10.0L, d.e));
     e->i = static_cast<int64_t>(e->d);
     return autorelease(o);
 }
 static const DecExt* dec_of(id o) { return ext_as<DecExt>(o); }
+static id dec_make_nan() { DecExt d; d.e = kDecNaN; return dec_make(d); }
 static std::string dec_string(const DecExt* e) {
+    if (e && dec_nan(e)) return "NaN";
     if (!e || !e->m) return "0";
     unsigned __int128 a = e->m < 0 ? static_cast<unsigned __int128>(-e->m) : static_cast<unsigned __int128>(e->m);
     std::string digits;
     while (a) { digits += static_cast<char>('0' + static_cast<int>(a % 10)); a /= 10; }
     std::reverse(digits.begin(), digits.end());
     std::string out = e->m < 0 ? "-" : "";
-    if (e->e >= 0) return out + digits + std::string(std::min<long long>(e->e, 64), '0');
+    if (e->e >= 0) return out + digits + std::string(std::min<long long>(e->e, 200), '0');
     long long frac = -static_cast<long long>(e->e);
     if (static_cast<size_t>(frac) >= digits.size())
-        return out + "0." + std::string(std::min<long long>(frac - digits.size(), 64), '0') + digits;
+        return out + "0." + std::string(std::min<long long>(frac - digits.size(), 200), '0') + digits;
     return out + digits.substr(0, digits.size() - frac) + "." + digits.substr(digits.size() - frac);
 }
 static id dec_add(id a, id b, bool add) {
     const DecExt* x = dec_of(a); const DecExt* y = dec_of(b);
     if (!x || !y) return num_d(0);
-    int e = x->e < y->e ? x->e : y->e;
-    __int128 p = 1, q = 1;
-    for (int k = x->e - e; k > 0; --k) p *= 10;
-    for (int k = y->e - e; k > 0; --k) q *= 10;
+    if (dec_nan(x) || dec_nan(y)) return dec_make_nan();
+    DecExt p = *x, q = *y;
+    if (!add) q.m = -q.m;
+    if (!p.m || !q.m) return dec_make(p.m ? p : q);
+    // Both at the smaller exponent, unless the sum's leading digit would then not fit in 37 digits.
+    const int top = std::max(dec_digits(p.m) + p.e, dec_digits(q.m) + q.e), e = std::max(std::min(p.e, q.e), top - 37);
+    auto scaled = [e](DecExt d) -> __int128 {
+        if (d.e < e) {
+            const int keep = dec_digits(d.m) - (e - d.e);
+            if (keep <= 0) return 0;
+            d = dec_fit(d, keep);
+        }
+        for (int k = d.e - e; k > 0; --k) d.m *= 10;
+        return d.m;
+    };
     DecExt r;
     r.e = e;
-    r.m = x->m * p + (add ? y->m : -y->m) * q;
+    r.m = scaled(p) + scaled(q);
     return dec_make(r);
 }
 static id dec_mul(id a, id b) {
     const DecExt* x = dec_of(a); const DecExt* y = dec_of(b);
     if (!x || !y) return num_d(0);
-    DecExt r; r.m = x->m * y->m; r.e = x->e + y->e;
+    if (dec_nan(x) || dec_nan(y)) return dec_make_nan();
+    DecExt p = *x, q = *y;
+    if (const int dx = dec_digits(p.m), dy = dec_digits(q.m); dx + dy > 38) {
+        p = dec_fit(p, std::max(19, 38 - dy));
+        q = dec_fit(q, 38 - dec_digits(p.m));
+    }
+    DecExt r; r.m = p.m * q.m; r.e = p.e + q.e;
     return dec_make(r);
 }
 // a/b: 18 extra fractional digits, then round half away from zero (NSDecimalNumber's default raises on /0).
 static id dec_div(id a, id b, id behavior) {
     const DecExt* x = dec_of(a); const DecExt* y = dec_of(b);
     if (!x || !y) return num_d(0);
+    if (dec_nan(x) || dec_nan(y)) return dec_make_nan();
     if (!y->m) {
         RndExt* h = behavior ? ext_as<RndExt>(behavior) : nullptr;
-        return h && h->raiseDivZero ? static_cast<id>(nullptr) : num_d(0);
+        return h && h->raiseDivZero ? static_cast<id>(nullptr) : dec_make_nan();
     }
     unsigned __int128 ymag = y->m < 0 ? static_cast<unsigned __int128>(-y->m) : static_cast<unsigned __int128>(y->m);
     // digit budget: the numerator |m_x| * 10^(k+1) must stay inside the 38-digit int128 range, and the quotient
@@ -398,43 +439,44 @@ static id dec_div(id a, id b, id behavior) {
     return dec_make(r);
 }
 static id dec_pow(id a, long n) {
-    const DecExt* x = dec_of(a);
-    if (!x) return num_d(0);
-    if (n < 0) {
-        DecExt one; one.m = 1; one.e = 0;
-        id acc = dec_make(one), base = a;
-        for (long i = 0; i < -n && acc; ++i) {
-            id next = dec_div(acc, base, nullptr);
-            release(acc);
-            acc = next;
-        }
-        return acc;
+    DecExt one;
+    one.m = 1;
+    id r = dec_make(one), square = a;
+    for (unsigned long k = n < 0 ? 0ul - static_cast<unsigned long>(n) : static_cast<unsigned long>(n); k; k >>= 1) {
+        if (k & 1) r = dec_mul(r, square);
+        if (k > 1) square = dec_mul(square, square);
     }
-    DecExt r; r.m = 1; r.e = 0;
-    DecExt sq = *x;
-    while (n) {
-        if (n & 1) { DecExt t; t.m = r.m * sq.m; t.e = r.e + sq.e; r = t; }
-        n >>= 1;
-        if (n) { DecExt t; t.m = sq.m * sq.m; t.e = sq.e * 2; sq = t; }
-    }
-    return dec_make(r);
+    return n < 0 ? dec_div(dec_make(one), r, nullptr) : r;
 }
 // Round to `scale` fractional digits (behavior carries the NSDecimalNumberHandler settings).
 static id dec_round(id a, id behavior) {
     const DecExt* x = dec_of(a);
     RndExt* h = behavior ? ext_as<RndExt>(behavior) : nullptr;
-    if (!x || !h) return a;
-    int shift = x->e - (-h->scale);   // digits to drop from the mantissa to reach -scale exponent
-    if (shift <= 0) return a;
-    __int128 p = 1;
-    bool big = false;
-    for (int i = 0; i < shift && !big; ++i) { if (p > ((__int128)1 << 110)) big = true; else p *= 10; }
-    if (big) return a;
-    __int128 q = x->m / p, rem = x->m % p;
-    __int128 half = p / 2;
-    if (x->m >= 0) { if (rem >= half) q += 1; }
-    else if (-rem >= half) q -= 1;
-    DecExt r; r.m = q; r.e = x->e - shift;
+    if (!x || !h || h->scale == kNoScale || dec_nan(x)) return a;
+    const int drop = -h->scale - x->e;
+    if (drop <= 0) return a;
+    DecExt r;
+    r.e = -h->scale;
+    const __int128 mag = x->m < 0 ? -x->m : x->m;
+    const bool negative = x->m < 0;
+    if (drop > 38) {
+        r.m = mag && ((h->mode == 1 && negative) || (h->mode == 2 && !negative));
+    } else {
+        __int128 p = 1;
+        for (int i = 1; i < drop; ++i) p *= 10;
+        __int128 q = mag / p;                                            // with one digit too many
+        const bool more = mag % p != 0;
+        const int last = static_cast<int>(q % 10);
+        q /= 10;
+        switch (h->mode) {                                              // NSRoundPlain, Down, Up, Bankers
+            case 1: if (negative && (last || more)) ++q; break;
+            case 2: if (!negative && (last || more)) ++q; break;
+            case 3: if (last > 5 || (last == 5 && (more || (q & 1)))) ++q; break;
+            default: if (last >= 5) ++q; break;
+        }
+        r.m = q;
+    }
+    if (negative) r.m = -r.m;
     return dec_make(r);
 }
 static id dec_behavior_default() {   // shared, immortal (never deallocated) like Cocoa's
@@ -442,7 +484,7 @@ static id dec_behavior_default() {   // shared, immortal (never deallocated) lik
     if (!g) {
         g = alloc(class_named("NSDecimalNumberHandler"));
         auto* e = ext_get<RndExt>(g);
-        e->mode = 0; e->scale = 0; e->raiseDivZero = true;
+        e->mode = 0; e->scale = kNoScale; e->raiseDivZero = true;
     }
     return g;
 }
@@ -813,18 +855,19 @@ std::vector<std::pair<id, id>> dict_entries(id d) {
 // ---------------------------------------------------------------------------------------------------------------
 // data
 // ---------------------------------------------------------------------------------------------------------------
+// Bytes handed over with -initWithBytesNoCopy: come from the guest's malloc, which may have a heap of its own.
 struct DataExt : Ext {
     std::vector<uint8_t> v;
     uint8_t* borrowed = nullptr;
     size_t borrowed_len = 0;
     bool free_borrowed = false;
-    ~DataExt() override { if (free_borrowed) free(borrowed); }
+    ~DataExt() override { if (free_borrowed) native_guest_free(borrowed); }
     uint8_t* ptr() { return borrowed ? borrowed : v.data(); }
     size_t len() const { return borrowed ? borrowed_len : v.size(); }
     void own() {
         if (!borrowed) return;
         v.assign(borrowed, borrowed + borrowed_len);
-        if (free_borrowed) free(borrowed);
+        if (free_borrowed) native_guest_free(borrowed);
         borrowed = nullptr;
         free_borrowed = false;
     }
@@ -963,10 +1006,14 @@ extern "C" id app_impl_initWithObjectsAndKeys(id self, SEL, id first, const uint
     return self;
 }
 
+extern "C" id app_initWithFormat_arguments(id self, SEL s, id fmt, const uint64_t* va) { return app_impl_initWithFormat(self, s, fmt, va); }
+extern "C" id app_initWithFormat_locale_arguments(id self, SEL s, id fmt, id, const uint64_t* va) { return app_impl_initWithFormat(self, s, fmt, va); }
 APP_VARIADIC(app_th_stringWithFormat, app_impl_stringWithFormat, 3)
 APP_VARIADIC(app_th_initWithFormat, app_impl_initWithFormat, 3)
 APP_VARIADIC(app_th_stringByAppendingFormat, app_impl_stringByAppendingFormat, 3)
+extern "C" id app_impl_cfCreateWithFormat(id, id, id fmt, const uint64_t* va) { return retain(str(format(utf8(fmt), va))); }
 APP_VARIADIC(app_th_appendFormat, app_impl_appendFormat, 3)
+APP_VARIADIC(app_th_cfCreateWithFormat, app_impl_cfCreateWithFormat, 3)
 APP_VARIADIC(app_th_arrayWithObjects, app_impl_arrayWithObjects, 3)
 APP_VARIADIC(app_th_initWithObjects, app_impl_initWithObjects, 3)
 APP_VARIADIC(app_th_setWithObjects, app_impl_setWithObjects, 3)
@@ -1096,6 +1143,24 @@ static id str_alloc_like(id self) {
     return alloc(is_subclass(c, C_NSMutableString) ? C_NSMutableString : C_NSString);
 }
 
+// A string in one of Unicode's normalization forms, by the system's ICU; `form` is the ICU function that answers it.
+static id normalized(id s, const char* form) {
+    const std::u16string in = u16(s);
+    if (std::all_of(in.begin(), in.end(), [](char16_t c) { return c < 0x80; })) return autorelease(send(s, "copy"));
+    static void* icu = dlopen("libicu.so", RTLD_NOW);
+    using Get = const void* (*)(int*);
+    using Normalize = int32_t (*)(const void*, const char16_t*, int32_t, char16_t*, int32_t, int*);
+    const auto get = icu ? reinterpret_cast<Get>(dlsym(icu, form)) : nullptr;
+    const auto normalize = icu ? reinterpret_cast<Normalize>(dlsym(icu, "unorm2_normalize")) : nullptr;
+    int error = 0;
+    const void* how = get ? get(&error) : nullptr;
+    std::u16string out(in.size() * 18 + 1, u'\0');        // the most one character can become
+    const int32_t n = how && normalize ? normalize(how, in.data(), static_cast<int32_t>(in.size()), out.data(), static_cast<int32_t>(out.size()), &error) : -1;
+    if (n < 0 || error > 0) return autorelease(send(s, "copy"));
+    out.resize(static_cast<size_t>(n));
+    return str16(out);
+}
+
 static void init_strings() {
     C_NSString = def_class("NSString", "NSObject");
     C_NSMutableString = def_class("NSMutableString", "NSString");
@@ -1178,15 +1243,15 @@ static void init_strings() {
     });
     def(S, "initWithBytesNoCopy:length:encoding:freeWhenDone:", +[](id self, SEL, void* p, NSUInteger n, NSUInteger enc, bool fr) -> id {
         std::u16string s; decode_bytes(p, n, enc, s); str_set(self, s);
-        if (fr) free(p);
+        if (fr) native_guest_free(p);
         return self;
     });
     def(S, "initWithData:encoding:", +[](id self, SEL, id d, NSUInteger enc) -> id {
         std::u16string s; decode_bytes(data_bytes(d), data_len(d), enc, s); str_set(self, s); return self;
     });
     def(S, "initWithFormat:", &app_th_initWithFormat);
-    def(S, "initWithFormat:arguments:", +[](id self, SEL, id fmt, const uint64_t* va) -> id { return app_impl_initWithFormat(self, nullptr, fmt, va); });
-    def(S, "initWithFormat:locale:arguments:", +[](id self, SEL, id fmt, id, const uint64_t* va) -> id { return app_impl_initWithFormat(self, nullptr, fmt, va); });
+    def(S, "initWithFormat:arguments:", &app_initWithFormat_arguments);
+    def(S, "initWithFormat:locale:arguments:", &app_initWithFormat_locale_arguments);
     def(S, "initWithContentsOfFile:encoding:error:", +[](id self, SEL, id path, NSUInteger enc, id* err) -> id {
         std::string data;
         if (!read_file(remap_path(utf8(path)), data)) { if (err) *err = nullptr; release(self); return nullptr; }
@@ -1265,6 +1330,10 @@ static void init_strings() {
     def(S, "isEqual:", +[](id self, SEL, id o) -> bool { return self == o || (is_string(o) && u16(self) == u16(o)); });
     def(S, "isEqualToString:", +[](id self, SEL, id o) -> bool { return self == o || (o && u16(self) == u16(o)); });
     def(S, "compare:", +[](id self, SEL, id o) -> long { return compare16(u16(self), u16(o), 0); });
+    def(S, "decomposedStringWithCanonicalMapping", +[](id self, SEL) -> id { return normalized(self, "unorm2_getNFDInstance"); });
+    def(S, "precomposedStringWithCanonicalMapping", +[](id self, SEL) -> id { return normalized(self, "unorm2_getNFCInstance"); });
+    def(S, "decomposedStringWithCompatibilityMapping", +[](id self, SEL) -> id { return normalized(self, "unorm2_getNFKDInstance"); });
+    def(S, "precomposedStringWithCompatibilityMapping", +[](id self, SEL) -> id { return normalized(self, "unorm2_getNFKCInstance"); });
     def(S, "compare:options:", +[](id self, SEL, id o, NSUInteger opts) -> long { return compare16(u16(self), u16(o), opts); });
     def(S, "compare:options:range:", +[](id self, SEL, id o, NSUInteger opts, NSRange r) -> long {
         const auto& s = u16(self); r = clamp_range(r, s.size());
@@ -1569,8 +1638,20 @@ static void init_numbers() {
     def(N, "release", +[](id self, SEL) { if (self != g_true && self != g_false) release(self); });
     def(N, "autorelease", +[](id self, SEL) -> id { return (self == g_true || self == g_false) ? self : autorelease(self); });
     // exact-decimal constructors (see the DecExt helpers near the top of the file)
+    static auto become = [](id self, id value) { release(self); return retain(value); };
+    def(C_NSDecimalNumber, "initWithString:", +[](id self, SEL, id s) -> id {
+        return become(self, send_cls(C_NSDecimalNumber, "decimalNumberWithString:", s));
+    });
+    def(C_NSDecimalNumber, "initWithString:locale:", +[](id self, SEL, id s, id locale) -> id {
+        id point = locale && responds(locale, sel("objectForKey:")) ? send(locale, "objectForKey:", str("kCFLocaleDecimalSeparatorKey")) : nullptr;
+        if (s && point && u16(point) != u".") s = send(s, "stringByReplacingOccurrencesOfString:withString:", point, str("."));
+        return become(self, send_cls(C_NSDecimalNumber, "decimalNumberWithString:", s));
+    });
+    def(C_NSDecimalNumber, "initWithMantissa:exponent:isNegative:", +[](id self, SEL, unsigned long long m, short e, bool negative) -> id {
+        return become(self, send_cls(C_NSDecimalNumber, "decimalNumberWithMantissa:exponent:isNegative:", m, e, negative));
+    });
     defc(C_NSDecimalNumber, "decimalNumberWithString:", +[](id, SEL, id s) -> id {
-        if (!s) return num_d(0);
+        if (!s) return dec_make_nan();
         const std::string t = utf8(s);
         size_t i = 0;
         bool neg = false;
@@ -1592,10 +1673,11 @@ static void init_numbers() {
             }
             if (ch < '0' || ch > '9') break;
             any = true;
+            if (m > static_cast<__int128>(1) << 120) { if (!seen_dot) --frac; continue; }   // past what a decimal holds
             m = m * 10 + (ch - '0');
             if (seen_dot) ++frac;
         }
-        if (!any) return num_d(0);
+        if (!any) return dec_make_nan();
         DecExt d;
         d.m = neg ? -m : m;
         d.e = static_cast<int>(exp10 - frac);
@@ -1632,7 +1714,7 @@ static void init_numbers() {
     });
     defc(C_NSDecimalNumber, "zero", +[](id, SEL) -> id { DecExt d; d.m = 0; return dec_make(d); });
     defc(C_NSDecimalNumber, "one", +[](id, SEL) -> id { DecExt d; d.m = 1; return dec_make(d); });
-    defc(C_NSDecimalNumber, "notANumber", +[](id, SEL) -> id { DecExt d; d.m = 0; d.e = -127; return dec_make(d); });
+    defc(C_NSDecimalNumber, "notANumber", +[](id, SEL) -> id { return dec_make_nan(); });
     defc(C_NSDecimalNumber, "defaultBehavior", +[](id, SEL) -> id { return dec_behavior_default(); });
     // exact arithmetic (behaviour variants round through the handler's policy)
     def(C_NSDecimalNumber, "decimalNumberByAdding:", +[](id self, SEL, id o) -> id { return dec_add(self, o, true); });

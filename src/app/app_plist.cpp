@@ -406,11 +406,13 @@ std::string b64(const uint8_t* p, size_t n) {
     return o;
 }
 bool is_bool_number(id o) { return is_number(o) && (o == num_b(true) || o == num_b(false)); }
+}  // namespace
 bool is_float_number(id o) {
     if (!is_number(o)) return false;
     const char* t = send<const char*>(o, "objCType");
     return t && (t[0] == 'f' || t[0] == 'd');
 }
+namespace {
 bool write_xml_value(id o, std::string& out, int indent) {
     std::string pad(indent, '\t');
     if (!o) return false;
@@ -554,7 +556,7 @@ struct JReader {
                 release(k);
                 release(v);
                 ws();
-                if (p < e && *p == ',') { ++p; continue; }
+                if (p < e && *p == ',') { ++p; ws(); if (p >= e || *p != '}') continue; }   // like Apple's, allows a trailing comma
                 if (p < e && *p == '}') { ++p; break; }
                 release(r);
                 --depth;
@@ -571,7 +573,7 @@ struct JReader {
                     if (!v) { for (id o : items) release(o); --depth; return nullptr; }
                     items.push_back(v);
                     ws();
-                    if (p < e && *p == ',') { ++p; continue; }
+                    if (p < e && *p == ',') { ++p; ws(); if (p >= e || *p != ']') continue; }
                     if (p < e && *p == ']') { ++p; break; }
                     for (id o : items) release(o);
                     --depth;

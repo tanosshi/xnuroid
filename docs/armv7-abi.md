@@ -19,10 +19,8 @@ runtime and the shared shims must agree on. Values are for iOS armv7 (AAPCS32), 
 | `CFTimeInterval`, `NSTimeInterval` | 8 | `double` on both |
 | `mach_port_t`, `pthread_t`, `int`-like handles | 4 | |
 
-Consequences for `src/app/app.hpp`: `CGPoint`, `CGSize`, `CGRect`, `CGAffineTransform` currently hardcode
-`double`; they must be built from a `CGFloat` typedef that is `float` in the 32-bit data model. `NSInteger`
-already follows the compiler's `long`, but `NSNotFound` is written as a 64-bit constant and truncates to
-`0xFFFFFFFF` on a 32-bit guest; it must be `NSIntegerMax`.
+The host types in `src/app/app.hpp` keep their arm64 layout. `src/app/app_armv7_abi.hpp` converts arguments, results, and
+out parameters between the two layouts from each function's C++ signature.
 
 ## Calling convention (AAPCS32)
 
@@ -91,17 +89,17 @@ Layout rules that differ from arm64 and must not be copied from the 64-bit path:
 
 ## Guest memory
 
-| region | address | notes |
+| region | preferred address | notes |
 | --- | --- | --- |
-| guest images | `0x1000_0000` upwards | each `__TEXT` page-aligned, `__DATA` writable |
-| guest heap | `0x2000_0000` upwards | bump allocator plus free lists; all ObjC/Swift objects |
-| translator trampolines | `0x3000_0000` | one page per imported host symbol, `BRK`-style trap |
-| guest stacks | `0x7000_0000` downwards | main stack 1 MB, each guest thread 512 KB |
-| guest dyld cache dylibs | allocated in the images area | `libswiftCore` and friends |
+| guest image | `0x1000_0000` | the app executable |
+| side images | `0x2000_0000` upwards | `libswiftCore` and its overlays |
+| import stubs | `0x3000_0000` | one slot per imported symbol, intercepted by the interpreter |
+| guest heap | `0x4000_0000` | 64 MB |
+| host objects | `0x5000_0000` upwards | objects the host allocates for a 32-bit guest |
+| guest stacks | `0x7000_0000` | one 128 MB window |
 
-Measured: fixed mappings at 0x10000000, 0x20000000, 0x40000000 and 0x70000000 all succeed on the test device, so
-the whole model fits below 4 GB with room to spare. Every region gets guard pages; the 32-bit runtime validates
-that a guest pointer lies inside a mapped region before dereferencing it in the debug build.
+These addresses are preferences. In an APK the Android runtime may already occupy them, so the loader places a window in
+whatever space is free below 4 GB.
 
 ## Threads and TLS
 

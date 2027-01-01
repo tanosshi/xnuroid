@@ -867,6 +867,9 @@ static void init_services() {
 // bits of libSystem the game may reach that bionic lacks or names differently are handled by the loader; here we
 // only add a few Darwin-named helpers the app layer itself wants callable by name.
 // ---------------------------------------------------------------------------------------------------------------
+extern "C" void app_th_appendFormat();                     // app_foundation.cpp: thunks that collect Darwin variadic arguments
+extern "C" void app_th_cfCreateWithFormat();
+
 void init_misc() {
     g_cfbundle = send_cls(class_named("NSBundle"), "mainBundle");
     init_coremotion();
@@ -972,6 +975,37 @@ void register_misc_symbols(std::unordered_map<std::string, void*>& m) {
     r("_CFStringCreateCopy", &cf_string_create_copy);
     r("_CFStringCreateMutable", &cf_string_create_mutable);
     r("_CFStringAppend", &cf_string_append);
+    r("_CFStringAppendFormat", &app_th_appendFormat);
+    r("_CFStringCreateWithFormat", &app_th_cfCreateWithFormat);
+    r("_CFStringHasPrefix", +[](id s, id p) -> bool { return send<bool>(s, "hasPrefix:", p); });
+    r("_CFStringHasSuffix", +[](id s, id p) -> bool { return send<bool>(s, "hasSuffix:", p); });
+    r("_CFStringCreateWithSubstring", +[](id, id s, NSRange at) -> id { return retain(send(s, "substringWithRange:", at)); });
+    r("_CFStringGetCharactersPtr", +[](id) -> const uint16_t* { return nullptr; });           // "use CFStringGetCharacters"
+    r("_CFStringGetMaximumSizeForEncoding", +[](long n, uint32_t encoding) -> long { return n * (encoding == 0x08000100 ? 3 : encoding == 0x100 ? 2 : 1); });
+    r("_CFStringAppendCharacters", +[](id s, const uint16_t* c, long n) { send<void>(s, "appendString:", send_cls(class_named("NSString"), "stringWithCharacters:length:", c, static_cast<NSUInteger>(n))); });
+    r("_CFNotificationCenterGetLocalCenter", +[]() -> id { return send_cls(class_named("NSNotificationCenter"), "defaultCenter"); });
+    r("_CFNetworkCopySystemProxySettings", +[]() -> id { return dict_new(); });
+    r("_digittoint", +[](int c) -> int { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : 0; });
+    r("_CGRectFromString", +[](id s) -> CGRect { CGRect q{{0, 0}, {0, 0}}; if (sscanf(utf8(s).c_str(), "{{%lf, %lf}, {%lf, %lf}}", &q.origin.x, &q.origin.y, &q.size.width, &q.size.height) != 4) q = {{0, 0}, {0, 0}}; return q; });
+    r("_CGSizeFromString", +[](id s) -> CGSize { CGSize z{0, 0}; if (sscanf(utf8(s).c_str(), "{%lf, %lf}", &z.width, &z.height) != 2) z = {0, 0}; return z; });
+    r("_NSStringFromCGRect", +[](CGRect q) -> id { char b[160]; snprintf(b, sizeof b, "{{%.17g, %.17g}, {%.17g, %.17g}}", q.origin.x, q.origin.y, q.size.width, q.size.height); return str(b); });
+    r("_NSStringFromCGSize", +[](CGSize z) -> id { char b[80]; snprintf(b, sizeof b, "{%.17g, %.17g}", z.width, z.height); return str(b); });
+    struct CMTime { int64_t value; int32_t scale; uint32_t flags; int64_t epoch; };
+    struct CMTimeRange { CMTime start, length; };
+    static auto seconds = [](CMTime t) { return t.flags & 1 && t.scale ? static_cast<double>(t.value) / t.scale : std::nan(""); };
+    static auto common = [](CMTime a, CMTime b, int sign) -> CMTime {
+        if (!(a.flags & b.flags & 1)) return {0, 0, 0, 0};
+        if (a.scale == b.scale) return {a.value + sign * b.value, a.scale, 1, a.epoch};
+        const int32_t scale = std::max(a.scale, b.scale);
+        return {std::llround((seconds(a) + sign * seconds(b)) * scale), scale, 1, a.epoch};
+    };
+    r("_CMTimeMake", +[](int64_t v, int32_t s) -> CMTime { return {v, s, 1, 0}; });
+    r("_CMTimeMakeWithSeconds", +[](double t, int32_t s) -> CMTime { return {std::llround(t * s), s, 1, 0}; });
+    r("_CMTimeGetSeconds", +[](CMTime t) -> double { return seconds(t); });
+    r("_CMTimeCompare", +[](CMTime a, CMTime b) -> int32_t { const double x = seconds(a), y = seconds(b); return x < y ? -1 : x > y; });
+    r("_CMTimeAdd", +[](CMTime a, CMTime b) -> CMTime { return common(a, b, 1); });
+    r("_CMTimeSubtract", +[](CMTime a, CMTime b) -> CMTime { return common(a, b, -1); });
+    r("_CMTimeRangeGetEnd", +[](CMTimeRange a) -> CMTime { return common(a.start, a.length, 1); });
     r("_CFStringCompare", &cf_string_compare);
     r("_CFStringGetSystemEncoding", +[]() -> uint32_t { return 0x08000100; });
     r("_CFDictionaryGetValue", &cf_dict_get_value);
